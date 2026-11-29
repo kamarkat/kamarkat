@@ -96,3 +96,50 @@ func BackupPrefix(boxID, cluster string) string {
 func Endpoint(region string) string {
 	return region + ".your-objectstorage.com"
 }
+
+// Regions are the object-storage regions a bucket may live in, for finding a
+// bucket whose region was not recorded (a box from before regions were derived).
+var Regions = []string{"fsn1", "nbg1", "hel1"}
+
+// BucketExists reports whether name exists at this endpoint.
+func (c *Client) BucketExists(ctx context.Context, name string) (bool, error) {
+	ok, err := c.s3.BucketExists(ctx, name)
+	if err != nil {
+		return false, fmt.Errorf("checking bucket %s: %w", name, err)
+	}
+	return ok, nil
+}
+
+// EmptyAndRemoveBucket deletes every object version and delete marker in name,
+// then the bucket, and returns how many objects it removed. Destructive and not
+// reversible: the caller decides that the box is being destroyed. A retention
+// lock that refuses a deletion is returned as an error, and the bucket is left.
+func (c *Client) EmptyAndRemoveBucket(ctx context.Context, name string) (int, error) {
+	objects := make(chan minio.ObjectInfo)
+	listErr := make(chan error, 1)
+	count := 0
+	go func() {
+		defer close(objects)
+		for o := range c.s3.ListObjects(ctx, name, minio.ListObjectsOptions{Recursive: true, WithVersions: true}) {
+			if o.Err != nil {
+				listErr <- o.Err
+				return
+			}
+			count++
+			objects <- o
+		}
+		listErr <- nil
+	}()
+	for rerr := range c.s3.RemoveObjects(ctx, name, objects, minio.RemoveObjectsOptions{}) {
+		if rerr.Err != nil {
+			return count, fmt.Errorf("deleting %s/%s: %w", name, rerr.ObjectName, rerr.Err)
+		}
+	}
+	if err := <-listErr; err != nil {
+		return count, fmt.Errorf("listing %s: %w", name, err)
+	}
+	if err := c.s3.RemoveBucket(ctx, name); err != nil {
+		return count, fmt.Errorf("deleting bucket %s: %w", name, err)
+	}
+	return count, nil
+}

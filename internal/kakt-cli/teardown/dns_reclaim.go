@@ -519,3 +519,26 @@ func ForeignDNSOwners(ctx context.Context, token, zoneHost, ownerID string, host
 	}
 	return foreign, nil
 }
+
+// OwnedDNSRecords returns the names of the records in zoneHost that owner holds,
+// for confirming a teardown left none.
+func OwnedDNSRecords(ctx context.Context, token, zoneHost, owner string) ([]string, error) {
+	own := dnsOwnership{token: token, ownerID: owner, zoneHost: zoneHost, txtPrefix: "extdns-"}
+	ctx, cancel := context.WithTimeout(ctx, dnsReclaimTimeout)
+	defer cancel()
+	zoneID, _, err := own.zoneID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var page struct {
+		RRSets []hetznerRRSet `json:"rrsets"`
+	}
+	if err := own.do(ctx, http.MethodGet, fmt.Sprintf("/zones/%d/rrsets?per_page=500", zoneID), &page); err != nil {
+		return nil, err
+	}
+	var names []string
+	for host := range ownedRecordNames(page.RRSets, own) {
+		names = append(names, host)
+	}
+	return names, nil
+}

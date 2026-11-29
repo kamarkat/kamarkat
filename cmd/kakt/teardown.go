@@ -47,6 +47,7 @@ caph-cluster-<cluster>=owned. Nothing is matched by name, prefix or substring.`,
 		PreRunE: validateTeardownFlags,
 		RunE:    runTeardown,
 	}
+	cmd.AddCommand(newTeardownBoxCmd())
 
 	cmd.Flags().StringVar(&clusterName, "name", "", "management cluster name (required, except with --dns-only)")
 	cmd.Flags().BoolVar(&teardownForce, "force", true, "Force deletion of resources (default true)")
@@ -145,7 +146,16 @@ func validateTeardownFlags(cmd *cobra.Command, args []string) error {
 }
 
 func runTeardown(cmd *cobra.Command, args []string) error {
-	ctx := cmd.Context()
+	orchestrator, err := executeTeardown(cmd.Context())
+	if err != nil {
+		return err
+	}
+	return reportTeardown(orchestrator)
+}
+
+// executeTeardown runs one teardown from the package's flag values and returns
+// the orchestrator, whose resolved ownership keys a caller may check against.
+func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 
 	if teardownDNSOnly {
 		fmt.Printf("🧹 Releasing DNS records owned by %q in %s\n", teardownDNSOwner, teardownDNSZone)
@@ -176,7 +186,7 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 	}
 	if raw := strings.TrimSpace(teardownDestroy); raw != "" {
 		if infraOnly {
-			return fmt.Errorf("--destroy-managed and --infrastructure-only both name the " +
+			return nil, fmt.Errorf("--destroy-managed and --infrastructure-only both name the " +
 				"clusters to destroy. --infrastructure-only is the recovery form, where the " +
 				"platform cannot be asked to delete anything; pass one of them")
 		}
@@ -188,7 +198,7 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 		kubeconfig, token, cleanup, err := resolveHubAccess(ctx, teardownGitops, clusterName,
 			teardownKubeconfig, infraOnly)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer cleanup()
 		access.Kubeconfig = kubeconfig
@@ -199,15 +209,15 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 		// whose repository is not at hand.
 		coords, err := hubaccess.Declaration(teardownGitops, clusterName)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		esc, err := hubaccess.Open(ctx, coords)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		token, err := esc.Provider(ctx, hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}, "hetzner")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		access.ProviderToken = token
 	}
@@ -237,8 +247,12 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 	}
 
 	if err := orchestrator.Run(ctx); err != nil {
-		return fmt.Errorf("teardown failed: %w", err)
+		return orchestrator, fmt.Errorf("teardown failed: %w", err)
 	}
+	return orchestrator, nil
+}
+
+func reportTeardown(orchestrator *teardown.Orchestrator) error {
 
 	// Says what happened, not what the command is called. A --dns-only run tore
 	// down no cluster, and announcing that it did is how a report stops being

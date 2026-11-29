@@ -163,3 +163,10 @@ func (o *Orchestrator) remainingOwned(ctx context.Context) ([]Attribution, error
 	}
 	return inv.Eligible(), nil
 }
+
+// OwnershipKeys are the names a provider attributes this run's resources by --
+// every cluster in its scope and each one's resolved infrastructure name --
+// captured during the run so a later check needs no state the run removed.
+func (o *Orchestrator) OwnershipKeys() []string {
+	return o.ownershipKeys(context.Background(), append([]string{o.ClusterName}, o.Scope...))
+}
