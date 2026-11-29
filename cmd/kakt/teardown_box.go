@@ -127,14 +127,13 @@ func runTeardownBox(ctx context.Context, gitopsDir, box string, confirm, infraOn
 			managed = append(managed, c.Name)
 		}
 	}
-	clusterName, teardownGitops, teardownConfirm, teardownTimeout = mgmt.Name, gitopsDir, true, timeout
-	teardownDestroy, teardownInfraOnly = "", ""
+	opts := teardownOptions{ClusterName: mgmt.Name, GitopsDir: gitopsDir, Timeout: timeout, Force: true}
 	if infraOnly {
-		teardownInfraOnly = strings.Join(append(append([]string{}, managed...), mgmt.Name), ",")
+		opts.InfraOnly = strings.Join(append(append([]string{}, managed...), mgmt.Name), ",")
 	} else {
-		teardownDestroy = strings.Join(managed, ",")
+		opts.Destroy = strings.Join(managed, ",")
 	}
-	orchestrator, err := executeTeardown(ctx)
+	orchestrator, err := executeTeardown(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("%w\n\nThe box's buckets were NOT touched: its backups stay until its "+
 			"clusters are gone. Fix the cause and run this again", err)

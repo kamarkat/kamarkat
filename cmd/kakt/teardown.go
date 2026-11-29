@@ -145,22 +145,46 @@ func validateTeardownFlags(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// teardownOptions is everything one teardown run is given. Passed explicitly,
+// not read from the flag variables, so a command that composes a teardown
+// (kakt teardown box) states every option it means and inherits none it does not.
+type teardownOptions struct {
+	ClusterName string
+	GitopsDir   string
+	Kubeconfig  string
+	InfraOnly   string // comma-separated clusters for the recovery path
+	Destroy     string // comma-separated managed clusters to destroy first
+	Managed     []string
+	Timeout     time.Duration
+	Force       bool
+	Debug       bool
+	DNSOnly     bool
+	DNSOwner    string
+	DNSZone     string
+}
+
 func runTeardown(cmd *cobra.Command, args []string) error {
-	orchestrator, err := executeTeardown(cmd.Context())
+	o := teardownOptions{
+		ClusterName: clusterName, GitopsDir: teardownGitops, Kubeconfig: teardownKubeconfig,
+		InfraOnly: teardownInfraOnly, Destroy: teardownDestroy, Managed: teardownManaged,
+		Timeout: teardownTimeout, Force: teardownForce, Debug: debug,
+		DNSOnly: teardownDNSOnly, DNSOwner: teardownDNSOwner, DNSZone: teardownDNSZone,
+	}
+	orchestrator, err := executeTeardown(cmd.Context(), o)
 	if err != nil {
 		return err
 	}
-	return reportTeardown(orchestrator)
+	return reportTeardown(orchestrator, o)
 }
 
 // executeTeardown runs one teardown from the package's flag values and returns
 // the orchestrator, whose resolved ownership keys a caller may check against.
-func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
+func executeTeardown(ctx context.Context, o teardownOptions) (*teardown.Orchestrator, error) {
 
-	if teardownDNSOnly {
-		fmt.Printf("🧹 Releasing DNS records owned by %q in %s\n", teardownDNSOwner, teardownDNSZone)
+	if o.DNSOnly {
+		fmt.Printf("🧹 Releasing DNS records owned by %q in %s\n", o.DNSOwner, o.DNSZone)
 	} else {
-		fmt.Printf("🗑️  Tearing down Hub Cluster: %s\n", clusterName)
+		fmt.Printf("🗑️  Tearing down Hub Cluster: %s\n", o.ClusterName)
 	}
 
 	// Hub access and the provider credential, resolved BEFORE anything is
@@ -175,16 +199,16 @@ func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 	var declaredScope []string
 	scopeFrom := func(raw string) {
 		for _, name := range strings.Split(raw, ",") {
-			if n := strings.TrimSpace(name); n != "" && n != clusterName {
+			if n := strings.TrimSpace(name); n != "" && n != o.ClusterName {
 				declaredScope = append(declaredScope, n)
 			}
 		}
 	}
-	if raw := strings.TrimSpace(teardownInfraOnly); raw != "" {
+	if raw := strings.TrimSpace(o.InfraOnly); raw != "" {
 		infraOnly = true
 		scopeFrom(raw)
 	}
-	if raw := strings.TrimSpace(teardownDestroy); raw != "" {
+	if raw := strings.TrimSpace(o.Destroy); raw != "" {
 		if infraOnly {
 			return nil, fmt.Errorf("--destroy-managed and --infrastructure-only both name the " +
 				"clusters to destroy. --infrastructure-only is the recovery form, where the " +
@@ -194,20 +218,20 @@ func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 	}
 
 	var access teardown.Orchestrator
-	if !teardownDNSOnly {
-		kubeconfig, token, cleanup, err := resolveHubAccess(ctx, teardownGitops, clusterName,
-			teardownKubeconfig, infraOnly)
+	if !o.DNSOnly {
+		kubeconfig, token, cleanup, err := resolveHubAccess(ctx, o.GitopsDir, o.ClusterName,
+			o.Kubeconfig, infraOnly)
 		if err != nil {
 			return nil, err
 		}
 		defer cleanup()
 		access.Kubeconfig = kubeconfig
 		access.ProviderToken = token
-	} else if teardownGitops != "" {
+	} else if o.GitopsDir != "" {
 		// The DNS token is the box's cloud credential, read from its escrow like
 		// every other use of it; the environment is only the fallback for a box
 		// whose repository is not at hand.
-		coords, err := hubaccess.Declaration(teardownGitops, clusterName)
+		coords, err := hubaccess.Declaration(o.GitopsDir, o.ClusterName)
 		if err != nil {
 			return nil, err
 		}
@@ -226,12 +250,12 @@ func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 		Kubeconfig:            access.Kubeconfig,
 		ProviderToken:         access.ProviderToken,
 		InfrastructureOnly:    infraOnly,
-		ManagedDestroyTimeout: teardownTimeout,
-		ClusterName:           clusterName,
-		Force:                 teardownForce,
-		Debug:                 debug,
-		DNSOnly:               teardownDNSOnly,
-		GitopsDir:             teardownGitops,
+		ManagedDestroyTimeout: o.Timeout,
+		ClusterName:           o.ClusterName,
+		Force:                 o.Force,
+		Debug:                 o.Debug,
+		DNSOnly:               o.DNSOnly,
+		GitopsDir:             o.GitopsDir,
 
 		// What this run destroys, in order: the named workload clusters, then the
 		// management cluster. These names were parsed and then DROPPED -- the
@@ -239,10 +263,10 @@ func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 		// silently destroyed only the hub while reporting both as the scope.
 		Scope: declaredScope,
 
-		Managed: teardownManaged,
+		Managed: o.Managed,
 		DNS: teardown.DNSOverride{
-			Owner: teardownDNSOwner,
-			Zone:  teardownDNSZone,
+			Owner: o.DNSOwner,
+			Zone:  o.DNSZone,
 		},
 	}
 
@@ -252,23 +276,23 @@ func executeTeardown(ctx context.Context) (*teardown.Orchestrator, error) {
 	return orchestrator, nil
 }
 
-func reportTeardown(orchestrator *teardown.Orchestrator) error {
+func reportTeardown(orchestrator *teardown.Orchestrator, o teardownOptions) error {
 
 	// Says what happened, not what the command is called. A --dns-only run tore
 	// down no cluster, and announcing that it did is how a report stops being
 	// evidence -- the same defect as a bootstrap banner listing gates it no
 	// longer runs.
-	if teardownDNSOnly {
+	if o.DNSOnly {
 		n := orchestrator.ReleasedDNSRecords
 		if n == 0 {
 			fmt.Printf("\n✓ No records in %s are owned by '%s'. Nothing to release, and no cluster was torn down.\n",
-				teardownDNSZone, teardownDNSOwner)
+				o.DNSZone, o.DNSOwner)
 		} else {
-			fmt.Printf("\n✓ Released %d DNS record(s) owned by '%s'. No cluster was torn down.\n", n, teardownDNSOwner)
+			fmt.Printf("\n✓ Released %d DNS record(s) owned by '%s'. No cluster was torn down.\n", n, o.DNSOwner)
 			fmt.Println("  Resolvers may serve the old answers until their TTL expires.")
 		}
 	} else {
-		fmt.Printf("\n✓ Cluster '%s' successfully torn down\n", clusterName)
+		fmt.Printf("\n✓ Cluster '%s' successfully torn down\n", o.ClusterName)
 	}
 	return nil
 }
