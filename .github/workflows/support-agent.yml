@@ -56,31 +56,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/bake-action@v7
         id: build
+        env:
+          REGISTRY: ghcr.io/${{ github.repository }}
+          SHA_TAG: ${{ github.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
         with:
-          # The repository root: the Dockerfile builds from the module, because
-          # the agent's collection engine lives in internal/support and a context
-          # of cmd/support-agent could not reach it.
-          context: .
-          file: cmd/support-agent/Dockerfile
-          # amd64 only, for the reason recorded in the other image workflows:
-          # every node in the fleet is x86, and these Dockerfiles do not
-          # cross-compile, so a non-native leg runs under QEMU for nothing.
-          platforms: linux/amd64
+          files: docker-bake.hcl
+          targets: support-agent
           push: true
-          # Links the GHCR package to this repository. Without the link an org
-          # package grants Actions access to no repository and CI is refused write
-          # with a 403 on blob upload, whatever `packages: write` says -- which is
-          # what every package re-created by hand at the 2026-11-04 org rename did.
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ghcr.io/${{ github.repository }}/support-agent:${{ github.sha }}
-            ghcr.io/${{ github.repository }}/support-agent:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: false
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
 
       # The edit is re-derived from the branch tip on every attempt, and never
       # rebased. A build takes minutes, so main has usually moved on and a plain
@@ -99,13 +88,17 @@ jobs:
       # rather than reverting it. Same loop as auth-proxy, kube-sbt, mcp-server
       # and postgres-partman.
       - name: Pin the digest just built, re-deriving from the branch tip
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
         run: |
+          DIGEST="$(jq -r '."support-agent"."containerimage.digest"' <<< "${METADATA}")"
+          test -n "${DIGEST}" && [ "${DIGEST}" != "null" ]
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           apply() (
           set -euo pipefail
-          digest="${{ steps.build.outputs.digest }}"
+          digest="${DIGEST}"
           cd manifests/hub-core-services/support-agent
           kustomize edit set image "support-agent=ghcr.io/${{ github.repository }}/support-agent@${digest}"
           cd -
