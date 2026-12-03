@@ -1,0 +1,237 @@
+package emulator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"syscall"
+	"time"
+)
+
+// Endpoints exposes every dynamically bound :0 endpoint of a running instance.
+type Endpoints struct {
+	K8sAPI        string `json:"k8sApi"`
+	Control       string `json:"control"`
+	OIDCIssuer    string `json:"oidcIssuer"`
+	JWKS          string `json:"jwksUrl"`
+	Gateway       string `json:"gatewayUrl"`
+	PreviewAppAPI string `json:"previewAppApiUrl"`
+	PreviewHost   string `json:"previewHostUrl"`
+	S3            string `json:"s3Url"`
+	WorkspaceSync string `json:"workspaceSyncUrl"`
+	AgentVault    string `json:"agentVaultUrl"`
+	Credits       string `json:"creditsUrl,omitempty"`
+	Billing       string `json:"billingUrl,omitempty"`
+	OTLP          string `json:"otlpUrl,omitempty"`
+	MCP           string `json:"mcpUrl,omitempty"`
+}
+
+// InstanceDescriptor is persisted to instance.json so any AI agent or test
+// suite can attach to an existing warm kakt emu process.
+type InstanceDescriptor struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	PID            int       `json:"pid"`
+	PGID           int       `json:"pgid"`
+	ConfigHash     string    `json:"configHash"`
+	Namespace      string    `json:"namespace"`
+	TenantID       string    `json:"tenantId"`
+	AppID          string    `json:"appId"`
+	StateDir       string    `json:"stateDir"`
+	KubeconfigPath string    `json:"kubeconfigPath"`
+	CACertPath     string    `json:"caCertPath"`
+	StartedAt      time.Time `json:"startedAt"`
+	Endpoints      Endpoints `json:"endpoints"`
+}
+
+// BaseStateDir returns the root directory holding instance descriptors and state.
+func BaseStateDir() (string, error) {
+	if env := os.Getenv("KAKT_EMU_STATE_DIR"); env != "" {
+		return env, os.MkdirAll(env, 0o755)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		cache = os.TempDir()
+	}
+	dir := filepath.Join(cache, "kakt-emu")
+	return dir, os.MkdirAll(filepath.Join(dir, "instances"), 0o755)
+}
+
+// DescriptorPath returns the path to a named instance's JSON descriptor.
+func DescriptorPath(name string) (string, error) {
+	base, err := BaseStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "instances", name+".json"), nil
+}
+
+// SaveDescriptor writes desc atomically to instances/<name>.json.
+func SaveDescriptor(desc InstanceDescriptor) error {
+	p, err := DescriptorPath(desc.Name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(desc, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// LoadDescriptor reads a named instance descriptor.
+func LoadDescriptor(name string) (InstanceDescriptor, error) {
+	p, err := DescriptorPath(name)
+	if err != nil {
+		return InstanceDescriptor{}, err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return InstanceDescriptor{}, err
+	}
+	var desc InstanceDescriptor
+	if err := json.Unmarshal(data, &desc); err != nil {
+		return InstanceDescriptor{}, err
+	}
+	return desc, nil
+}
+
+// ListDescriptors returns all stored instance descriptors sorted by name.
+func ListDescriptors() ([]InstanceDescriptor, error) {
+	base, err := BaseStateDir()
+	if err != nil {
+		return nil, err
+	}
+	matches, err := filepath.Glob(filepath.Join(base, "instances", "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(matches)
+	var out []InstanceDescriptor
+	for _, m := range matches {
+		data, err := os.ReadFile(m)
+		if err != nil {
+			continue
+		}
+		var desc InstanceDescriptor
+		if json.Unmarshal(data, &desc) == nil {
+			out = append(out, desc)
+		}
+	}
+	return out, nil
+}
+
+// RemoveDescriptor deletes a named instance descriptor.
+func RemoveDescriptor(name string) error {
+	p, err := DescriptorPath(name)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// IsAlive verifies both OS process liveness and /__emu/health HTTP readiness.
+func IsAlive(ctx context.Context, desc InstanceDescriptor) bool {
+	if desc.PID <= 0 || desc.Endpoints.Control == "" {
+		return false
+	}
+	proc, err := os.FindProcess(desc.PID)
+	if err != nil {
+		return false
+	}
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, desc.Endpoints.Control+"/__emu/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// StopProcess terminates an existing instance's process group cleanly.
+func StopProcess(desc InstanceDescriptor) error {
+	if desc.PID <= 0 {
+		return RemoveDescriptor(desc.Name)
+	}
+	target := desc.PID
+	if desc.PGID > 0 {
+		target = -desc.PGID
+	}
+	_ = syscall.Kill(target, syscall.SIGTERM)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(desc.PID, 0); err != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = syscall.Kill(target, syscall.SIGKILL)
+	_ = RemoveDescriptor(desc.Name)
+	return nil
+}
+
+// EnvMap produces the consumer environment variables for desc.
+func EnvMap(desc InstanceDescriptor) map[string]string {
+	env := map[string]string{
+		"WAYPOINT_ENV":                    "emulated",
+		"IN_CLUSTER":                      "false",
+		"K8S_NODE_HOST":                   "127.0.0.1",
+		"KUBECONFIG":                      desc.KubeconfigPath,
+		"K8S_NAMESPACE":                   desc.Namespace,
+		"KAKT_EMU_URL":                    desc.Endpoints.Control,
+		"KAKT_EMU_INSTANCE":               desc.Name,
+		"OIDC_ISSUER_URL":                 desc.Endpoints.OIDCIssuer,
+		"OIDC_JWKS_URL":                   desc.Endpoints.JWKS,
+		"OIDC_SERVICE_CLIENT_ID":          "waypoint-sdk",
+		"OIDC_SERVICE_CLIENT_SECRET":      "kakt-emu-service-secret",
+		"OIDC_BACKEND_PROJECT_ID_CREDITS": "credits",
+		"OIDC_BACKEND_PROJECT_ID_BILLING": "billing",
+		"WAYPOINT_ID_TOKEN_AUDIENCE":      "waypoint-bff",
+		"AGENT_GATEWAY_URL":               desc.Endpoints.Gateway,
+		"CALLBACK_PUBLIC_BASE_URL":        desc.Endpoints.Gateway,
+		"PREVIEW_ACCESS_URL":              desc.Endpoints.PreviewAppAPI,
+		"PREVIEW_HOST_URL":                desc.Endpoints.PreviewHost,
+		"S3_ENDPOINT":                     desc.Endpoints.S3,
+		"WORKSPACE_SYNC_URL":              desc.Endpoints.WorkspaceSync,
+		"AGENT_VAULT_URL":                 desc.Endpoints.AgentVault,
+		"NODE_EXTRA_CA_CERTS":             desc.CACertPath,
+		"SSL_CERT_FILE":                   desc.CACertPath,
+		"OTEL_EXPORTER_OTLP_ENDPOINT":     desc.Endpoints.OTLP,
+		"KAMARKAT_MCP_URL":                desc.Endpoints.MCP,
+		"SANDBOX_CPU_REQUEST":             "150m",
+		"SANDBOX_MEMORY_REQUEST":          "384Mi",
+		"SANDBOX_EPHEMERAL_STORAGE_REQUEST": "512Mi",
+		"AGENT_VAULT_SECRET_NAME":         "waypoint-agent-vault-secrets",
+		"K8S_AGENT_VAULT_IMAGE":           "infisical/agent-vault:0.38.0@sha256:fc6543c6eba800ba29365ed7813fc14ed9cf5bef5c4dba67aa63b761d4893c54",
+	}
+	if desc.Endpoints.Credits != "" {
+		env["CREDITS_URL"] = desc.Endpoints.Credits
+	}
+	if desc.Endpoints.Billing != "" {
+		env["PROVIDER_BILLING_BASE_URL"] = desc.Endpoints.Billing
+	}
+	return env
+}

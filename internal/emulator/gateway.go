@@ -1,0 +1,668 @@
+package emulator
+
+import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/cel-go/cel"
+)
+
+// GatewayServer implements AgentGateway routing & CEL enforcement, agent-vault
+// credential proxy contracts, S3/workspace-sync object store, and optional
+// Credits (Formance) / Billing (Lago) / OTLP capability engines.
+type GatewayServer struct {
+	OIDC          *OIDCServer
+	Events        *EventLog
+	CACert        []byte
+	Caps          CapabilitiesConfig
+	TenantID      string
+	UpstreamBFF   string
+	PreviewAppAPI http.Handler
+	S3            *MemoryS3
+	Credits       *CreditsEngine
+	Billing       *BillingEngine
+	OTLP          *OTLPReceiver
+	Vault         *AgentVaultStore
+	celForce      cel.Program
+}
+
+func NewGatewayServer(oidc *OIDCServer, events *EventLog, caCert []byte, caps CapabilitiesConfig, tenantID, upstreamBFF string) (*GatewayServer, error) {
+	env, err := cel.NewEnv(cel.Variable("force", cel.BoolType))
+	if err != nil {
+		return nil, err
+	}
+	ast, issues := env.Compile("!force")
+	if issues != nil && issues.Err() != nil {
+		return nil, issues.Err()
+	}
+	prg, err := env.Program(ast)
+	if err != nil {
+		return nil, err
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&oidc.PrivateKey.PublicKey)
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+
+	return &GatewayServer{
+		OIDC:        oidc,
+		Events:      events,
+		CACert:      caCert,
+		Caps:        caps,
+		TenantID:    tenantID,
+		UpstreamBFF: upstreamBFF,
+		S3:          NewMemoryS3(),
+		Credits:     NewCreditsEngine(events),
+		Billing:     NewBillingEngine(events, pubPEM),
+		OTLP:        NewOTLPReceiver(),
+		Vault:       NewAgentVaultStore(),
+		celForce:    prg,
+	}, nil
+}
+
+// GatewayHandler serves AgentGateway routes:
+//   - /v1/webhooks/*               : OIDC-free scoped webhook bind
+//   - /internal/*                  : always 403 Forbidden
+//   - /_platform/preview-access/*  : forwards to PreviewAccess AppAPI with RS256 session token
+//   - /api/*                       : forwards to UpstreamBFF with RS256 ID token when configured
+func (g *GatewayServer) GatewayHandler() http.Handler {
+	var bffProxy *httputil.ReverseProxy
+	if g.UpstreamBFF != "" {
+		if target, err := url.Parse(g.UpstreamBFF); err == nil {
+			bffProxy = httputil.NewSingleHostReverseProxy(target)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/webhooks/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"accepted": true, "path": r.URL.Path})
+	})
+	mux.HandleFunc("/internal/", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "internal routes are unreachable through public tenant gateway", http.StatusForbidden)
+	})
+	mux.HandleFunc("/_platform/preview-access/", func(w http.ResponseWriter, r *http.Request) {
+		if g.PreviewAppAPI == nil {
+			http.Error(w, "preview-access unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			if tok, err := g.OIDC.MintToken(TokenRequest{
+				Subject:  "emu-user-1",
+				Azp:      "waypoint-bff",
+				TenantID: g.TenantID,
+				Email:    "emu@waypoint.local",
+				Roles:    []string{"platform_admin"},
+			}); err == nil {
+				r.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
+		g.PreviewAppAPI.ServeHTTP(w, r)
+	})
+	if bffProxy != nil {
+		mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" && (!strings.HasPrefix(r.URL.Path, "/api/v1/auth/") || r.URL.Path == "/api/v1/auth/me") {
+				if tok, err := g.OIDC.MintToken(TokenRequest{
+					Subject:  "emu-user-1",
+					Azp:      "waypoint-bff",
+					Audience: []string{"waypoint-bff"},
+					TenantID: g.TenantID,
+					Email:    "emu@waypoint.local",
+					Roles:    []string{"platform_admin"},
+				}); err == nil {
+					r.Header.Set("Authorization", "Bearer "+tok)
+				}
+			}
+			bffProxy.ServeHTTP(w, r)
+		})
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || raw == "" {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		claims, err := g.OIDC.Verify(raw)
+		if err != nil {
+			http.Error(w, "invalid token: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"sub":           claims["sub"],
+			"azp":           claims["azp"],
+			"tenant_id":     claims["tenant_id"],
+		})
+	})
+	return mux
+}
+
+// S3Handler serves basic S3 bucket/object PUT, GET, HEAD, LIST, DELETE.
+func (g *GatewayServer) S3Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			g.S3.Put(key, data)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			if key == "" {
+				writeJSONResp(w, http.StatusOK, map[string]any{"objects": g.S3.Keys()})
+				return
+			}
+			data, ok := g.S3.Get(key)
+			if !ok {
+				http.Error(w, "NoSuchKey", http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			g.S3.Delete(key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "not implemented", http.StatusNotImplemented)
+		}
+	})
+}
+
+// WorkspaceSyncHandler implements Kamarkat ADR-052 workspace-sync HTTP endpoints.
+func (g *GatewayServer) WorkspaceSyncHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("POST /checkpoint", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Key string `json:"key"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Key == "" {
+			req.Key = "checkpoints/latest"
+		}
+		g.S3.Put(req.Key, []byte(time.Now().UTC().Format(time.RFC3339)))
+		writeJSONResp(w, http.StatusOK, map[string]any{"checkpointed": true, "key": req.Key})
+	})
+	mux.HandleFunc("POST /flush", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"flushed": true})
+	})
+	mux.HandleFunc("POST /restore", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"restored": true})
+	})
+	mux.HandleFunc("POST /refresh", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"refreshed": true})
+	})
+	return mux
+}
+
+// AgentVaultHandler implements Kamarkat's agent-vault sidecar API contract.
+func (g *GatewayServer) AgentVaultHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/mitm/ca.pem", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(g.CACert)
+	})
+	mux.HandleFunc("POST /v1/auth/register", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"token": g.Vault.IssueToken()})
+	})
+	mux.HandleFunc("POST /v1/auth/login", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"token": g.Vault.IssueToken()})
+	})
+	mux.HandleFunc("POST /v1/vaults", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusCreated, map[string]any{"id": "emu-vault-1"})
+	})
+	mux.HandleFunc("POST /v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		g.Vault.SetCred(fmt.Sprint(body["name"]), body)
+		writeJSONResp(w, http.StatusCreated, map[string]any{"stored": true})
+	})
+	mux.HandleFunc("POST /v1/agents", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusCreated, map[string]any{"id": "emu-agent-1"})
+	})
+	return mux
+}
+
+// CreditsHandler serves Formance-compatible Credits Authority behind CEL overdraft guard.
+func (g *GatewayServer) CreditsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.Caps.Credits {
+			http.Error(w, "credits capability not enabled in kamarkat-emu.yaml", http.StatusNotImplemented)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/transactions") {
+			if r.URL.Query().Get("force") == "true" {
+				out, _, _ := g.celForce.Eval(map[string]any{"force": true})
+				if out != nil && out.Value() == false {
+					http.Error(w, "AgentGateway CEL policy forbids force=true overdraft", http.StatusForbidden)
+					return
+				}
+			}
+			var req CreditTxRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			idemKey := r.Header.Get("Idempotency-Key")
+			res, status, err := g.Credits.PostTx(idemKey, req)
+			if err != nil {
+				writeJSONResp(w, status, map[string]string{"errorCode": "INSUFFICIENT_FUND", "errorMessage": err.Error()})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, res)
+			return
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/accounts/") {
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			acct, _ := url.PathUnescape(parts[len(parts)-1])
+			writeJSONResp(w, http.StatusOK, map[string]any{"data": map[string]any{"address": acct, "volumes": g.Credits.Balance(acct)}})
+			return
+		}
+		http.Error(w, "not implemented", http.StatusNotImplemented)
+	})
+}
+
+// BillingHandler serves Lago-compatible Billing capability APIs matching
+// waypoint-sdk/src/billing/providers/billing-engine.ts.
+func (g *GatewayServer) BillingHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.Caps.Billing {
+			http.Error(w, "billing capability not enabled in kamarkat-emu.yaml", http.StatusNotImplemented)
+			return
+		}
+		p := strings.TrimPrefix(r.URL.Path, "/api/v1")
+		switch {
+		case r.Method == http.MethodGet && p == "/webhooks/json_public_key":
+			writeJSONResp(w, http.StatusOK, map[string]any{"webhook": map[string]string{"public_key": g.Billing.PublicKeyB64}})
+		case r.Method == http.MethodGet && p == "/webhook_endpoints":
+			writeJSONResp(w, http.StatusOK, map[string]any{"webhook_endpoints": g.Billing.ListWebhooks()})
+		case r.Method == http.MethodPost && p == "/webhook_endpoints":
+			var body struct {
+				WebhookEndpoint struct {
+					WebhookURL    string `json:"webhook_url"`
+					SignatureAlgo string `json:"signature_algo"`
+				} `json:"webhook_endpoint"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ep := g.Billing.AddWebhook(body.WebhookEndpoint.WebhookURL, body.WebhookEndpoint.SignatureAlgo)
+			writeJSONResp(w, http.StatusOK, map[string]any{"webhook_endpoint": ep})
+		case r.Method == http.MethodDelete && strings.HasPrefix(p, "/webhook_endpoints/"):
+			id := strings.TrimPrefix(p, "/webhook_endpoints/")
+			g.Billing.DeleteWebhook(id)
+			writeJSONResp(w, http.StatusOK, map[string]any{})
+		case r.Method == http.MethodPost && p == "/customers":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			g.Billing.PutCustomer(body)
+			writeJSONResp(w, http.StatusOK, body)
+		case r.Method == http.MethodGet && p == "/customers":
+			writeJSONResp(w, http.StatusOK, map[string]any{"customers": g.Billing.Customers()})
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/plans/"):
+			code := strings.TrimPrefix(p, "/plans/")
+			if pl, ok := g.Billing.GetPlan(code); ok {
+				writeJSONResp(w, http.StatusOK, map[string]any{"plan": pl})
+			} else {
+				writeJSONResp(w, http.StatusNotFound, map[string]string{"code": "plan_not_found", "error": "not found"})
+			}
+		case r.Method == http.MethodPost && p == "/plans":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			g.Billing.PutPlan(body)
+			writeJSONResp(w, http.StatusOK, body)
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/add_ons/"):
+			code := strings.TrimPrefix(p, "/add_ons/")
+			if ao, ok := g.Billing.GetAddOn(code); ok {
+				writeJSONResp(w, http.StatusOK, map[string]any{"add_on": ao})
+			} else {
+				writeJSONResp(w, http.StatusNotFound, map[string]string{"code": "add_on_not_found", "error": "not found"})
+			}
+		case r.Method == http.MethodPost && p == "/add_ons":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			g.Billing.PutAddOn(body)
+			writeJSONResp(w, http.StatusOK, body)
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/subscriptions/"):
+			key := strings.TrimPrefix(p, "/subscriptions/")
+			if s, ok := g.Billing.GetSub(key); ok {
+				writeJSONResp(w, http.StatusOK, map[string]any{"subscription": s})
+			} else {
+				writeJSONResp(w, http.StatusNotFound, map[string]string{"code": "subscription_not_found", "error": "not found"})
+			}
+		case r.Method == http.MethodPost && p == "/subscriptions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sub := g.Billing.CreateSub(body)
+			writeJSONResp(w, http.StatusOK, map[string]any{"subscription": sub})
+		case r.Method == http.MethodGet && p == "/invoices":
+			writeJSONResp(w, http.StatusOK, map[string]any{"invoices": g.Billing.ListInvoices(), "meta": map[string]any{"next_page": nil}})
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/invoices/"):
+			id := strings.TrimPrefix(p, "/invoices/")
+			if inv, ok := g.Billing.GetInvoice(id); ok {
+				writeJSONResp(w, http.StatusOK, map[string]any{"invoice": inv})
+			} else {
+				writeJSONResp(w, http.StatusNotFound, map[string]string{"code": "invoice_not_found", "error": "not found"})
+			}
+		case r.Method == http.MethodPost && p == "/invoices":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			inv := g.Billing.CreateInvoice(body)
+			writeJSONResp(w, http.StatusOK, map[string]any{"invoice": inv})
+		default:
+			http.Error(w, "not implemented", http.StatusNotImplemented)
+		}
+	})
+}
+
+// OTLPHandler captures OTLP HTTP trace/metric/log payloads in memory.
+func (g *GatewayServer) OTLPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		g.OTLP.Record(r.URL.Path, len(data))
+		writeJSONResp(w, http.StatusOK, map[string]any{})
+	})
+}
+
+// MemoryS3 is a thread-safe in-memory object store.
+type MemoryS3 struct {
+	mu   sync.RWMutex
+	objs map[string][]byte
+}
+
+func NewMemoryS3() *MemoryS3 { return &MemoryS3{objs: map[string][]byte{}} }
+func (m *MemoryS3) Put(k string, v []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := make([]byte, len(v))
+	copy(cp, v)
+	m.objs[k] = cp
+}
+func (m *MemoryS3) Get(k string) ([]byte, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.objs[k]
+	return v, ok
+}
+func (m *MemoryS3) Delete(k string) { m.mu.Lock(); defer m.mu.Unlock(); delete(m.objs, k) }
+func (m *MemoryS3) Keys() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.objs))
+	for k := range m.objs {
+		out = append(out, k)
+	}
+	return out
+}
+func (m *MemoryS3) Reset() { m.mu.Lock(); defer m.mu.Unlock(); m.objs = map[string][]byte{} }
+
+// CreditsEngine enforces atomic non-overdraft postings (ADR-109).
+type CreditsEngine struct {
+	mu       sync.Mutex
+	seq      int64
+	balances map[string]int64
+	idem     map[string]map[string]any
+	events   *EventLog
+}
+
+type CreditTxRequest struct {
+	Reference string `json:"reference,omitempty"`
+	Postings  []struct {
+		Source      string `json:"source"`
+		Destination string `json:"destination"`
+		Amount      int64  `json:"amount"`
+		Asset       string `json:"asset"`
+	} `json:"postings"`
+}
+
+func NewCreditsEngine(events *EventLog) *CreditsEngine {
+	return &CreditsEngine{
+		balances: map[string]int64{"world": 1_000_000_000},
+		idem:     map[string]map[string]any{},
+		events:   events,
+	}
+}
+func (c *CreditsEngine) PostTx(idemKey string, req CreditTxRequest) (map[string]any, int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := idemKey
+	if key == "" {
+		key = req.Reference
+	}
+	if key != "" {
+		if prev, ok := c.idem[key]; ok {
+			return prev, http.StatusOK, nil
+		}
+	}
+	for _, p := range req.Postings {
+		if p.Source != "world" && c.balances[p.Source] < p.Amount {
+			return nil, http.StatusBadRequest, fmt.Errorf("account %s has balance %d < %d", p.Source, c.balances[p.Source], p.Amount)
+		}
+	}
+	for _, p := range req.Postings {
+		c.balances[p.Source] -= p.Amount
+		c.balances[p.Destination] += p.Amount
+	}
+	c.seq++
+	res := map[string]any{"data": map[string]any{"id": c.seq, "postings": req.Postings}}
+	if key != "" {
+		c.idem[key] = res
+	}
+	return res, http.StatusOK, nil
+}
+func (c *CreditsEngine) Balance(acct string) map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	bal := c.balances[acct]
+	return map[string]any{"CREDIT": map[string]int64{"balance": bal}}
+}
+func (c *CreditsEngine) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seq = 0
+	c.balances = map[string]int64{"world": 1_000_000_000}
+	c.idem = map[string]map[string]any{}
+}
+
+type webhookEndpoint struct {
+	LagoID        string `json:"lago_id"`
+	WebhookURL    string `json:"webhook_url"`
+	SignatureAlgo string `json:"signature_algo"`
+}
+
+type BillingEngine struct {
+	mu           sync.Mutex
+	seq          int
+	PublicKeyB64 string
+	customers    []map[string]any
+	plans        map[string]map[string]any
+	addOns       map[string]map[string]any
+	subs         map[string]map[string]any
+	invoices     map[string]map[string]any
+	webhooks     []webhookEndpoint
+	events       *EventLog
+}
+
+func NewBillingEngine(events *EventLog, pubPEM []byte) *BillingEngine {
+	return &BillingEngine{
+		PublicKeyB64: base64.StdEncoding.EncodeToString(pubPEM),
+		plans:        map[string]map[string]any{},
+		addOns:       map[string]map[string]any{},
+		subs:         map[string]map[string]any{},
+		invoices:     map[string]map[string]any{},
+		events:       events,
+	}
+}
+func (b *BillingEngine) ListWebhooks() []webhookEndpoint {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]webhookEndpoint, 0, len(b.webhooks))
+	return append(out, b.webhooks...)
+}
+func (b *BillingEngine) AddWebhook(u, algo string) webhookEndpoint {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seq++
+	ep := webhookEndpoint{LagoID: fmt.Sprintf("wh-%d", b.seq), WebhookURL: u, SignatureAlgo: algo}
+	b.webhooks = append(b.webhooks, ep)
+	return ep
+}
+func (b *BillingEngine) DeleteWebhook(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var kept []webhookEndpoint
+	for _, w := range b.webhooks {
+		if w.LagoID != id {
+			kept = append(kept, w)
+		}
+	}
+	b.webhooks = kept
+}
+func (b *BillingEngine) PutCustomer(c map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.customers = append(b.customers, c)
+}
+func (b *BillingEngine) Customers() []map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]map[string]any, 0, len(b.customers))
+	return append(out, b.customers...)
+}
+func (b *BillingEngine) PutPlan(body map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p, ok := body["plan"].(map[string]any); ok {
+		b.plans[fmt.Sprint(p["code"])] = p
+	}
+}
+func (b *BillingEngine) GetPlan(code string) (map[string]any, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.plans[code]
+	return p, ok
+}
+func (b *BillingEngine) PutAddOn(body map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if a, ok := body["add_on"].(map[string]any); ok {
+		b.addOns[fmt.Sprint(a["code"])] = a
+	}
+}
+func (b *BillingEngine) GetAddOn(code string) (map[string]any, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a, ok := b.addOns[code]
+	return a, ok
+}
+func (b *BillingEngine) CreateSub(body map[string]any) map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sub, _ := body["subscription"].(map[string]any)
+	if sub == nil {
+		sub = map[string]any{}
+	}
+	sub["status"] = "active"
+	now := time.Now().UTC()
+	sub["current_billing_period_started_at"] = now.Format(time.RFC3339)
+	sub["current_billing_period_ending_at"] = now.AddDate(0, 1, 0).Format(time.RFC3339)
+	b.subs[fmt.Sprint(sub["external_id"])] = sub
+	return sub
+}
+func (b *BillingEngine) GetSub(k string) (map[string]any, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s, ok := b.subs[k]
+	return s, ok
+}
+func (b *BillingEngine) CreateInvoice(body map[string]any) map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seq++
+	id := fmt.Sprintf("inv-%d", b.seq)
+	req, _ := body["invoice"].(map[string]any)
+	extID := ""
+	if req != nil {
+		extID = fmt.Sprint(req["external_customer_id"])
+	}
+	inv := map[string]any{
+		"lago_id":            id,
+		"status":             "finalized",
+		"payment_status":     "succeeded",
+		"currency":           "USD",
+		"fees_amount_cents":  0,
+		"taxes_amount_cents": 0,
+		"total_amount_cents": 0,
+		"created_at":         time.Now().UTC().Format(time.RFC3339),
+		"customer":           map[string]any{"external_id": extID},
+	}
+	b.invoices[id] = inv
+	return inv
+}
+func (b *BillingEngine) GetInvoice(id string) (map[string]any, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	inv, ok := b.invoices[id]
+	return inv, ok
+}
+func (b *BillingEngine) ListInvoices() []map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]map[string]any, 0, len(b.invoices))
+	for _, inv := range b.invoices {
+		out = append(out, inv)
+	}
+	return out
+}
+func (b *BillingEngine) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.customers = nil
+	b.plans = map[string]map[string]any{}
+	b.addOns = map[string]map[string]any{}
+	b.subs = map[string]map[string]any{}
+	b.invoices = map[string]map[string]any{}
+	b.webhooks = nil
+}
+
+type OTLPReceiver struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func NewOTLPReceiver() *OTLPReceiver { return &OTLPReceiver{counts: map[string]int{}} }
+func (o *OTLPReceiver) Record(path string, bytes int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.counts[path] += bytes
+}
+func (o *OTLPReceiver) Reset() { o.mu.Lock(); defer o.mu.Unlock(); o.counts = map[string]int{} }
+
+type AgentVaultStore struct {
+	mu    sync.Mutex
+	creds map[string]map[string]any
+}
+
+func NewAgentVaultStore() *AgentVaultStore { return &AgentVaultStore{creds: map[string]map[string]any{}} }
+func (v *AgentVaultStore) IssueToken() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+func (v *AgentVaultStore) SetCred(name string, c map[string]any) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.creds[name] = c
+}
+func (v *AgentVaultStore) Reset() { v.mu.Lock(); defer v.mu.Unlock(); v.creds = map[string]map[string]any{} }

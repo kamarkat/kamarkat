@@ -1,0 +1,359 @@
+package emulator
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/yaml"
+
+	ejoembedded "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/pkg/embedded"
+)
+
+const ciliumNetworkPolicyCRDYAML = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ciliumnetworkpolicies.cilium.io
+spec:
+  group: cilium.io
+  names:
+    kind: CiliumNetworkPolicy
+    listKind: CiliumNetworkPolicyList
+    plural: ciliumnetworkpolicies
+    shortNames: ["cnp"]
+    singular: ciliumnetworkpolicy
+  scope: Namespaced
+  versions:
+    - name: v2
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+`
+
+// NewScheme returns a runtime.Scheme registered with core K8s and Kamarkat CRDs.
+func NewScheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(apiextensionsv1.AddToScheme(s))
+	utilruntime.Must(ejoembedded.AddToScheme(s))
+	return s
+}
+
+func buildCRDs() ([]*apiextensionsv1.CustomResourceDefinition, error) {
+	rawMap, err := ejoembedded.CRDManifests()
+	if err != nil {
+		return nil, fmt.Errorf("loading embedded CRDs: %w", err)
+	}
+	var out []*apiextensionsv1.CustomResourceDefinition
+	for name, data := range rawMap {
+		var c apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(data, &c); err != nil {
+			return nil, fmt.Errorf("parsing CRD %s: %w", name, err)
+		}
+		out = append(out, &c)
+	}
+	var cnp apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal([]byte(ciliumNetworkPolicyCRDYAML), &cnp); err != nil {
+		return nil, fmt.Errorf("parsing CiliumNetworkPolicy CRD: %w", err)
+	}
+	out = append(out, &cnp)
+	return out, nil
+}
+
+func previewValidatingWebhook() *admissionv1.ValidatingWebhookConfiguration {
+	fail := admissionv1.Fail
+	sideNone := admissionv1.SideEffectClassNone
+	path := ejoembedded.PreviewValidatePath()
+	return &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "preview-access-validating"},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:                    "validate-previewaccess.compute.nutgraf.in",
+			AdmissionReviewVersions: []string{"v1"},
+			SideEffects:             &sideNone,
+			FailurePolicy:           &fail,
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{
+					Path: &path,
+				},
+			},
+			Rules: []admissionv1.RuleWithOperations{{
+				Operations: []admissionv1.OperationType{admissionv1.Create, admissionv1.Update},
+				Rule: admissionv1.Rule{
+					APIGroups:   []string{"compute.nutgraf.in"},
+					APIVersions: []string{"v1alpha1"},
+					Resources:   []string{"previewaccesses"},
+				},
+			}},
+		}},
+	}
+}
+
+// StartEnvtest boots an isolated kube-apiserver + etcd instance on 127.0.0.1:0,
+// installs Kamarkat CRDs and PreviewAccess validating webhook, and writes a kubeconfig.
+func StartEnvtest(assetsDir, kubeconfigPath string) (*envtest.Environment, *rest.Config, error) {
+	crds, err := buildCRDs()
+	if err != nil {
+		return nil, nil, err
+	}
+	env := &envtest.Environment{
+		BinaryAssetsDirectory: assetsDir,
+		CRDs:                  crds,
+		WebhookInstallOptions: envtest.WebhookInstallOptions{
+			ValidatingWebhooks: []*admissionv1.ValidatingWebhookConfiguration{previewValidatingWebhook()},
+		},
+	}
+	env.ControlPlane.GetAPIServer().Configure().Set("service-node-port-range", "31000-32767")
+	cfg, err := env.Start()
+	if err != nil {
+		return nil, nil, fmt.Errorf("starting envtest (kube-apiserver + etcd): %w", err)
+	}
+	if err := writeKubeconfig(cfg, kubeconfigPath); err != nil {
+		_ = env.Stop()
+		return nil, nil, fmt.Errorf("writing kubeconfig: %w", err)
+	}
+	return env, cfg, nil
+}
+
+func writeKubeconfig(rc *rest.Config, path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	kc := clientcmdapi.NewConfig()
+	kc.Clusters["kakt-emu"] = &clientcmdapi.Cluster{
+		Server:                   rc.Host,
+		CertificateAuthorityData: rc.CAData,
+		InsecureSkipTLSVerify:    rc.Insecure,
+	}
+	kc.AuthInfos["kakt-emu-admin"] = &clientcmdapi.AuthInfo{
+		ClientCertificateData: rc.CertData,
+		ClientKeyData:         rc.KeyData,
+		Token:                 rc.BearerToken,
+	}
+	kc.Contexts["kakt-emu"] = &clientcmdapi.Context{
+		Cluster:  "kakt-emu",
+		AuthInfo: "kakt-emu-admin",
+	}
+	kc.CurrentContext = "kakt-emu"
+	return clientcmd.WriteToFile(*kc, path)
+}
+
+// SeedBaselineResources creates the burst-tenant PriorityClass, tenant and
+// platform namespaces (with PSA enforce=restricted), Kyverno-equivalent
+// ValidatingAdmissionPolicy for @sha256: digests, and materialized Secrets/ConfigMaps.
+func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep Endpoints) error {
+	// 1. PriorityClass: burst-tenant (required by EphemeralJob pods)
+	pc := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "burst-tenant"},
+		Value:      100000,
+	}
+	if err := ensureCreate(ctx, c, pc); err != nil {
+		return fmt.Errorf("seeding PriorityClass burst-tenant: %w", err)
+	}
+
+	// 2. Platform namespace
+	platNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: cfg.PlatformNamespace,
+			Labels: map[string]string{
+				"pod-security.kubernetes.io/enforce": "restricted",
+			},
+		},
+	}
+	if err := ensureCreate(ctx, c, platNS); err != nil {
+		return fmt.Errorf("seeding platform namespace: %w", err)
+	}
+
+	// 3. Consumer application namespace with ADR-088, ADR-108 & PSA restricted labels
+	appNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: cfg.Namespace,
+			Labels: map[string]string{
+				"tenant-id":                          cfg.TenantID,
+				"app-id":                             cfg.AppID,
+				"pod-security.kubernetes.io/enforce": "restricted",
+				"pod-security.kubernetes.io/warn":    "restricted",
+				"pod-security.kubernetes.io/audit":   "restricted",
+			},
+			Annotations: map[string]string{
+				"preview-access.kamarkat.io/app-origin": cfg.AppOrigin,
+			},
+		},
+	}
+	if err := ensureNamespace(ctx, c, appNS); err != nil {
+		return fmt.Errorf("seeding app namespace: %w", err)
+	}
+
+	// 4. Default ServiceAccount inside app namespace (for TokenRequest / TokenReview)
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: cfg.Namespace},
+	}
+	if err := ensureCreate(ctx, c, sa); err != nil {
+		return fmt.Errorf("seeding default ServiceAccount: %w", err)
+	}
+
+	// 4b. Seed virtual worker Nodes matching Kamarkat placement.go selectors (home & burst)
+	for _, n := range []struct {
+		name string
+		loc  string
+	}{
+		{"kakt-emu-home", "on-prem"},
+		{"kakt-emu-burst", "hetzner"},
+	} {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: n.name,
+				Labels: map[string]string{
+					"node-role.kubernetes.io/worker": "",
+					"workload-location":              n.loc,
+				},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{
+					Type:   corev1.NodeReady,
+					Status: corev1.ConditionTrue,
+				}},
+			},
+		}
+		if err := ensureCreate(ctx, c, node); err != nil {
+			return fmt.Errorf("seeding virtual node %s: %w", n.name, err)
+		}
+	}
+
+	// 5. Kyverno-equivalent ValidatingAdmissionPolicy enforcing @sha256: on EphemeralJob
+	fail := admissionv1.Fail
+	vap := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "kamarkat-require-image-digest"},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: &fail,
+			MatchConstraints: &admissionv1.MatchResources{
+				ResourceRules: []admissionv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionv1.RuleWithOperations{
+						Operations: []admissionv1.OperationType{admissionv1.Create, admissionv1.Update},
+						Rule: admissionv1.Rule{
+							APIGroups:   []string{"compute.nutgraf.in"},
+							APIVersions: []string{"v1alpha1"},
+							Resources:   []string{"ephemeraljobs"},
+						},
+					},
+				}},
+			},
+			Validations: []admissionv1.Validation{{
+				Expression: `object.spec.image.matches('^[a-zA-Z0-9_./-]+@sha256:[a-fA-F0-9]{64}$')`,
+				Message:    "EphemeralJob spec.image must be digest-pinned (<repo>@sha256:<64-hex>)",
+			}},
+		},
+	}
+	if err := ensureCreate(ctx, c, vap); err != nil {
+		return fmt.Errorf("seeding ValidatingAdmissionPolicy: %w", err)
+	}
+	vapb := &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "kamarkat-require-image-digest-binding"},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        vap.Name,
+			ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+		},
+	}
+	if err := ensureCreate(ctx, c, vapb); err != nil {
+		return fmt.Errorf("seeding ValidatingAdmissionPolicyBinding: %w", err)
+	}
+
+	// 6. Materialize universal-tenant ConfigMaps and Secrets
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-public-endpoint", Namespace: cfg.Namespace},
+		Data: map[string]string{
+			"PUBLIC_BASE_URL": ep.Gateway,
+			"OIDC_ISSUER_URL": ep.OIDCIssuer,
+			"OIDC_JWKS_URL":   ep.JWKS,
+		},
+	}
+	if err := ensureCreate(ctx, c, cm); err != nil {
+		return err
+	}
+	if fleetID := strings.ToLower(strings.TrimSpace(cfg.AppID)); fleetID != "" {
+		s3Cfg := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-config", Namespace: cfg.Namespace},
+			Data: map[string]string{
+				"S3_ENDPOINT_URL":     ep.S3,
+				"S3_BUCKET_NAME":      "waypoint-s3-dev",
+				"S3_FORCE_PATH_STYLE": "true",
+			},
+		}
+		if err := ensureCreate(ctx, c, s3Cfg); err != nil {
+			return err
+		}
+		s3Sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-sdk-secrets", Namespace: cfg.Namespace},
+			StringData: map[string]string{
+				"S3_ACCESS_KEY_ID":     "emu-s3-access",
+				"S3_SECRET_ACCESS_KEY": "emu-s3-secret",
+			},
+		}
+		if err := ensureCreate(ctx, c, s3Sec); err != nil {
+			return err
+		}
+	}
+	for secName, kv := range cfg.Secrets {
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secName, Namespace: cfg.Namespace},
+			StringData: kv,
+		}
+		if err := ensureCreate(ctx, c, sec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureNamespace(ctx context.Context, c client.Client, want *corev1.Namespace) error {
+	err := c.Create(ctx, want)
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	var cur corev1.Namespace
+	if gErr := c.Get(ctx, client.ObjectKey{Name: want.Name}, &cur); gErr != nil {
+		return gErr
+	}
+	if cur.Labels == nil {
+		cur.Labels = map[string]string{}
+	}
+	for k, v := range want.Labels {
+		cur.Labels[k] = v
+	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	for k, v := range want.Annotations {
+		cur.Annotations[k] = v
+	}
+	return c.Update(ctx, &cur)
+}
+
+func ensureCreate(ctx context.Context, c client.Client, obj client.Object) error {
+	err := c.Create(ctx, obj)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}

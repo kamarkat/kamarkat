@@ -12,6 +12,7 @@ require (
 
 require (
 	github.com/cloudnative-pg/cloudnative-pg v1.28.1
+	github.com/kamarkat/kamarkat/operators/ephemeral-job-operator v0.0.0-00010101000000-000000000000
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-logr/logr v1.4.3
 	github.com/go-playground/validator/v10 v10.30.1
@@ -177,3 +178,5 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.2 // indirect
 )
+
+replace github.com/kamarkat/kamarkat/operators/ephemeral-job-operator => ./operators/ephemeral-job-operator

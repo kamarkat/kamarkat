@@ -63,6 +63,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newPromoteCmd(), newSyncCmd())
 	rootCmd.AddCommand(newBootstrapDayZeroCmd())
 	rootCmd.AddCommand(newMCPCmd())
+	rootCmd.AddCommand(newEmuCmd())
 
 	return rootCmd
 }

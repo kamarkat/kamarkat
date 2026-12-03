@@ -1,0 +1,550 @@
+package emulator
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
+
+	computev1alpha1 "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/api/v1alpha1"
+	ejoembedded "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/pkg/embedded"
+)
+
+// Emulator is a running Agent Sandbox Mode instance of Kamarkat.
+type Emulator struct {
+	Config     Config
+	Descriptor InstanceDescriptor
+	RESTConfig *rest.Config
+	Client     client.Client
+	Clientset  kubernetes.Interface
+	Events     *EventLog
+	Gateway    *GatewayServer
+	OIDC       *OIDCServer
+	PodRunner  *PodRunner
+	NetGuard   *NetworkPolicyGuard
+
+	testEnv *envtest.Environment
+	servers []*http.Server
+	cancel  context.CancelFunc
+
+	snapMu    sync.Mutex
+	snapshots map[string]snapshotState
+}
+
+type snapshotState struct {
+	CreatedAt time.Time
+	S3Keys    map[string][]byte
+}
+
+// Start boots a complete isolated Kamarkat Emulator instance.
+func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) {
+	if stateDir == "" {
+		var err error
+		stateDir, err = os.MkdirTemp("", "kakt-emu-*")
+		if err != nil {
+			return nil, fmt.Errorf("creating temp state dir: %w", err)
+		}
+	} else if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating state dir: %w", err)
+	}
+
+	idBytes := make([]byte, 6)
+	_, _ = rand.Read(idBytes)
+	instanceID := hex.EncodeToString(idBytes)
+
+	pki, err := GenerateLocalPKI(filepath.Join(stateDir, "pki"), instanceID, cfg.PreviewDomain)
+	if err != nil {
+		return nil, err
+	}
+	assetsDir, err := ResolveEnvtestAssets()
+	if err != nil {
+		return nil, err
+	}
+
+	events := NewEventLog(500)
+	oidc, err := NewOIDCServer(events)
+	if err != nil {
+		return nil, err
+	}
+	gw, err := NewGatewayServer(oidc, events, pki.CACertPEM, cfg.Capabilities, cfg.TenantID, cfg.UpstreamBFF)
+	if err != nil {
+		return nil, err
+	}
+
+	emu := &Emulator{
+		Config:    cfg,
+		Events:    events,
+		Gateway:   gw,
+		OIDC:      oidc,
+		snapshots: map[string]snapshotState{},
+	}
+
+	// Start HTTP listeners first on :0 so Endpoints are known before seeding.
+	oidcURL, oidcSrv, err := startHTTP(oidc.Handler())
+	if err != nil {
+		return nil, err
+	}
+	oidc.Issuer = oidcURL
+	emu.servers = append(emu.servers, oidcSrv)
+
+	gwURL, gwSrv, err := startHTTP(gw.GatewayHandler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	s3URL, s3Srv, err := startHTTP(gw.S3Handler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	wsURL, wsSrv, err := startHTTP(gw.WorkspaceSyncHandler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	vaultURL, vaultSrv, err := startHTTP(gw.AgentVaultHandler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	otlpURL, otlpSrv, err := startHTTP(gw.OTLPHandler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.servers = append(emu.servers, gwSrv, s3Srv, wsSrv, vaultSrv, otlpSrv)
+
+	var creditsURL, billingURL string
+	if cfg.Capabilities.Credits {
+		var cs *http.Server
+		creditsURL, cs, err = startHTTP(gw.CreditsHandler())
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		emu.servers = append(emu.servers, cs)
+	}
+	if cfg.Capabilities.Billing {
+		var bs *http.Server
+		billingURL, bs, err = startHTTP(gw.BillingHandler())
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		emu.servers = append(emu.servers, bs)
+	}
+
+	// Boot real kube-apiserver + etcd (envtest)
+	kubeconfigPath := filepath.Join(stateDir, "kubeconfig")
+	testEnv, restCfg, err := StartEnvtest(assetsDir, kubeconfigPath)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.testEnv = testEnv
+	emu.RESTConfig = restCfg
+
+	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
+	scheme := NewScheme()
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                server.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Host:    testEnv.WebhookInstallOptions.LocalServingHost,
+			Port:    testEnv.WebhookInstallOptions.LocalServingPort,
+			CertDir: testEnv.WebhookInstallOptions.LocalServingCertDir,
+		}),
+	})
+	if err != nil {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("creating controller manager: %w", err)
+	}
+
+	clientset, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	directClient, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.Client = directClient
+	emu.Clientset = clientset
+
+	// Register real EphemeralJob + PreviewAccess operators
+	runCtx, runCancel := context.WithCancel(ctx)
+	emu.cancel = runCancel
+
+	previewSurface, err := ejoembedded.SetupWithManager(runCtx, mgr, clientset, ejoembedded.Options{
+		ProvisioningBudget: 15 * time.Second,
+		NetworkPolicy:      cfg.NetworkPolicy,
+		PreviewDomain:      cfg.PreviewDomain,
+		PlatformNamespace:  cfg.PlatformNamespace,
+		OIDCIssuer:         oidcURL,
+		OIDCJWKSURL:        oidcURL + "/jwks.json",
+		Logger:             logr.Discard(),
+	})
+	if err != nil {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("setting up embedded Kamarkat operators: %w", err)
+	}
+
+	previewAppURL, previewAppSrv, err := startHTTP(previewSurface.AppAPI)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	gw.PreviewAppAPI = previewSurface.AppAPI
+	previewHostURL, previewHostSrv, err := startHTTPS(previewSurface.Previews, pki.ServerCertPath, pki.ServerKeyPath)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.servers = append(emu.servers, previewAppSrv, previewHostSrv)
+
+	// Setup Custom #2 (Userspace Cilium Guard) & Custom #1 (Process Workload Runner)
+	allowedAddrs := map[string]bool{
+		hostPortFromURL(oidcURL):        true,
+		hostPortFromURL(gwURL):          true,
+		hostPortFromURL(s3URL):          true,
+		hostPortFromURL(wsURL):          true,
+		hostPortFromURL(vaultURL):       true,
+		hostPortFromURL(otlpURL):        true,
+		hostPortFromURL(previewAppURL):  true,
+		hostPortFromURL(previewHostURL): true,
+	}
+	for _, h := range cfg.AllowedEgressHosts {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		if strings.Contains(lh, ":") {
+			allowedAddrs[lh] = true
+		}
+	}
+	guard := &NetworkPolicyGuard{
+		Client:       directClient,
+		Events:       events,
+		AllowedAddrs: allowedAddrs,
+		ExtraFQDNs:   cfg.AllowedEgressHosts,
+	}
+	podRunner := NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
+	podRunner.AgentServeURL = cfg.AgentServeURL
+	if err := podRunner.SetupWithManager(mgr); err != nil {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("setting up PodRunner: %w", err)
+	}
+	emu.NetGuard = guard
+	emu.PodRunner = podRunner
+
+	// Control plane /__emu/* + MCP HTTP endpoint
+	ctrlURL, ctrlSrv, err := startHTTP(emu.controlHandler())
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.servers = append(emu.servers, ctrlSrv)
+
+	ep := Endpoints{
+		K8sAPI:        restCfg.Host,
+		Control:       ctrlURL,
+		OIDCIssuer:    oidcURL,
+		JWKS:          oidcURL + "/jwks.json",
+		Gateway:       gwURL,
+		PreviewAppAPI: previewAppURL,
+		PreviewHost:   previewHostURL,
+		S3:            s3URL,
+		WorkspaceSync: wsURL,
+		AgentVault:    vaultURL,
+		Credits:       creditsURL,
+		Billing:       billingURL,
+		OTLP:          otlpURL,
+		MCP:           ctrlURL + "/__emu/mcp",
+	}
+
+	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("seeding baseline resources: %w", err)
+	}
+
+	pgid, _ := syscall.Getpgid(os.Getpid())
+	emu.Descriptor = InstanceDescriptor{
+		ID:             instanceID,
+		Name:           cfg.Name,
+		PID:            os.Getpid(),
+		PGID:           pgid,
+		ConfigHash:     cfg.CanonicalHash(),
+		Namespace:      cfg.Namespace,
+		TenantID:       cfg.TenantID,
+		AppID:          cfg.AppID,
+		StateDir:       stateDir,
+		KubeconfigPath: kubeconfigPath,
+		CACertPath:     pki.CACertPath,
+		StartedAt:      time.Now().UTC(),
+		Endpoints:      ep,
+	}
+
+	go func() {
+		_ = mgr.Start(runCtx)
+	}()
+
+	// Wait briefly for webhook server and manager cache sync
+	if !mgr.GetCache().WaitForCacheSync(runCtx) {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("controller-runtime cache failed to sync")
+	}
+
+	return emu, nil
+}
+
+// Stop shuts down child workload processes, HTTP servers, controller manager, and envtest.
+func (e *Emulator) Stop() error {
+	if e.PodRunner != nil {
+		e.PodRunner.StopAll()
+	}
+	if e.cancel != nil {
+		e.cancel()
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, s := range e.servers {
+		if s != nil {
+			_ = s.Shutdown(sctx)
+		}
+	}
+	if e.testEnv != nil {
+		return e.testEnv.Stop()
+	}
+	return nil
+}
+
+func (e *Emulator) controlHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /__emu/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"status": "ok", "id": e.Descriptor.ID, "name": e.Descriptor.Name})
+	})
+	mux.HandleFunc("GET /__emu/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, e.Descriptor)
+	})
+	mux.HandleFunc("GET /__emu/events", func(w http.ResponseWriter, r *http.Request) {
+		kind := r.URL.Query().Get("kind")
+		writeJSONResp(w, http.StatusOK, map[string]any{"events": e.Events.List(kind)})
+	})
+	mux.HandleFunc("GET /__emu/logs/{ns}/{pod}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(e.PodRunner.Logs(r.PathValue("ns"), r.PathValue("pod"))))
+	})
+	mux.HandleFunc("POST /__emu/reset", func(w http.ResponseWriter, r *http.Request) {
+		if err := e.resetState(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"reset": true})
+	})
+	mux.HandleFunc("POST /__emu/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			name = "default"
+		}
+		snap := snapshotState{CreatedAt: time.Now().UTC(), S3Keys: map[string][]byte{}}
+		for _, k := range e.Gateway.S3.Keys() {
+			if v, ok := e.Gateway.S3.Get(k); ok {
+				cp := make([]byte, len(v))
+				copy(cp, v)
+				snap.S3Keys[k] = cp
+			}
+		}
+		e.snapMu.Lock()
+		e.snapshots[name] = snap
+		e.snapMu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{"snapshot": name, "createdAt": snap.CreatedAt})
+	})
+	mux.HandleFunc("POST /__emu/restore", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			name = "default"
+		}
+		e.snapMu.Lock()
+		snap, ok := e.snapshots[name]
+		e.snapMu.Unlock()
+		if err := e.resetState(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if ok {
+			for k, v := range snap.S3Keys {
+				e.Gateway.S3.Put(k, v)
+			}
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"restored": name, "hadSnapshot": ok})
+	})
+	mux.HandleFunc("POST /__emu/faults", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Namespace string `json:"namespace"`
+			Pod       string `json:"pod"`
+			Reason    string `json:"reason"` // NotTriggerScaleUp | TriggeredScaleUp
+			Message   string `json:"message"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Namespace == "" {
+			req.Namespace = e.Config.Namespace
+		}
+		if req.Reason == "" {
+			req.Reason = "NotTriggerScaleUp"
+		}
+		if req.Message == "" {
+			req.Message = "injected fault via /__emu/faults"
+		}
+		ev := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "emu-fault-",
+				Namespace:    req.Namespace,
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: req.Namespace,
+				Name:      req.Pod,
+			},
+			Reason:  req.Reason,
+			Message: req.Message,
+			Type:    corev1.EventTypeWarning,
+			Source:  corev1.EventSource{Component: "cluster-autoscaler"},
+		}
+		if err := e.Client.Create(r.Context(), ev); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		e.Events.Record(EventRecord{Kind: "fault", Namespace: req.Namespace, Pod: req.Pod, Target: req.Reason, Message: req.Message})
+		writeJSONResp(w, http.StatusCreated, map[string]any{"injected": req.Reason, "event": ev.Name})
+	})
+	mux.HandleFunc("GET /__emu/census", func(w http.ResponseWriter, r *http.Request) {
+		report, err := e.Census(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSONResp(w, http.StatusOK, report)
+	})
+	// Forward OIDC mint convenience
+	mux.HandleFunc("POST /__emu/auth/token", func(w http.ResponseWriter, r *http.Request) {
+		e.OIDC.Handler().ServeHTTP(w, r)
+	})
+	return mux
+}
+
+// CensusReport detects leaked resources across tests (alchemy nuke census pattern).
+type CensusReport struct {
+	Clean          bool     `json:"clean"`
+	EphemeralJobs  []string `json:"ephemeralJobs,omitempty"`
+	PreviewAccess  []string `json:"previewAccesses,omitempty"`
+	ActiveProcs    int      `json:"activeProcs"`
+	S3ObjectCount  int      `json:"s3ObjectCount"`
+	NetworkDenials int      `json:"networkDenials"`
+}
+
+func (e *Emulator) Census(ctx context.Context) (CensusReport, error) {
+	var jobs computev1alpha1.EphemeralJobList
+	if err := e.Client.List(ctx, &jobs, client.InNamespace(e.Config.Namespace)); err != nil {
+		return CensusReport{}, err
+	}
+	var previews computev1alpha1.PreviewAccessList
+	if err := e.Client.List(ctx, &previews, client.InNamespace(e.Config.Namespace)); err != nil {
+		return CensusReport{}, err
+	}
+	rep := CensusReport{
+		ActiveProcs:    e.PodRunner.ActiveCount(),
+		S3ObjectCount:  len(e.Gateway.S3.Keys()),
+		NetworkDenials: len(e.Events.List("network_denied")),
+	}
+	for _, j := range jobs.Items {
+		rep.EphemeralJobs = append(rep.EphemeralJobs, j.Name)
+	}
+	for _, p := range previews.Items {
+		rep.PreviewAccess = append(rep.PreviewAccess, p.Name)
+	}
+	rep.Clean = len(rep.EphemeralJobs) == 0 && len(rep.PreviewAccess) == 0 && rep.ActiveProcs == 0
+	return rep, nil
+}
+
+func (e *Emulator) resetState(ctx context.Context) error {
+	e.PodRunner.StopAll()
+	var previews computev1alpha1.PreviewAccessList
+	if err := e.Client.List(ctx, &previews, client.InNamespace(e.Config.Namespace)); err == nil {
+		for i := range previews.Items {
+			_ = e.Client.Delete(ctx, &previews.Items[i])
+		}
+	}
+	var jobs computev1alpha1.EphemeralJobList
+	if err := e.Client.List(ctx, &jobs, client.InNamespace(e.Config.Namespace)); err == nil {
+		for i := range jobs.Items {
+			_ = e.Client.Delete(ctx, &jobs.Items[i])
+		}
+	}
+	e.Gateway.S3.Reset()
+	e.Gateway.Credits.Reset()
+	e.Gateway.Billing.Reset()
+	e.Gateway.OTLP.Reset()
+	e.Gateway.Vault.Reset()
+	e.Events.Reset()
+	return nil
+}
+
+func startHTTP(h http.Handler) (string, *http.Server, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return "http://" + ln.Addr().String(), srv, nil
+}
+
+func startHTTPS(h http.Handler, certPath, keyPath string) (string, *http.Server, error) {
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return "", nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(tlsLn) }()
+	return "https://" + ln.Addr().String(), srv, nil
+}
+
+func hostPortFromURL(raw string) string {
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://")
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	_ = host
+	return trimmed
+}
