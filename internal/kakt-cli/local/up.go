@@ -10,6 +10,7 @@ import (
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/binaries"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
 )
 
@@ -104,9 +105,9 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read box at %s: %w", absGitops, err)
 		}
-		if box.Decl.Provider != "local" {
+		if box.Decl.Provider != constants.ProviderLocal {
 			return nil, fmt.Errorf("--gitops-dir %s declares provider %q, expected %q",
-				absGitops, box.Decl.Provider, "local")
+				absGitops, box.Decl.Provider, constants.ProviderLocal)
 		}
 	}
 
@@ -255,7 +256,7 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 			"--git-org", st.GiteaUser,
 			"--domain", "localtest.me",
 			"--preview-domain", "preview.localtest.me",
-			"--provider", "local",
+			"--provider", constants.ProviderLocal,
 			"--region", "local",
 			"--workers", "0",
 			"--bundle-version", st.BundleVersion,

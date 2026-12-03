@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/teardown"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
@@ -88,7 +89,7 @@ func runTeardownBox(ctx context.Context, gitopsDir, box string, confirm, infraOn
 		return err
 	}
 	boxScope := hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.BoxID}
-	token, err := access.Provider(ctx, hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}, "hetzner")
+	token, err := access.Provider(ctx, hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}, constants.ProviderHetzner)
 	if err != nil {
 		return err
 	}

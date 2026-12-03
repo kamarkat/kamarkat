@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/health"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
 	"github.com/kamarkat/kamarkat/internal/platform/embedded"
@@ -175,7 +176,7 @@ of them: what runs is what the release contains.`,
 			// The hybrid cell still joins home-lab nodes to its own hub, because
 			// ADR-046 left it no other worker capacity; it is retired by ADR-075's
 			// exit condition and this exception goes with it.
-			if decl.OnPrem && decl.Provider != "hybrid" {
+			if decl.OnPrem && decl.Provider != constants.ProviderHybrid {
 				return fmt.Errorf("registry/clusters/%s/values.yaml declares onPrem.enabled on a "+
 					"management cluster.\n\n"+
 					"On-premises nodes are capacity for a MANAGED cluster serving dev -- your own\n"+

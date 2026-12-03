@@ -8,6 +8,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/browser"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/opstore"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
@@ -369,10 +370,10 @@ func Interactive() bool { return interactive() }
 // keeps two tokens rather than one that is sometimes wrong.
 func providerTokenPath(provider string) string {
 	p := strings.TrimSpace(strings.ToLower(provider))
-	if p == "" || p == "hybrid" {
+	if p == "" || p == constants.ProviderHybrid {
 		// Hybrid clusters' cloud half is Hetzner's (ADR-046), so the token is the
 		// same one under the same name.
-		p = "hetzner"
+		p = constants.ProviderHetzner
 	}
 	return p + "/token"
 }

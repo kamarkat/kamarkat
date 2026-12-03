@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 )
 
 // AddWorkloadCluster hydrates templates/workload-cluster into a tenant repository
@@ -167,7 +169,7 @@ func (w WorkloadCluster) Add() ([]string, error) {
 	// carrying shared-cnpg never applied, and a bootstrap that failed an hour
 	// later on "the spoke's shared-cnpg has no ready instance". Declaration is
 	// the last point where the cause is still one field.
-	if w.Provider != "hybrid" && w.Workers <= 0 {
+	if w.Provider != constants.ProviderHybrid && w.Workers <= 0 {
 		return nil, fmt.Errorf("cluster %q would have no capacity: --workers is %d and %s has "+
 			"no on-premises nodes to fall back on, so nothing could ever schedule there.\n\n"+
 			"Pass --workers >= 1", w.Name, w.Workers, w.Provider)

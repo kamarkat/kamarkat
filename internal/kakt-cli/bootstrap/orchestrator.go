@@ -470,7 +470,7 @@ func (o *Orchestrator) runFresh(ctx context.Context, stateMgr *state.StateManage
 	}
 
 	// ── Phase 8: Cleanup bootstrap cluster ────────────────────────────
-	if !o.KeepBootstrap && o.providerName() != "local" {
+	if !o.KeepBootstrap && o.providerName() != constants.ProviderLocal {
 		fmt.Println("\n[cleanup] Deleting bootstrap cluster...")
 		kindMgr := &KindManager{ClusterName: o.ClusterName}
 		if err := kindMgr.Delete(ctx); err != nil {
@@ -1585,7 +1585,7 @@ func (o *Orchestrator) installCAPI(ctx context.Context, kubeconfig, contextName 
 		Providers:  o.Provider.CAPIProviders(),
 		Debug:      o.Debug,
 	}
-	if o.providerName() == "local" {
+	if o.providerName() == constants.ProviderLocal {
 		if err := capiInstaller.EnsureCertManager(ctx); err != nil {
 			return fmt.Errorf("failed to ensure cert-manager: %w", err)
 		}
@@ -2529,7 +2529,7 @@ func (o *Orchestrator) getArgoCDPassword(ctx context.Context, kubeconfig string)
 }
 
 func (o *Orchestrator) checkKindClusterExists() error {
-	if o.providerName() == "local" || o.BootstrapContext != "" {
+	if o.providerName() == constants.ProviderLocal || o.BootstrapContext != "" {
 		return nil
 	}
 	cmd := exec.Command("kind", "get", "clusters")
@@ -2548,7 +2548,7 @@ func (o *Orchestrator) checkKindClusterExists() error {
 // ──────────────────────────────────────────────────────────────────────────
 
 func (o *Orchestrator) waitForPlatformOperators(ctx context.Context, kubeconfig string) error {
-	if o.providerName() == "local" {
+	if o.providerName() == constants.ProviderLocal {
 		patterns := append([]string{"cert-manager", "cnpg", "externalsecret"}, o.Provider.OperatorWebhookPatterns()...)
 		waiter := &health.HealthWaiter{
 			Checkers: []health.HealthChecker{
@@ -2675,7 +2675,7 @@ func (o *Orchestrator) instanceRepoURL() (string, error) {
 	if o.InstanceRepoURL != "" {
 		return o.InstanceRepoURL, nil
 	}
-	if o.GitopsDir != "" && o.providerName() == "local" {
+	if o.GitopsDir != "" && o.providerName() == constants.ProviderLocal {
 		if bv, err := ReadBoxValues(o.GitopsDir, o.ClusterName); err == nil && strings.TrimSpace(bv.InstanceRepoURL) != "" {
 			return strings.TrimSpace(bv.InstanceRepoURL), nil
 		}

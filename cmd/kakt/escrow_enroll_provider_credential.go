@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/spf13/cobra"
 )
@@ -63,7 +64,7 @@ a process list, and it is never printed back.
 		"the box's repository, which declares its escrow and its box id")
 	f.StringVar(&o.cluster, "cluster", "", "the cluster whose declaration to read (required)")
 	f.StringVar(&o.box, "box", "", "the logical hub, if it is not the one the declaration names")
-	f.StringVar(&o.provider, "provider", "hetzner", "the provider this credential is for")
+	f.StringVar(&o.provider, "provider", constants.ProviderHetzner, "the provider this credential is for")
 	f.BoolVar(&o.rotate, "rotate", false,
 		"replace an already-escrowed credential. Deliberate, and separate from enrolment, "+
 			"so an ordinary re-run can never overwrite one by accident")

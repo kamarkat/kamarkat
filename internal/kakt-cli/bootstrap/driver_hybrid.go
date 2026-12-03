@@ -9,6 +9,7 @@ import (
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/cluster"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/preflight"
 )
 
@@ -49,7 +50,7 @@ type HybridDriver struct {
 
 // ── CloudDriver interface ──────────────────────────────────────────────────
 
-func (d *HybridDriver) Name() string { return "hybrid" }
+func (d *HybridDriver) Name() string { return constants.ProviderHybrid }
 
 // CAPIPlacement keeps this cell's CAPI controllers off the tenant's premises.
 //

@@ -52,7 +52,7 @@ func NewLocalProvider(clusterName string, debug bool) *LocalProvider {
 	}
 }
 
-func (p *LocalProvider) Name() string { return "local" }
+func (p *LocalProvider) Name() string { return constants.ProviderLocal }
 
 func (p *LocalProvider) Capabilities() CapabilityContract {
 	return CapabilityContract{

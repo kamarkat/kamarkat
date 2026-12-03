@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/kamarkat/kamarkat/internal/assets"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
@@ -248,7 +249,7 @@ path and its backup prefix for their whole lives.`,
 	f.StringVar(&workloadCluster.GitopsDir, "gitops-dir", ".", "the tenant repository")
 	f.StringVar(&workloadCluster.MgmtCluster, "mgmt-cluster", "", "the management cluster that creates this one; read from registry/box.yaml when unset")
 	f.StringVar(&workloadCluster.Name, "name", "", "the workload cluster's name, and what applications target (required)")
-	f.StringVar(&workloadCluster.Provider, "provider", "hetzner", "cloud provider")
+	f.StringVar(&workloadCluster.Provider, "provider", constants.ProviderHetzner, "cloud provider")
 	f.StringVar(&workloadCluster.Region, "region", "hel1", "cloud region")
 	// This cluster's, not the hub's (ADR-111 Revision 7). The management cluster
 	// declares no environment; a workload cluster declares the stage it serves,
@@ -379,14 +380,14 @@ func runAddWorkloadCluster(cmd *cobra.Command, args []string) error {
 	// typed here would be silently dropped by the hybrid composition -- which
 	// carries no replicas patch -- so it is refused instead of ignored.
 	switch {
-	case workloadCluster.Provider == "hybrid" && workloadClusterWorkers > 0:
+	case workloadCluster.Provider == constants.ProviderHybrid && workloadClusterWorkers > 0:
 		return fmt.Errorf("--workers %d is not applicable on hybrid: a hybrid cluster runs on "+
 			"the nodes on your own premises and buys none (ADR-075).\n\n"+
 			"Its capacity is the home-workers list in "+
 			"registry/clusters/%s/infrastructure/spokepool.yaml, which you fill in with "+
 			"your own hardware and provision with scripts/hybrid/provision-flatcar-worker.sh.\n\n"+
 			"Re-run without --workers, then edit that list", workloadClusterWorkers, workloadCluster.Name)
-	case workloadCluster.Provider == "hybrid":
+	case workloadCluster.Provider == constants.ProviderHybrid:
 		workloadCluster.Workers = 0
 	case workloadClusterWorkers < 0:
 		workloadCluster.Workers = 2
@@ -415,7 +416,7 @@ func runAddWorkloadCluster(cmd *cobra.Command, args []string) error {
 	for _, p := range written {
 		fmt.Printf("  %s\n", p)
 	}
-	if workloadCluster.Provider == "hybrid" {
+	if workloadCluster.Provider == constants.ProviderHybrid {
 		fmt.Printf("\n! %s has NO capacity yet.\n", workloadCluster.Name)
 		fmt.Println("  A hybrid cluster runs on your own premises alone, and the claim ships")
 		fmt.Println("  home-workers: '[]'. Until you name real hardware there, its only node is")
@@ -506,7 +507,7 @@ func finalizeCluster(ctx context.Context, gitopsDir, mgmtCluster, name, provider
 	id := hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}
 
 	// Preflight 4: Target provider configuration exists
-	if provider != "hybrid" {
+	if provider != constants.ProviderHybrid {
 		if _, err := access.Provider(ctx, id, provider); err != nil {
 			return fmt.Errorf("preflight check failed: provider credentials for %q absent in escrow: %w",
 				provider, err)

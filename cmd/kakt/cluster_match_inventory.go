@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/spf13/cobra"
 )
@@ -112,7 +113,7 @@ func runClusterMatchInventory(ctx context.Context, o matchOpts) error {
 	if declaring == "" {
 		declaring = o.cluster
 	}
-	token, err := hubaccess.ProviderToken(ctx, o.gitops, declaring, "hetzner")
+	token, err := hubaccess.ProviderToken(ctx, o.gitops, declaring, constants.ProviderHetzner)
 	if err != nil {
 		return err
 	}

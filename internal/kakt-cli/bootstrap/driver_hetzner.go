@@ -75,7 +75,7 @@ func (d *HetznerDriver) PlannedWorkerReplicas() int {
 
 // ── CloudDriver interface ──────────────────────────────────────────────────
 
-func (d *HetznerDriver) Name() string { return "hetzner" }
+func (d *HetznerDriver) Name() string { return constants.ProviderHetzner }
 
 // OnPremRequested reports whether this box accepts nodes on the tenant's own
 // premises (ADR-075).

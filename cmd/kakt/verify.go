@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/health"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
@@ -175,7 +176,7 @@ func isLocalParityBox(gitopsDir string) bool {
 		return true
 	}
 	if gitopsDir != "" {
-		if box, err := tenant.DiscoverBox(gitopsDir); err == nil && box.Decl.Provider == "local" {
+		if box, err := tenant.DiscoverBox(gitopsDir); err == nil && box.Decl.Provider == constants.ProviderLocal {
 			return true
 		}
 	}

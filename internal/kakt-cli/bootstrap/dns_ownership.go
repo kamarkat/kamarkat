@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/teardown"
 	"github.com/kamarkat/kamarkat/internal/platform"
 )
@@ -51,7 +52,7 @@ var dnsForeignOwners = teardown.ForeignDNSOwners
 // An API failure is reported and does not stop the run: this check must not
 // make DNS availability a precondition of bootstrapping.
 func (o *Orchestrator) checkHubHostnamesUnclaimed(ctx context.Context) error {
-	if o.providerName() == "local" {
+	if o.providerName() == constants.ProviderLocal {
 		return nil
 	}
 	owner, zone, err := teardown.DeclaredDNSOwnership(o.GitopsDir, o.ClusterName)

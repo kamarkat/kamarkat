@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/openbao"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/session"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
@@ -20,9 +21,9 @@ import (
 // with one would be the CI custody identity the architecture rejects.
 func OpenCustody(ctx context.Context, c Coordinates) (custody, box escrow.EscrowClient, who string, err error) {
 	if escrow.IsFileURL(c.EscrowURL) {
-		if c.Provider != "local" {
-			return nil, nil, "", fmt.Errorf("file-backed escrow (%s) is only valid for provider: local (got %q)",
-				c.EscrowURL, c.Provider)
+		if c.Provider != constants.ProviderLocal {
+			return nil, nil, "", fmt.Errorf("file-backed escrow (%s) is only valid for provider: %s (got %q)",
+				c.EscrowURL, constants.ProviderLocal, c.Provider)
 		}
 		box, err = escrow.NewEscrowClientForToken(ctx, c.EscrowURL, c.EscrowProjectID, "local")
 		if err != nil {

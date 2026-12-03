@@ -9,6 +9,7 @@
 package tenant
 
 import (
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/openbao"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/opstore"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
@@ -370,10 +371,10 @@ func setEnvFor(key, value string) (func(), error) {
 // on a provider the platform ships a topology for -- and hybrid only where the
 // box itself is hybrid, because a cloud box declaring a hybrid cluster has no
 // premises to run it on.
-var supportedProviders = []string{"hetzner", "hybrid"}
+var supportedProviders = []string{constants.ProviderHetzner, constants.ProviderHybrid}
 
 // boxProviders lists every provider accepted at box initialization / management bootstrap.
-var boxProviders = []string{"hetzner", "hybrid", "local"}
+var boxProviders = []string{constants.ProviderHetzner, constants.ProviderHybrid, constants.ProviderLocal}
 
 // IsSupportedBoxProvider reports whether provider is accepted for a box.
 func IsSupportedBoxProvider(provider string) bool {
@@ -386,7 +387,7 @@ func IsSupportedBoxProvider(provider string) bool {
 }
 
 // developmentOnlyProviders may be declared only by a box of the same provider.
-var developmentOnlyProviders = map[string]bool{"hybrid": true, "local": true}
+var developmentOnlyProviders = map[string]bool{constants.ProviderHybrid: true, constants.ProviderLocal: true}
 
 // environmentName is the label an environment may be. It becomes a directory in
 // the tenant's repository, a Kubernetes label value the ApplicationSets select
@@ -784,7 +785,7 @@ func (s Spec) publicTLSIssuer() string {
 	if v := strings.TrimSpace(s.PublicTLSIssuer); v != "" {
 		return v
 	}
-	if strings.TrimSpace(s.Provider) == "local" {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
 		return "mkcert-ca"
 	}
 	return publicTLSIssuer()

@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/session"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
@@ -317,9 +318,9 @@ func Open(ctx context.Context, c Coordinates) (Access, error) {
 // with its own escrow is refused before anything is read or written.
 func OpenUnbound(ctx context.Context, c Coordinates) (Access, error) {
 	if escrow.IsFileURL(c.EscrowURL) {
-		if c.Provider != "local" {
-			return nil, fmt.Errorf("file-backed escrow (%s) is only valid for provider: local (got %q)",
-				c.EscrowURL, c.Provider)
+		if c.Provider != constants.ProviderLocal {
+			return nil, fmt.Errorf("file-backed escrow (%s) is only valid for provider: %s (got %q)",
+				c.EscrowURL, constants.ProviderLocal, c.Provider)
 		}
 		store, err := escrow.NewEscrowClientForToken(ctx, c.EscrowURL, c.EscrowProjectID, "local")
 		if err != nil {

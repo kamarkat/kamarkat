@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/browser"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/opstore"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/session"
@@ -146,7 +147,7 @@ func (b *boxInit) bind(cmd *cobra.Command) {
 
 	// What a cluster declared in this box starts as. Recorded in box.yaml, and
 	// read from there by `kakt tenant add-management`.
-	f.StringVar(&b.spec.Provider, "provider", "hetzner",
+	f.StringVar(&b.spec.Provider, "provider", constants.ProviderHetzner,
 		"cloud provider, and which credentials this box needs: hetzner, hybrid, or local (development)")
 	f.StringVar(&b.spec.Region, "region", "hel1", "cloud region")
 	f.StringVar(&b.spec.RepoHostURL, "repo-host", "", "repository host URL (default: GitHub; pass Gitea URL for local mode)")
@@ -237,7 +238,7 @@ func (b *boxInit) run(cmd *cobra.Command, _ []string) error {
 	// created, so the explicit --escrow-* and credential flags cannot step past
 	// it -- they change where the escrow is read from, not which box this
 	// workstation is configured for.
-	if b.spec.Provider != "local" {
+	if b.spec.Provider != constants.ProviderLocal {
 		if box := escrow.ActiveBox(); box != "" {
 			store, _ := escrow.StorePath()
 			return fmt.Errorf(`this workstation is already configured for box %s.
@@ -343,7 +344,7 @@ none yet: %w`, err)
 		b.spec.GitOrg = org
 	}
 
-	if b.spec.Provider == "local" && b.spec.Region == "hel1" {
+	if b.spec.Provider == constants.ProviderLocal && b.spec.Region == "hel1" {
 		b.spec.Region = "local"
 	}
 	if !tenant.IsSupportedBoxProvider(b.spec.Provider) {
@@ -955,7 +956,7 @@ func (b *boxInit) escrowBoxCredentials(ctx context.Context) error {
 }
 
 func (b *boxInit) escrowProviderCredential(ctx context.Context) error {
-	if strings.TrimSpace(b.spec.Provider) == "local" {
+	if strings.TrimSpace(b.spec.Provider) == constants.ProviderLocal {
 		return nil
 	}
 	coords := b.escrowCoordinates()

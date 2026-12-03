@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/opstore"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
@@ -27,7 +28,7 @@ import (
 // one invented here.
 func ProviderCredential(provider string) (string, error) {
 	switch provider {
-	case "hetzner", "hybrid":
+	case constants.ProviderHetzner, constants.ProviderHybrid:
 		// A hybrid cell is a Hetzner control plane with home-lab workers
 		// (ADR-046), so it is created with the same credential.
 		return "HCLOUD_TOKEN", nil
@@ -106,7 +107,7 @@ func (s Secrets) hasEscrow() bool {
 // for a credential nothing consumes, and skipping the question for a hybrid one
 // produces a box whose control plane silently never joins the tailnet.
 func needsTailscale(provider string) bool {
-	return strings.TrimSpace(provider) == "hybrid"
+	return strings.TrimSpace(provider) == constants.ProviderHybrid
 }
 
 // Complete reports whether both are present. A repository is only dispatchable
@@ -120,7 +121,7 @@ func (s Secrets) Complete() bool {
 // Dispatching a hybrid box without a tailnet key produces a control plane that
 // never joins the tailnet, which is not a failure the run reports.
 func (s Secrets) CompleteFor(provider string) bool {
-	if strings.TrimSpace(provider) == "local" {
+	if strings.TrimSpace(provider) == constants.ProviderLocal {
 		return strings.TrimSpace(s.GitopsToken) != ""
 	}
 	if !s.Complete() {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/bootstrap"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/cluster"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/opstore"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/preflight"
@@ -112,7 +113,7 @@ func workerReplicasOverride() *int {
 // explicit and piped (`kakt escrow enroll-provider-credential`). A box whose
 // escrow holds none fails closed here, naming that command.
 func resolveHCloudToken(ctx context.Context, gitopsDir, clusterName string) (string, error) {
-	token, err := hubaccess.ProviderToken(ctx, gitopsDir, clusterName, "hetzner")
+	token, err := hubaccess.ProviderToken(ctx, gitopsDir, clusterName, constants.ProviderHetzner)
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +172,7 @@ sixteen hours behind a run that reported success.`,
 		"OIDC client the API server names; requires --oidc-issuer-url")
 	cmd.Flags().StringVar(&gitopsDir, "gitops-dir", "",
 		"a checkout of the tenant's own repository; the cluster is seeded with the declaration it holds (ADR-072)")
-	cmd.Flags().StringVar(&provider, "provider", "hetzner", "Infrastructure provider: hetzner (default) or hybrid (home-lab)")
+	cmd.Flags().StringVar(&provider, "provider", constants.ProviderHetzner, "Infrastructure provider: hetzner (default) or hybrid (home-lab)")
 
 	// Hetzner-specific flags (required when provider=hetzner)
 	cmd.Flags().StringVar(&region, "region", "", "Hetzner region (fsn1, nbg1, hel1)")
@@ -234,12 +235,13 @@ func validateFlags(cmd *cobra.Command, args []string) error {
 
 	// Validate provider
 	validProviders := map[string]bool{
-		"hetzner": true,
-		"hybrid":  true,
-		"local":   true,
+		constants.ProviderHetzner: true,
+		constants.ProviderHybrid:  true,
+		constants.ProviderLocal:   true,
 	}
 	if !validProviders[provider] {
-		return fmt.Errorf("invalid provider: must be 'hetzner', 'hybrid', or 'local'")
+		return fmt.Errorf("invalid provider: must be %q, %q, or %q",
+			constants.ProviderHetzner, constants.ProviderHybrid, constants.ProviderLocal)
 	}
 
 	// Validate cluster name (alphanumeric + hyphens)
@@ -256,7 +258,7 @@ func validateFlags(cmd *cobra.Command, args []string) error {
 
 	// Provider-specific validation (hetzner and hybrid share region/token requirements)
 	switch provider {
-	case "hetzner", "hybrid":
+	case constants.ProviderHetzner, constants.ProviderHybrid:
 		if region == "" {
 			return fmt.Errorf("--region is required for provider '%s'", provider)
 		}
@@ -285,12 +287,12 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	fmt.Println("🚀 Starting Hub Cluster bootstrap...")
 	fmt.Printf("   Provider: %s\n", provider)
 	fmt.Printf("   Cluster Name: %s\n", clusterName)
-	if provider == "hetzner" || provider == "hybrid" {
+	if provider == constants.ProviderHetzner || provider == constants.ProviderHybrid {
 		fmt.Printf("   OS Type: %s\n", osType)
 		fmt.Printf("   Region: %s\n", region)
 		fmt.Printf("   Network CIDR: %s\n", networkCIDR)
 	}
-	if provider == "hybrid" {
+	if provider == constants.ProviderHybrid {
 		fmt.Printf("   On-prem nodes: %v\n", onPremEnabled)
 		fmt.Printf("   Tailnet: %s\n", tailnetName)
 	}
@@ -327,7 +329,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	// hub's ONLY worker capacity home-lab nodes, so refusing it here would leave
 	// those boxes with one tainted control plane and nowhere to schedule. It keeps
 	// the hub-side join until the cell is retired.
-	if onPremEnabled && provider != "hybrid" {
+	if onPremEnabled && provider != constants.ProviderHybrid {
 		return fmt.Errorf("--on-prem is not a management cluster's setting.\n\n"+
 			"On-premises nodes are capacity for a MANAGED cluster serving dev -- your own\n"+
 			"machines, joining that cluster over your tailnet. A management cluster runs on\n"+
@@ -356,7 +358,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	// different credential than the provisioning uses would be answering about
 	// different infrastructure.
 	var admission bootstrap.Admission
-	if provider == "local" {
+	if provider == constants.ProviderLocal {
 		if gitopsDir != "" {
 			boxID, err := hubaccess.DeclaredBoxID(gitopsDir, clusterName)
 			if err != nil {
@@ -364,7 +366,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 			}
 			admission.BoxID = boxID
 		} else {
-			admission.BoxID = "local"
+			admission.BoxID = constants.ProviderLocal
 		}
 	} else {
 		providerToken, err := resolveHCloudToken(ctx, gitopsDir, clusterName)
@@ -410,7 +412,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	var bp bootstrap.Provider
 
 	switch provider {
-	case "hetzner":
+	case constants.ProviderHetzner:
 		hcloudToken := os.Getenv("HCLOUD_TOKEN")
 		driver := &bootstrap.HetznerDriver{
 			Token:             hcloudToken,
@@ -425,7 +427,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 			ClusterName:       clusterName,
 		}
 		bp = bootstrap.NewCloudProvider(driver, clusterName, debug)
-	case "hybrid":
+	case constants.ProviderHybrid:
 		hcloudToken := os.Getenv("HCLOUD_TOKEN")
 		driver := &bootstrap.HetznerDriver{
 			Token:             hcloudToken,
@@ -447,7 +449,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 			ClusterName:   clusterName,
 		}
 		bp = bootstrap.NewCloudProvider(hybridDriver, clusterName, debug)
-	case "local":
+	case constants.ProviderLocal:
 		bp = bootstrap.NewLocalProvider(clusterName, debug)
 	default:
 		return fmt.Errorf("unsupported provider: %s", provider)
@@ -495,7 +497,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 		// What admission counted, not counted again. See
 		// Orchestrator.ProviderResourcesOwned.
 		ProviderResourcesOwned: admission.Resuming,
-		KeepBootstrap:          keepBootstrap || provider == "local",
+		KeepBootstrap:          keepBootstrap || provider == constants.ProviderLocal,
 		MergeKubeconfig:        mergeKubeconfig,
 		Debug:                  debug,
 		Topology:               topology,

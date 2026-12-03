@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/hubaccess"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/teardown"
 	"github.com/spf13/cobra"
@@ -239,7 +240,7 @@ func executeTeardown(ctx context.Context, o teardownOptions) (*teardown.Orchestr
 		if err != nil {
 			return nil, err
 		}
-		token, err := esc.Provider(ctx, hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}, "hetzner")
+		token, err := esc.Provider(ctx, hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}, constants.ProviderHetzner)
 		if err != nil {
 			return nil, err
 		}
@@ -365,7 +366,7 @@ func resolveHubAccess(ctx context.Context, gitopsDir, clusterName, explicitKubec
 		kubeconfig = path
 	}
 
-	providerToken, err = access.Provider(ctx, id, "hetzner")
+	providerToken, err = access.Provider(ctx, id, constants.ProviderHetzner)
 	if err != nil {
 		cleanup()
 		return "", "", func() {}, err
