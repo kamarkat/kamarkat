@@ -5,6 +5,8 @@ on:
     branches: [main, feat/**]
     paths:
       - operators/ephemeral-job-operator/**
+      - go.mod
+      - go.sum
       # This file. A workflow that does not watch itself cannot react to
       # its own change: when the image path moved to the kamarkat
       # organisation, every workflow was edited and not one of them ran,
@@ -23,6 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Verify
+        run: |
+          go vet ./operators/ephemeral-job-operator/...
+          go test ./operators/ephemeral-job-operator/...
 
       - uses: docker/setup-buildx-action@v4
 
