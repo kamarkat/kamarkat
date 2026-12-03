@@ -63,4 +63,4 @@ Read only the reference needed for the current task:
 - **Ephemeral state:** `envtest` Kubernetes objects, S3 objects, workspace-sync snapshots, and Formance/Lago balances live in memory for the daemon lifetime (`snapshot`/`restore` work across `ensure --restore`, not across cold reboots after `/__emu/snapshot` state is removed).
 - **Host-process sandboxing (no gVisor/cgroups):** The Process Workload Runner executes `imageMap` commands as local OS child processes without `RuntimeClass: sandboxed` kernel isolation or Linux cgroup enforcement.
 - **HTTP-layer network policy only:** `CiliumNetworkPolicy` enforcement runs through `HTTP_PROXY`/`HTTPS_PROXY` (`NetworkPolicyGuard`). Direct non-HTTP L4 sockets bypass the proxy.
-- **Subset of billing/auth APIs:** Gotenberg PDF generation and unimplemented provider routes return `501`; OpenFGA requires explicit ADR-074 model wiring.
+- **Subset of billing routes:** Gotenberg PDF rendering and unimplemented gateway/billing provider routes return `501` (OpenFGA is supported in-process via `capabilities.openfga: true`).

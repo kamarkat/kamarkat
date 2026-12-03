@@ -40,6 +40,7 @@ type Config struct {
 type CapabilitiesConfig struct {
 	Credits       bool `yaml:"credits" json:"credits"`
 	Billing       bool `yaml:"billing" json:"billing"`
+	OpenFGA       bool `yaml:"openfga" json:"openfga"`
 	Observability bool `yaml:"observability" json:"observability"`
 	PlatformMCP   bool `yaml:"platformMcp" json:"platformMcp"`
 }

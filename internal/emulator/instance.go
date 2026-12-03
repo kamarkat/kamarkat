@@ -27,6 +27,7 @@ type Endpoints struct {
 	AgentVault    string `json:"agentVaultUrl"`
 	Credits       string `json:"creditsUrl,omitempty"`
 	Billing       string `json:"billingUrl,omitempty"`
+	OpenFGA       string `json:"openfgaUrl,omitempty"`
 	OTLP          string `json:"otlpUrl,omitempty"`
 	MCP           string `json:"mcpUrl,omitempty"`
 }
@@ -47,6 +48,7 @@ type InstanceDescriptor struct {
 	CACertPath     string         `json:"caCertPath"`
 	StartedAt      time.Time      `json:"startedAt"`
 	Endpoints      Endpoints      `json:"endpoints"`
+	OpenFGAToken   string         `json:"openfgaToken,omitempty"`
 	Ports          map[string]int `json:"ports,omitempty"`
 }
 
@@ -240,6 +242,15 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	}
 	if desc.Endpoints.Billing != "" {
 		env["PROVIDER_BILLING_BASE_URL"] = desc.Endpoints.Billing
+	}
+	if desc.Endpoints.OpenFGA != "" {
+		env["OPENFGA_API_URL"] = desc.Endpoints.OpenFGA
+		env["FGA_API_URL"] = desc.Endpoints.OpenFGA
+		env["OPENFGA_MAX_TUPLES_PER_WRITE"] = "100"
+		if desc.OpenFGAToken != "" {
+			env["OPENFGA_API_TOKEN"] = desc.OpenFGAToken
+			env["FGA_API_TOKEN"] = desc.OpenFGAToken
+		}
 	}
 	for k, v := range desc.Ports {
 		if k != "" && v > 0 {

@@ -35,7 +35,7 @@ func CheckProject(dir string) ([]CompatibilityFinding, error) {
 		{"sandboxed", "RuntimeClass: sandboxed (gVisor)", "partial", "Agent Sandbox Mode runs child OS processes without gVisor kernel isolation"},
 		{"capabilities.credits", "capability: credits (Formance)", "supported", "Non-overdraft Formance ledger contract + AgentGateway CEL force guard"},
 		{"capabilities.billing", "capability: billing (Lago)", "partial", "Lago customer API contract emulated; PDF Gotenberg rendering returns 501"},
-		{"openfga", "authorization: OpenFGA", "partial", "OpenFGA integration ready; requires ADR-074 model wiring"},
+		{"openfga", "authorization: OpenFGA", "supported", "In-process OpenFGA 1.14 engine (capabilities.openfga: true) with memory store, preshared key & snapshot/restore"},
 		{"agent-vault", "secret-delivery: agent-vault", "supported", "agent-vault /v1/* endpoints & CA distribution supported"},
 		{"workspacePersistence", "storage: workspace-sync + S3", "supported", "In-memory S3 + workspace-sync HTTP endpoints (/checkpoint, /flush, /restore)"},
 	}

@@ -290,23 +290,29 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 		return err
 	}
 	if fleetID := strings.ToLower(strings.TrimSpace(cfg.AppID)); fleetID != "" {
+		cfgData := map[string]string{
+			"S3_ENDPOINT_URL":     ep.S3,
+			"S3_BUCKET_NAME":      "waypoint-s3-dev",
+			"S3_FORCE_PATH_STYLE": "true",
+		}
+		if ep.OpenFGA != "" {
+			cfgData["OPENFGA_API_URL"] = ep.OpenFGA
+			cfgData["FGA_API_URL"] = ep.OpenFGA
+		}
 		s3Cfg := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-config", Namespace: cfg.Namespace},
-			Data: map[string]string{
-				"S3_ENDPOINT_URL":     ep.S3,
-				"S3_BUCKET_NAME":      "waypoint-s3-dev",
-				"S3_FORCE_PATH_STYLE": "true",
-			},
+			Data:       cfgData,
 		}
 		if err := ensureCreate(ctx, c, s3Cfg); err != nil {
 			return err
 		}
+		secData := map[string]string{
+			"S3_ACCESS_KEY_ID":     "emu-s3-access",
+			"S3_SECRET_ACCESS_KEY": "emu-s3-secret",
+		}
 		s3Sec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-sdk-secrets", Namespace: cfg.Namespace},
-			StringData: map[string]string{
-				"S3_ACCESS_KEY_ID":     "emu-s3-access",
-				"S3_SECRET_ACCESS_KEY": "emu-s3-secret",
-			},
+			StringData: secData,
 		}
 		if err := ensureCreate(ctx, c, s3Sec); err != nil {
 			return err

@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -42,6 +43,7 @@ type Emulator struct {
 	Events     *EventLog
 	Gateway    *GatewayServer
 	OIDC       *OIDCServer
+	OpenFGA    *OpenFGAEngine
 	PodRunner  *PodRunner
 	NetGuard   *NetworkPolicyGuard
 
@@ -56,6 +58,7 @@ type Emulator struct {
 type snapshotState struct {
 	CreatedAt time.Time
 	S3Keys    map[string][]byte
+	OpenFGA   OpenFGASnapshot
 }
 
 // Start boots a complete isolated Kamarkat Emulator instance.
@@ -160,6 +163,24 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		}
 		emu.servers = append(emu.servers, bs)
 	}
+	var openfgaURL, openfgaToken string
+	if cfg.Capabilities.OpenFGA {
+		fga, fErr := NewOpenFGAEngine("", events)
+		if fErr != nil {
+			_ = emu.Stop()
+			return nil, fErr
+		}
+		var fgaSrv *http.Server
+		openfgaURL, fgaSrv, err = startHTTP(fga.Handler())
+		if err != nil {
+			fga.Close()
+			_ = emu.Stop()
+			return nil, err
+		}
+		emu.OpenFGA = fga
+		openfgaToken = fga.Token()
+		emu.servers = append(emu.servers, fgaSrv)
+	}
 
 	// Boot real kube-apiserver + etcd (envtest)
 	kubeconfigPath := filepath.Join(stateDir, "kubeconfig")
@@ -175,6 +196,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	scheme := NewScheme()
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
+		Controller:             ctrlconfig.Controller{SkipNameValidation: ptrBool(true)},
 		Metrics:                server.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 		WebhookServer: webhook.NewServer(webhook.Options{
@@ -289,6 +311,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		AgentVault:    vaultURL,
 		Credits:       creditsURL,
 		Billing:       billingURL,
+		OpenFGA:       openfgaURL,
 		OTLP:          otlpURL,
 		MCP:           ctrlURL + "/__emu/mcp",
 	}
@@ -313,6 +336,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		CACertPath:     pki.CACertPath,
 		StartedAt:      time.Now().UTC(),
 		Endpoints:      ep,
+		OpenFGAToken:   openfgaToken,
 		Ports:          resolvedPorts,
 	}
 
@@ -343,6 +367,9 @@ func (e *Emulator) Stop() error {
 		if s != nil {
 			_ = s.Shutdown(sctx)
 		}
+	}
+	if e.OpenFGA != nil {
+		e.OpenFGA.Close()
 	}
 	if e.testEnv != nil {
 		return e.testEnv.Stop()
@@ -386,6 +413,14 @@ func (e *Emulator) controlHandler() http.Handler {
 				snap.S3Keys[k] = cp
 			}
 		}
+		if e.OpenFGA != nil {
+			fgaSnap, fErr := e.OpenFGA.Snapshot(r.Context())
+			if fErr != nil {
+				http.Error(w, fErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			snap.OpenFGA = fgaSnap
+		}
 		e.snapMu.Lock()
 		e.snapshots[name] = snap
 		e.snapMu.Unlock()
@@ -406,6 +441,12 @@ func (e *Emulator) controlHandler() http.Handler {
 		if ok {
 			for k, v := range snap.S3Keys {
 				e.Gateway.S3.Put(k, v)
+			}
+			if e.OpenFGA != nil {
+				if fErr := e.OpenFGA.Restore(r.Context(), snap.OpenFGA); fErr != nil {
+					http.Error(w, fErr.Error(), http.StatusInternalServerError)
+					return
+				}
 			}
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{"restored": name, "hadSnapshot": ok})
@@ -520,6 +561,11 @@ func (e *Emulator) resetState(ctx context.Context) error {
 	e.Gateway.Billing.Reset()
 	e.Gateway.OTLP.Reset()
 	e.Gateway.Vault.Reset()
+	if e.OpenFGA != nil {
+		if err := e.OpenFGA.Reset(); err != nil {
+			return err
+		}
+	}
 	e.Events.Reset()
 	return nil
 }

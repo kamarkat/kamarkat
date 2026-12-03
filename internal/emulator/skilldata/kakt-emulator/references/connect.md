@@ -33,6 +33,7 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `AGENT_VAULT_URL` / `AGENT_VAULT_SECRET_NAME` | Local agent-vault `/v1/*` API and secret name. |
 | `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` | TLS trust paths (see below). |
 | `CREDITS_URL` / `PROVIDER_BILLING_BASE_URL` | Present when `capabilities.credits` / `capabilities.billing` are enabled. |
+| `OPENFGA_API_URL` / `OPENFGA_API_TOKEN` (+ `FGA_API_*`) | Present when `capabilities.openfga` is enabled (`OPENFGA_MAX_TUPLES_PER_WRITE=100`); unreachable from sandboxes. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `KAMARKAT_MCP_URL` | OTLP receiver and `/__emu/mcp` endpoint. |
 
 ## 3. Trusting TLS certificates cleanly

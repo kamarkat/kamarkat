@@ -49,6 +49,7 @@ ports:
 capabilities:
   credits: false       # Set true to enable Formance ledger mock + AgentGateway force=true CEL guard
   billing: false       # Set true to enable Lago customer API contract mock (Gotenberg PDF returns 501)
+  openfga: false       # Set true to enable in-process OpenFGA 1.14.x API (`OPENFGA_API_URL`, `OPENFGA_API_TOKEN`)
   observability: true  # OTLP receiver endpoint
   platformMcp: true    # /__emu/mcp endpoint
 

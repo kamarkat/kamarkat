@@ -22,7 +22,7 @@ Inspect the repository directly for runtime assumptions that the static scanner 
 4. **Disabled or partial capabilities:**
    - `capabilities.credits: true` must be set if the repo calls Formance ledger endpoints or tests `force=true` overdraft protection.
    - `capabilities.billing: true` must be set for Lago customer routes; PDF Gotenberg rendering still returns `501`.
-   - `openfga` usage requires explicit ADR-074 model wiring.
+   - `capabilities.openfga: true` launches an in-process OpenFGA 1.14.x server with preshared token (`OPENFGA_API_URL`, `OPENFGA_API_TOKEN`) and in-memory datastore; consumer apps still create their own store and ADR-074 / Lakekeeper authorization model on startup.
    - `RuntimeClass: sandboxed` (gVisor) runs as host OS processes without kernel isolation.
 5. **Dotenv / config precedence:** Confirm the app does not let a committed or local `.env` shadow `KAKT_EMU_URL`, `KUBECONFIG`, `AGENT_GATEWAY_URL`, `NODE_EXTRA_CA_CERTS`, or `SSL_CERT_FILE`.
 
