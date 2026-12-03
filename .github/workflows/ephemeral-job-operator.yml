@@ -59,36 +59,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/bake-action@v7
         id: build
+        env:
+          REGISTRY: ghcr.io/${{ github.repository }}
+          SHA_TAG: ${{ github.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
         with:
-          context: operators/ephemeral-job-operator
-          # amd64 only. Every node in the fleet is x86: Hetzner control planes and
-          # the Flatcar home-lab workers alike, so an arm64 image is built and
-          # pushed for nothing.
-          #
-          # It is not merely wasted time. None of these Dockerfiles cross-compile —
-          # there is no --platform=$BUILDPLATFORM stage — so buildx runs the whole
-          # non-native leg under QEMU. That is slow for the Go images and fatal for
-          # the Node one, where pnpm install dies with "qemu: uncaught target
-          # signal 4 (Illegal instruction)" and the build hangs.
-          #
-          # Restore arm64 by adding a cross-compiling builder stage first, not by
-          # putting the platform back and emulating.
-          platforms: linux/amd64
+          files: docker-bake.hcl
+          targets: ephemeral-job-operator
           push: true
-          # Links the GHCR package to this repository. Without the link an org
-          # package grants Actions access to no repository and CI is refused write
-          # with a 403 on blob upload, whatever `packages: write` says -- which is
-          # what every package re-created by hand at the 2026-11-04 org rename did.
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ghcr.io/${{ github.repository }}/ephemeral-job-operator:${{ github.sha }}
-            ghcr.io/${{ github.repository }}/ephemeral-job-operator:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: false
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
 
       # The edit is re-derived from the branch tip on every attempt, and never
       # rebased. A build takes minutes, so main has usually moved on and a plain
@@ -107,7 +91,11 @@ jobs:
       # rather than reverting it. Same loop as auth-proxy, kube-sbt, mcp-server
       # and postgres-partman.
       - name: Pin the digest just built, re-deriving from the branch tip
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
         run: |
+          DIGEST="$(jq -r '."ephemeral-job-operator"."containerimage.digest"' <<< "${METADATA}")"
+          test -n "${DIGEST}" && [ "${DIGEST}" != "null" ]
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -116,7 +104,7 @@ jobs:
           # the preview-access service. Pinned together so they cannot drift.
           for d in manager preview-access; do
             (cd operators/ephemeral-job-operator/config/$d && \
-              kustomize edit set image ephemeral-job-operator=ghcr.io/${{ github.repository }}/ephemeral-job-operator@${{ steps.build.outputs.digest }})
+              kustomize edit set image ephemeral-job-operator=ghcr.io/${{ github.repository }}/ephemeral-job-operator@${DIGEST})
           done
           )
 
