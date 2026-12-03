@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -43,9 +44,10 @@ type InstanceDescriptor struct {
 	AppID          string    `json:"appId"`
 	StateDir       string    `json:"stateDir"`
 	KubeconfigPath string    `json:"kubeconfigPath"`
-	CACertPath     string    `json:"caCertPath"`
-	StartedAt      time.Time `json:"startedAt"`
-	Endpoints      Endpoints `json:"endpoints"`
+	CACertPath     string         `json:"caCertPath"`
+	StartedAt      time.Time      `json:"startedAt"`
+	Endpoints      Endpoints      `json:"endpoints"`
+	Ports          map[string]int `json:"ports,omitempty"`
 }
 
 // BaseStateDir returns the root directory holding instance descriptors and state.
@@ -238,6 +240,11 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	}
 	if desc.Endpoints.Billing != "" {
 		env["PROVIDER_BILLING_BASE_URL"] = desc.Endpoints.Billing
+	}
+	for k, v := range desc.Ports {
+		if k != "" && v > 0 {
+			env[k] = strconv.Itoa(v)
+		}
 	}
 	return env
 }

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,12 +39,14 @@ func newEmuCmd() *cobra.Command {
 		newEmuServeCmd(),
 		newEmuCheckProjectCmd(),
 		newEmuInstallSkillCmd(),
+		newEmuFindPortCmd(),
 	)
 	return cmd
 }
 
 func newEmuRunCmd() *cobra.Command {
 	var cfgPath string
+	var portSpecs []string
 	var strictCensus bool
 	c := &cobra.Command{
 		Use:   "run [-- cmd args...]",
@@ -54,6 +57,9 @@ func newEmuRunCmd() *cobra.Command {
 			}
 			cfg, err := emulator.LoadConfig(cfgPath)
 			if err != nil {
+				return err
+			}
+			if err := applyPortFlags(&cfg, portSpecs); err != nil {
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -82,17 +88,21 @@ func newEmuRunCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&strictCensus, "strict-census", false, "Fail if resources remain uncleaned after command exit")
 	return c
 }
 
 func newEmuUpCmd() *cobra.Command {
 	var cfgPath, name string
+	var portSpecs []string
+	var useWorktree bool
 	c := &cobra.Command{
 		Use:   "up",
 		Short: "Start or reuse a persistent warm kakt emu background process",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			desc, reused, err := ensureDaemon(cmd.Context(), name, cfgPath)
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, reused, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, portSpecs)
 			if err != nil {
 				return err
 			}
@@ -105,21 +115,25 @@ func newEmuUpCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
-	c.Flags().StringVar(&name, "name", "default", "Instance name")
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	return c
 }
 
 func newEmuEnsureCmd() *cobra.Command {
 	var cfgPath, name string
-	var restore bool
+	var portSpecs []string
+	var restore, useWorktree bool
 	c := &cobra.Command{
 		Use:   "ensure [-- cmd args...]",
 		Short: "Attach to an existing warm kakt emu process (or start one) and run a command",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				return errors.New("usage: kakt emu ensure [--name dev] [--config file] -- <command> [args...]")
+				return errors.New("usage: kakt emu ensure [--name dev | --worktree] [--config file] -- <command> [args...]")
 			}
-			desc, _, err := ensureDaemon(cmd.Context(), name, cfgPath)
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, portSpecs)
 			if err != nil {
 				return err
 			}
@@ -135,18 +149,20 @@ func newEmuEnsureCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
-	c.Flags().StringVar(&name, "name", "default", "Instance name")
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&restore, "restore", false, "Restore snapshot / reset state before running command")
 	return c
 }
 
 func newEmuDownCmd() *cobra.Command {
 	var name string
-	var all bool
+	var all, useWorktree bool
 	c := &cobra.Command{
 		Use:   "down",
 		Short: "Stop a running background kakt emu process",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			if all {
 				list, err := emulator.ListDescriptors()
 				if err != nil {
@@ -161,10 +177,11 @@ func newEmuDownCmd() *cobra.Command {
 				}
 				return nil
 			}
-			desc, err := emulator.LoadDescriptor(name)
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, err := emulator.LoadDescriptor(resolvedName)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
-					fmt.Printf("instance %q is not running\n", name)
+					fmt.Printf("instance %q is not running\n", resolvedName)
 					return nil
 				}
 				return err
@@ -179,7 +196,8 @@ func newEmuDownCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&name, "name", "default", "Instance name")
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&all, "all", false, "Stop all running instances")
 	return c
 }
@@ -210,16 +228,18 @@ func newEmuStatusCmd() *cobra.Command {
 
 func newEmuEnvCmd() *cobra.Command {
 	var name string
+	var useWorktree bool
 	c := &cobra.Command{
 		Use:   "env",
 		Short: "Print shell export statements for attaching to an existing kakt emu instance",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			desc, err := emulator.LoadDescriptor(name)
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, err := emulator.LoadDescriptor(resolvedName)
 			if err != nil {
-				return fmt.Errorf("loading instance %q: %w", name, err)
+				return fmt.Errorf("loading instance %q: %w", resolvedName, err)
 			}
 			if !emulator.IsAlive(cmd.Context(), desc) {
-				return fmt.Errorf("instance %q (pid=%d) is not healthy", name, desc.PID)
+				return fmt.Errorf("instance %q (pid=%d) is not healthy", resolvedName, desc.PID)
 			}
 			envMap := emulator.EnvMap(desc)
 			keys := make([]string, 0, len(envMap))
@@ -233,12 +253,14 @@ func newEmuEnvCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&name, "name", "default", "Instance name")
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	return c
 }
 
 func newEmuServeCmd() *cobra.Command {
 	var cfgPath, name, stateDir string
+	var portSpecs []string
 	c := &cobra.Command{
 		Use:    "serve",
 		Short:  "Run kakt emu in the foreground (used internally by up or foreground runs)",
@@ -250,6 +272,9 @@ func newEmuServeCmd() *cobra.Command {
 			}
 			if name != "" {
 				cfg.Name = name
+			}
+			if err := applyPortFlags(&cfg, portSpecs); err != nil {
+				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
@@ -276,6 +301,7 @@ func newEmuServeCmd() *cobra.Command {
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
 	c.Flags().StringVar(&name, "name", "default", "Instance name")
 	c.Flags().StringVar(&stateDir, "state-dir", "", "State directory")
+	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	return c
 }
 
@@ -303,7 +329,7 @@ func newEmuCheckProjectCmd() *cobra.Command {
 func newEmuInstallSkillCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "install-skill [dir]",
-		Short: "Install the kamarkat-emulator SKILL.md for AI coding agents",
+		Short: "Install the kakt-emulator skill bundle for AI coding agents",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			dir := "."
@@ -320,9 +346,92 @@ func newEmuInstallSkillCmd() *cobra.Command {
 	}
 }
 
-func ensureDaemon(ctx context.Context, name, cfgPath string) (emulator.InstanceDescriptor, bool, error) {
+func newInstallSkillCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "install-skill <skill-name> [dir]",
+		Short: "Install a built-in agent skill bundle into .agents/skills/<skill-name>/",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			skillName := args[0]
+			dir := "."
+			if len(args) == 2 {
+				dir = args[1]
+			}
+			dest, err := emulator.InstallSkillNamed(skillName, dir)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("installed %s\n", dest)
+			return nil
+		},
+	}
+}
+
+func newEmuFindPortCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "find-port [preferred]",
+		Short: "Find an open TCP port starting at preferred (stepping upward if busy)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			preferred := 0
+			if len(args) == 1 {
+				p, err := strconv.Atoi(args[0])
+				if err != nil || p < 0 || p > 65535 {
+					return fmt.Errorf("invalid port %q", args[0])
+				}
+				preferred = p
+			}
+			port, err := emulator.FindAvailablePort(preferred, nil, os.Stderr)
+			if err != nil {
+				return err
+			}
+			fmt.Println(port)
+			return nil
+		},
+	}
+}
+
+func resolveInstanceName(cmd *cobra.Command, explicit string, useWorktree bool) string {
+	if useWorktree {
+		wt := emulator.WorktreeInstanceName(".")
+		fmt.Fprintf(os.Stderr, "info scoping emulator instance to worktree %q\n", wt)
+		return wt
+	}
+	if cmd == nil || !cmd.Flags().Changed("name") {
+		if wt := emulator.DetectWorktreeName("."); wt != "" {
+			fmt.Fprintf(os.Stderr, "info linked git worktree detected; scoping emulator instance to %q\n", wt)
+			return wt
+		}
+	}
+	return explicit
+}
+
+func applyPortFlags(cfg *emulator.Config, portSpecs []string) error {
+	for _, spec := range portSpecs {
+		idx := strings.IndexByte(spec, '=')
+		if idx <= 0 {
+			return fmt.Errorf("invalid --port %q (expected NAME=PORT)", spec)
+		}
+		key := strings.TrimSpace(spec[:idx])
+		valStr := strings.TrimSpace(spec[idx+1:])
+		p, err := strconv.Atoi(valStr)
+		if err != nil || p <= 0 || p > 65535 {
+			return fmt.Errorf("invalid port in --port %q", spec)
+		}
+		if cfg.Ports == nil {
+			cfg.Ports = map[string]int{}
+		}
+		cfg.Ports[key] = p
+	}
+	return nil
+}
+
+func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string) (emulator.InstanceDescriptor, bool, error) {
 	cfg, err := emulator.LoadConfig(cfgPath)
 	if err != nil {
+		return emulator.InstanceDescriptor{}, false, err
+	}
+	if err := applyPortFlags(&cfg, portSpecs); err != nil {
 		return emulator.InstanceDescriptor{}, false, err
 	}
 	if name == "" {
@@ -361,6 +470,9 @@ func ensureDaemon(ctx context.Context, name, cfgPath string) (emulator.InstanceD
 	if cfgPath != "" {
 		abs, _ := filepath.Abs(cfgPath)
 		serveArgs = append(serveArgs, "--config", abs)
+	}
+	for _, spec := range portSpecs {
+		serveArgs = append(serveArgs, "--port", spec)
 	}
 	logFile, err := os.OpenFile(filepath.Join(logDir, name+".log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {

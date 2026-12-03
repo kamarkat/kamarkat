@@ -234,3 +234,37 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 		t.Fatalf("expected clean census after reset, got %+v", census)
 	}
 }
+
+func TestInstallSkillNamedBundle(t *testing.T) {
+	tmpDir := t.TempDir()
+	skillPath, err := InstallSkillNamed("kakt-emulator", tmpDir)
+	if err != nil {
+		t.Fatalf("InstallSkillNamed failed: %v", err)
+	}
+	wantSkill := filepath.Join(tmpDir, ".agents", "skills", "kakt-emulator", "SKILL.md")
+	if skillPath != wantSkill {
+		t.Fatalf("got skillPath=%q want %q", skillPath, wantSkill)
+	}
+	raw, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("reading SKILL.md: %v", err)
+	}
+	if !strings.Contains(string(raw), "name: kakt-emulator") {
+		t.Fatalf("SKILL.md missing name: kakt-emulator frontmatter")
+	}
+	for _, ref := range []string{
+		"ephemeral-and-worktree-isolation.md",
+		"lifecycle-and-config.md",
+		"connect.md",
+		"compatibility-check.md",
+		"troubleshooting.md",
+	} {
+		p := filepath.Join(tmpDir, ".agents", "skills", "kakt-emulator", "references", ref)
+		if info, err := os.Stat(p); err != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty reference file %s, err=%v", p, err)
+		}
+	}
+	if _, err := InstallSkillNamed("nonexistent", tmpDir); err == nil {
+		t.Fatalf("expected unknown skill to fail")
+	}
+}

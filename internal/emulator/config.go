@@ -29,6 +29,7 @@ type Config struct {
 	AgentServeURL      string                       `yaml:"agentServeUrl,omitempty" json:"agentServeUrl,omitempty"`
 	PostgresURL        string                       `yaml:"postgresUrl,omitempty" json:"postgresUrl,omitempty"`
 	AllowedEgressHosts []string                     `yaml:"allowedEgressHosts,omitempty" json:"allowedEgressHosts,omitempty"`
+	Ports              map[string]int               `yaml:"ports,omitempty" json:"ports,omitempty"`
 	Capabilities       CapabilitiesConfig           `yaml:"capabilities" json:"capabilities"`
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`

@@ -632,12 +632,12 @@ func (r *PodRunner) ensureForward(skey string, nodePort int32, target string) er
 		_ = cur.ln.Close()
 		delete(r.forwards, skey)
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nodePort))
+	ln, actualPort, err := ListenAvailablePort("127.0.0.1", int(nodePort), nil, os.Stderr)
 	if err != nil {
 		r.mu.Unlock()
 		return err
 	}
-	r.forwards[skey] = &nodePortForward{nodePort: nodePort, target: target, ln: ln}
+	r.forwards[skey] = &nodePortForward{nodePort: int32(actualPort), target: target, ln: ln}
 	r.mu.Unlock()
 
 	go func() {

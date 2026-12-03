@@ -1,44 +1,34 @@
 package emulator
 
 import (
+	"embed"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-const skillMarkdown = `---
-name: kamarkat-emulator
-description: Run and test against the local Kamarkat Emulator (kakt emu) in Agent Sandbox Mode without Docker, Kind, or k3d.
----
+// SkillName is the canonical name of the kakt emulator agent skill.
+const SkillName = "kakt-emulator"
 
-# Kamarkat Emulator (Agent Sandbox Mode)
+//go:embed all:skilldata/kakt-emulator
+var skillFS embed.FS
 
-Use ` + "`kakt emu`" + ` instead of ` + "`local:stack-k8s`" + ` or Kind scripts to test consumer apps against real Kamarkat CRDs, operators, admission policies, OIDC, Gateway, and PreviewAccess locally.
+// InstallSkillNamed installs a named built-in skill bundle into
+// <targetDir>/.agents/skills/<name>/ and returns the path to its SKILL.md.
+func InstallSkillNamed(name, targetDir string) (string, error) {
+	if name == "" {
+		name = SkillName
+	}
+	if name != SkillName {
+		return "", fmt.Errorf("unknown skill %q (available: %s)", name, SkillName)
+	}
+	return InstallSkill(targetDir)
+}
 
-## Pre-Flight Compatibility Check
-` + "```bash" + `
-kakt emu check-project .
-` + "```" + `
-
-## Isolated Per-Agent Test Run (Recommended for Parallel Agents & CI)
-` + "```bash" + `
-kakt emu run --config kamarkat-emu.yaml -- pnpm test
-` + "```" + `
-
-## Reuse Existing Warm Daemon Across Edit-Test Loops
-` + "```bash" + `
-kakt emu up --name dev --config kamarkat-emu.yaml
-kakt emu ensure --name dev -- pnpm test
-kakt emu down --name dev
-` + "```" + `
-
-## Inspect Denials, Inject Faults, Check Leaks
-- ` + "`GET $KAKT_EMU_URL/__emu/events`" + ` (network policy & admission denials)
-- ` + "`POST $KAKT_EMU_URL/__emu/faults`" + ` (` + "`NotTriggerScaleUp`" + ` / ` + "`TriggeredScaleUp`" + `)
-- ` + "`GET $KAKT_EMU_URL/__emu/census`" + ` (verify zero leaked EphemeralJobs / PreviewAccesses)
-`
-
-// InstallSkill writes .agents/skills/kamarkat-emulator/SKILL.md inside targetDir.
+// InstallSkill writes the embedded kakt-emulator skill bundle
+// (SKILL.md and references/*.md) into <targetDir>/.agents/skills/kakt-emulator/.
 func InstallSkill(targetDir string) (string, error) {
 	if targetDir == "" {
 		wd, err := os.Getwd()
@@ -47,13 +37,36 @@ func InstallSkill(targetDir string) (string, error) {
 		}
 		targetDir = wd
 	}
-	destDir := filepath.Join(targetDir, ".agents", "skills", "kamarkat-emulator")
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return "", fmt.Errorf("creating skill directory: %w", err)
+
+	root := "skilldata/" + SkillName
+	destDir := filepath.Join(targetDir, ".agents", "skills", SkillName)
+	err := fs.WalkDir(skillFS, root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel := strings.TrimPrefix(path, root)
+		rel = strings.TrimPrefix(rel, "/")
+		target := destDir
+		if rel != "" {
+			target = filepath.Join(destDir, filepath.FromSlash(rel))
+		}
+		if d.IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return fmt.Errorf("creating skill directory %s: %w", target, err)
+			}
+			return nil
+		}
+		data, err := skillFS.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("reading embedded skill file %s: %w", path, err)
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return fmt.Errorf("writing skill file %s: %w", target, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
-	dest := filepath.Join(destDir, "SKILL.md")
-	if err := os.WriteFile(dest, []byte(skillMarkdown), 0o644); err != nil {
-		return "", fmt.Errorf("writing SKILL.md: %w", err)
-	}
-	return dest, nil
+	return filepath.Join(destDir, "SKILL.md"), nil
 }

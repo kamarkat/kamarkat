@@ -70,6 +70,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		return nil, fmt.Errorf("creating state dir: %w", err)
 	}
 
+	resolvedPorts, err := ResolveNamedPorts(cfg.Ports, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+
 	idBytes := make([]byte, 6)
 	_, _ = rand.Read(idBytes)
 	instanceID := hex.EncodeToString(idBytes)
@@ -308,6 +313,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		CACertPath:     pki.CACertPath,
 		StartedAt:      time.Now().UTC(),
 		Endpoints:      ep,
+		Ports:          resolvedPorts,
 	}
 
 	go func() {
