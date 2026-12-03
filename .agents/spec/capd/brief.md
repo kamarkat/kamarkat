@@ -180,3 +180,60 @@ Hetzner provisioning, real load balancers, object-storage region and capacity, A
    - every reference from §3 and §4 you reused, adapted or rejected, and why;
    - anything not verified.
 3. An RE handoff: push, release, then `scripts/dev/local-parity-e2e.sh` with expected output and stop conditions.
+
+---
+
+## 11. Clarifications (2026-12-03) — these override earlier sections where they differ
+
+**C1. Provider registration and packaging**
+- Add `local` to `supportedProviders` **and** `developmentOnlyProviders` in `internal/kakt-cli/tenant/render_box.go`. It's never offered as a production provider.
+- `operators/hub-operator/config/manager/provider-registry.yaml` stays **untouched in Phase 1**. There are no managed clusters until Phase 3, when CAPD adds `docker`.
+- **Package `manifests/providers/local` as `infrastructure-provider-local`** in `platform-bundle`. That's parity: the local box runs the published bundle. The existing gates (`inline-charts.sh`, `publish.sh`, `support-matrix.sh`, `inventory.py`, `bundle-completeness.py`) apply to it automatically. They aren't new gates, and the profile must pass them.
+- The profile contains **only platform content** (Cilium configuration, StorageClass, runtime class). Its images are already catalogued, since Cilium is the same as Hetzner's.
+- **The laptop harness stays out of the bundle and the catalog.** Gitea, the S3 substitute, the registry container and the kind, cilium-cli and mkcert tools are installed by `kakt local`, pinned by exact version or digest in `kakt` itself.
+
+**C2. Object-storage substitute: not MinIO.** MinIO is AGPL-3.0, and its community container images are no longer published. Use **SeaweedFS** (Apache-2.0, S3 API) instead, installed by `kakt local` in its own namespace. kubefirst's MinIO (§4) remains the pattern to follow, not the product to use.
+
+**C3. Images in Phase 1**
+- Every platform and service image comes from the **CI-built ghcr digests the published bundle pins**.
+- **`kakt local` has no image-build logic in Phase 1.** Drop `build-proxy.py` and the `compute_source_hash` idea from Phase 1 scope (§3a); they belong to Phase 2, for application images.
+- The local registry is created and wired in Phase 1 (WP6), but nothing is pushed to it until Phase 2.
+
+**C4. `scripts/dev/local-parity-e2e.sh` failure semantics**
+- Any failure in `up` or `verify` exits **non-zero**. No `|| true`, no continuing past a failed step, and teardown never masks the exit status.
+- **On failure:** write diagnostics to `~/.kamarkat/local/<name>/diagnostics/<timestamp>/`:
+  - the `kakt verify` output;
+  - the bootstrap state file;
+  - `kubectl get pods,events -A` for non-Ready objects;
+  - `cilium status`;
+  - the logs of failing pods.
+
+  Print that path, **leave the cluster up for inspection**, and print the exact `kakt local down --name <name>` command.
+- `--cleanup-on-failure` opts into teardown for unattended runs.
+- **On success:** tear down, and exit 0 only if `down` left nothing behind.
+
+**C5. Documentation**
+- Add `kakt local` (`up`, `down`, `status`, `reset`, `run`, and their flags) to the canonical CLI reference in `kamarkat-docs/cli/`, as a new page or a section, following `kamarkat-docs/.agents/skills/editorial-guidelines`.
+- State on that page that local mode is for development and isn't a supported production provider, and list the substitutions (§8).
+- Any README in `kamarkat` links to that page and doesn't repeat the flags.
+- Commit locally in `kamarkat-docs`; the RE pushes it with the Phase 1 release.
+
+**C6. kube-proxy and Cilium's API address**
+- **kube-proxy:** set `kubeProxyMode: none` in the kind config. Both platform profiles set `kube-proxy-replacement: 'true'`, and `046-hybrid-provider.sh` asserts it.
+- **API address:** `k8s-service-host` and `k8s-service-port` are **not** pinned in the profile. On the cloud path the provisioner injects them (`internal/kakt-cli/cluster/provisioner.go` ~L884–890, which refuses a profile that pins them). The local provider supplies them the same way: the kind control-plane container's name (`<cluster>-control-plane`) and port 6443, injected at bootstrap through that existing code path.
+
+**C7. `Provider` methods in Phase 1**
+- `ClusterClassPaths()` returns empty; CAPD arrives in Phase 3.
+- `EnsureTopologyRecorded(gitopsDir)` writes `registry/clusters/<name>/generated/hub-cluster.yaml` **in the same schema the cloud provider writes**: provider `local`, 1 control plane, 0 workers, with values read from the kind cluster. The ADR-045 commit step and the `<cluster>-generated` Application then behave exactly as on the cloud path.
+
+**C8. GitOps repository lifecycle**
+- By default, `kakt local up` creates everything inside `~/.kamarkat/local/<name>/`:
+  1. starts Gitea;
+  2. runs `kakt box init` (provider `local`, domain `localtest.me`, the local escrow, Gitea as the host);
+  3. runs `kakt tenant add-management`;
+  4. bootstraps.
+- With `--gitops-dir <path>`, it reuses an existing local-provider repository and refuses one whose provider isn't `local`.
+
+**C9. Uncommitted work by others**
+- `internal/emulator/*` (18 files, plus `operators/ephemeral-job-operator/crds.go` and its `pkg/embedded`) is someone else's **staged, uncommitted** work. Don't touch it, and don't stage or commit it.
+- Commit only your own paths, with path-limited commits: `git commit -- <paths>`. A plain `git commit` takes everything staged, and that already happened once, to this brief's commit, which has since been corrected.
