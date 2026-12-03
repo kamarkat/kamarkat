@@ -448,6 +448,73 @@ spec:
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
 
+          {{- if ne .Values.provider "local" }}
+          - boundary: '03'
+            appName: 'platform-external-dns'
+            destinationNamespace: 'platform-edge'
+            isPlatformOwned: 'true'
+            repoURL: ''
+            targetRevision: ''
+            path: 'manifests/hub-core-services/external-dns'
+            chart: ''
+            directoryRecurse: ''
+            directoryInclude: ''
+            helmValues: |
+              {{- if $released }}
+              platform-external-dns:
+                enabled: true
+              {{- include "environment-manager.globalValues" $ | nindent 14 }}
+              {{- else }}
+              {{- include "environment-manager.globalValues" . | nindent 14 }}
+              {{- end }}
+            helmReleaseName: ''
+            ignoreDifferencesNamespace: ''
+            extraManifestsPath: ''
+          - boundary: '03'
+            appName: 'ingress-config'
+            destinationNamespace: 'platform-ops'
+            isPlatformOwned: 'true'
+            repoURL: ''
+            targetRevision: ''
+            path: 'manifests/hub-core-services/ingress'
+            chart: ''
+            directoryRecurse: ''
+            directoryInclude: ''
+            helmValues: |
+              {{- if $released }}
+              ingress-config:
+                enabled: true
+              {{- include "environment-manager.globalValues" $ | nindent 14 }}
+              {{- else }}
+              {{- include "environment-manager.globalValues" . | nindent 14 }}
+              {{- end }}
+            helmReleaseName: ''
+            ignoreDifferencesNamespace: ''
+            extraManifestsPath: ''
+          {{- else }}
+          - boundary: '03'
+            appName: 'ingress-config-local'
+            destinationNamespace: 'platform-ops'
+            isPlatformOwned: 'true'
+            repoURL: ''
+            targetRevision: ''
+            path: 'manifests/hub-core-services/ingress-local'
+            chart: ''
+            directoryRecurse: ''
+            directoryInclude: ''
+            helmValues: |
+              {{- if $released }}
+              ingress-config-local:
+                enabled: true
+              {{- include "environment-manager.globalValues" $ | nindent 14 }}
+              {{- else }}
+              {{- include "environment-manager.globalValues" . | nindent 14 }}
+              {{- end }}
+            helmReleaseName: ''
+            ignoreDifferencesNamespace: ''
+            extraManifestsPath: ''
+          {{- end }}
+
           - boundary: '03'
             appName: 'hub-environment'
             destinationNamespace: 'platform-ops'

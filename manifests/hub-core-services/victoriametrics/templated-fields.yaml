@@ -15,9 +15,9 @@
   name: platform-a
   fields:
     - path: [spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, storage, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}local-path{{ else }}hcloud-volumes{{ end }}'
     - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
       value: 'ScheduleAnyway'
 
@@ -25,9 +25,9 @@
   name: platform-b
   fields:
     - path: [spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, storage, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}local-path{{ else }}hcloud-volumes{{ end }}'
     - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
       value: 'ScheduleAnyway'
 

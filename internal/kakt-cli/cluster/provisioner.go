@@ -473,7 +473,26 @@ func scaleCiliumOperator(manifest string, replicas int) string {
 	}
 
 	const marker = "name: cilium-operator"
-	idx := strings.Index(manifest, marker)
+	idx := -1
+	for offset := 0; offset < len(manifest); {
+		pos := strings.Index(manifest[offset:], marker)
+		if pos < 0 {
+			break
+		}
+		cand := offset + pos
+		if idx < 0 {
+			idx = cand
+		}
+		lookbackStart := cand - 512
+		if lookbackStart < 0 {
+			lookbackStart = 0
+		}
+		if strings.Contains(manifest[lookbackStart:cand], "kind: Deployment") {
+			idx = cand
+			break
+		}
+		offset = cand + len(marker)
+	}
 	if idx < 0 {
 		return manifest
 	}
@@ -492,6 +511,12 @@ func scaleCiliumOperator(manifest string, replicas int) string {
 
 	replaced := fmt.Sprintf("replicas: %d", replicas)
 	return manifest[:idx] + rest[:rIdx] + replaced + rest[rIdx+lineEnd:]
+}
+
+// ScaleCiliumOperator rewrites the cilium-operator replica count in a rendered
+// Cilium manifest (e.g., 1 for single-node hubs where hostPorts prohibit 2 replicas).
+func ScaleCiliumOperator(manifest string, replicas int) string {
+	return scaleCiliumOperator(manifest, replicas)
 }
 
 // ScaleCiliumOperatorForTest exposes scaleCiliumOperator to tests in sibling
@@ -896,6 +921,12 @@ func injectAPIServerEndpoint(manifest, host, port string) (string, error) {
 	}
 	docs[found] = string(out)
 	return strings.Join(docs, sep), nil
+}
+
+// InjectAPIServerEndpoint writes k8s-service-host and k8s-service-port into the
+// rendered cilium-config ConfigMap inside a multi-document Cilium manifest (ADR-046 §24.6).
+func InjectAPIServerEndpoint(manifest, host, port string) (string, error) {
+	return injectAPIServerEndpoint(manifest, host, port)
 }
 
 // InjectAPIServerEndpointForTest exposes injectAPIServerEndpoint to tests in sibling

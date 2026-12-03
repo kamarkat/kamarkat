@@ -1,7 +1,6 @@
 # The local Kind profile
 
-Everything the platform provides for a **local Kind stack** is defined here, and
-only here. A local stack uses it to run the operator, isolated sandboxes, and
+Everything the platform provides for the standalone **local Kind stack** is defined here. For full-platform cluster parity mode (`kakt local`), see the CLI command reference in [kamarkat-docs/cli/local.mdx](https://docs.kamarkat.in/cli/local) instead of duplicating flags or setup steps here.
 previews on a laptop, so code builds and preview logic can be checked before
 dev.
 

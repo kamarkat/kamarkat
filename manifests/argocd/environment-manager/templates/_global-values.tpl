@@ -138,6 +138,7 @@ global:
   provider: {{ $root.Values.provider | quote }}
   {{- end }}
   hubDomain: {{ include "environment-manager.hubDomain" $root | quote }}
+  publicTlsIssuer: {{ $root.Values.publicTlsIssuer | default "letsencrypt-prod" | quote }}
   {{- /* ADR-108: the registrable domain session previews are served from. The
          preview-access service refuses to start without it. */}}
   previewDomain: {{ $root.Values.previewDomain | quote }}

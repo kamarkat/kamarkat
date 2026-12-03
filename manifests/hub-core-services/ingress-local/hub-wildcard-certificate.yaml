@@ -1,0 +1,15 @@
+# Wildcard certificate for local parity mode (WP6): issued by the local
+# mkcert CA ClusterIssuer instead of Let's Encrypt ACME DNS-01.
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: hub-wildcard
+  namespace: platform-ops
+spec:
+  secretName: hub-wildcard-tls
+  issuerRef:
+    name: mkcert-ca
+    kind: ClusterIssuer
+  dnsNames:
+    - '*.localtest.me'

@@ -159,6 +159,9 @@ package_path mcp-grafana manifests/hub-core-services/mcp-grafana
 # every release named a chart none produced: a box with a burst pool got an
 # Application that rendered nothing and reported Healthy.
 package_path cluster-autoscaler manifests/hub-core-services/cluster-autoscaler
+package_path platform-external-dns manifests/hub-core-services/external-dns
+package_path ingress-config manifests/hub-core-services/ingress
+package_path ingress-config-local manifests/hub-core-services/ingress-local
 
 # Parameterised paths: one chart per combination the boundary can ask for.
 # A directory a sibling overlay lists as a resource is a Kustomize base, not an

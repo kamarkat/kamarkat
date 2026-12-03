@@ -25,6 +25,9 @@ chart variants and the running clusters all carry them today.
 {{- if not $class -}}
 {{- $class = .Values.provider -}}
 {{- end -}}
+{{- if eq $class "local" -}}
+{{- $class = "hybrid" -}}
+{{- end -}}
 {{- if not (has $class (list "hetzner" "hybrid")) -}}
 {{- fail (printf "placement.class is %q; the platform defines two placement classes (ADR-046 §11): \"hetzner\" (workload-location=hetzner, hcloud-volumes) and \"hybrid\" (workload-location=on-prem, local-path). A class with no overlay behind it would render an Application against a path that does not exist." $class) -}}
 {{- end -}}

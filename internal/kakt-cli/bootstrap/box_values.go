@@ -32,6 +32,7 @@ const HubOverlayDir = "management"
 // a second authority for a policy the chart already requires as a value.
 type BoxValues struct {
 	PublicTlsIssuer string `json:"publicTlsIssuer"`
+	InstanceRepoURL string `json:"instanceRepoURL"`
 }
 
 // ReadBoxValues loads them, or says which file was missing what.

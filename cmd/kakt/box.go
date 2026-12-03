@@ -104,13 +104,14 @@ type boxInit struct {
 	spec    tenant.Spec
 	secrets tenant.Secrets
 
-	workers   int
-	resume    string
-	noBrowser bool
-	noPrompt  bool
-	dryRun    bool
-	out       string
-	template  string
+	workers         int
+	resume          string
+	noBrowser       bool
+	noPrompt        bool
+	dryRun          bool
+	out             string
+	template        string
+	localS3Endpoint string
 }
 
 func (b *boxInit) bind(cmd *cobra.Command) {
@@ -146,8 +147,16 @@ func (b *boxInit) bind(cmd *cobra.Command) {
 	// What a cluster declared in this box starts as. Recorded in box.yaml, and
 	// read from there by `kakt tenant add-management`.
 	f.StringVar(&b.spec.Provider, "provider", "hetzner",
-		"cloud provider, and which credentials this box needs: hetzner, or hybrid for nodes on your own machines")
+		"cloud provider, and which credentials this box needs: hetzner, hybrid, or local (development)")
 	f.StringVar(&b.spec.Region, "region", "hel1", "cloud region")
+	f.StringVar(&b.spec.RepoHostURL, "repo-host", "", "repository host URL (default: GitHub; pass Gitea URL for local mode)")
+	f.StringVar(&b.spec.RepoClusterURL, "repo-cluster-url", "", "in-cluster repository host URL written to instanceRepoURL when different from --repo-host")
+	f.StringVar(&b.spec.RepoHostUser, "repo-host-user", "", "username for --repo-host authentication")
+	f.StringVar(&b.localS3Endpoint, "local-s3-endpoint", "", "local S3 endpoint URL (for provider: local SeaweedFS)")
+	_ = f.MarkHidden("repo-host")
+	_ = f.MarkHidden("repo-cluster-url")
+	_ = f.MarkHidden("repo-host-user")
+	_ = f.MarkHidden("local-s3-endpoint")
 	f.IntVar(&b.workers, "workers", -1,
 		"cloud worker nodes a cluster of this box starts with (default: 2). "+
 			"Pass 0 to run on nodes on your own premises alone, which then have to "+
@@ -228,9 +237,10 @@ func (b *boxInit) run(cmd *cobra.Command, _ []string) error {
 	// created, so the explicit --escrow-* and credential flags cannot step past
 	// it -- they change where the escrow is read from, not which box this
 	// workstation is configured for.
-	if box := escrow.ActiveBox(); box != "" {
-		store, _ := escrow.StorePath()
-		return fmt.Errorf(`this workstation is already configured for box %s.
+	if b.spec.Provider != "local" {
+		if box := escrow.ActiveBox(); box != "" {
+			store, _ := escrow.StorePath()
+			return fmt.Errorf(`this workstation is already configured for box %s.
 
 Its escrow configuration is in %s, and it holds one box's -- so a second box
 created from here would escrow its master keys into the first box's project.
@@ -247,6 +257,7 @@ To configure this workstation for a different box:
 
 Box %s keeps running either way: cleaning removes nothing remote, and its CI
 authenticates with the secrets on its own repository.`, box, store, box)
+		}
 	}
 	// Only when actually passed. The sentinel keeps "zero workers" -- a box whose
 	// capacity is the tenant's own hardware (ADR-075) -- distinguishable from "no
@@ -332,6 +343,12 @@ none yet: %w`, err)
 		b.spec.GitOrg = org
 	}
 
+	if b.spec.Provider == "local" && b.spec.Region == "hel1" {
+		b.spec.Region = "local"
+	}
+	if !tenant.IsSupportedBoxProvider(b.spec.Provider) {
+		return fmt.Errorf("invalid provider %q: must be hetzner, hybrid, or local", b.spec.Provider)
+	}
 	if err := b.spec.Validate(); err != nil {
 		return err
 	}
@@ -383,21 +400,22 @@ func (b *boxInit) stage() ([]string, error) {
 	// different owner: it creates repositories across every tenant organisation
 	// it can reach, it is this operator's, and it is the one credential needed
 	// before a repository exists to put anything in.
-	_, platformErr := tenant.TokenFromEnv()
 	asks := tenant.CredentialAsks(b.spec, &b.secrets)
+	hasRepoHost := strings.TrimSpace(b.spec.RepoHostURL) != ""
 
 	fmt.Println("\nWhat this box is built with. Present values are left alone.")
-	printState(tenant.PlatformTokenEnv, platformErr == nil,
-		"yours, creates the repository in the tenant's organisation")
+	var platformErr error
+	if !hasRepoHost {
+		_, platformErr = tenant.TokenFromEnv()
+		printState(tenant.PlatformTokenEnv, platformErr == nil,
+			"yours, creates the repository in the tenant's organisation")
+	}
 	for _, a := range asks {
 		printState(a.Secret, strings.TrimSpace(*a.Target) != "", a.Why)
 	}
 	printEscrowState()
 
 	if b.noPrompt || !tenant.Interactive() {
-		// Automation: every value comes from the environment or this operator's
-		// store, and a missing one is reported by the gate below rather than
-		// asked for.
 		var missing []string
 		for _, a := range tenant.Pending(asks) {
 			if !a.Optional {
@@ -407,7 +425,7 @@ func (b *boxInit) stage() ([]string, error) {
 		return missing, nil
 	}
 
-	if platformErr != nil {
+	if !hasRepoHost && platformErr != nil {
 		if _, err := tenant.EnsurePlatformCredential(true); err != nil {
 			return nil, err
 		}
@@ -469,7 +487,9 @@ func (b *boxInit) create(ctx context.Context) error {
 	// The box's escrow, as names, for its own declaration. The store is read
 	// first and a flag wins over it, which is the precedence every other value
 	// here follows.
-	b.spec = b.spec.WithEscrowCoordinates()
+	if !escrow.IsFileURL(b.secrets.EscrowURL) {
+		b.spec = b.spec.WithEscrowCoordinates()
+	}
 	if v := strings.TrimSpace(b.secrets.EscrowURL); v != "" {
 		b.spec.EscrowURL = v
 	}
@@ -507,16 +527,12 @@ func (b *boxInit) create(ctx context.Context) error {
 		return printTree(dir)
 	}
 
-	cred, err := tenant.EnsurePlatformCredential(!b.noPrompt)
+	host, err := b.repoHost()
 	if err != nil {
 		return err
 	}
-	// The KIND of credential, never its source: naming the source printed the
-	// filesystem path of a secret file to the terminal and to whatever collects
-	// it.
-	fmt.Printf("[box] authenticating as the platform (%s)\n", cred.Kind())
 
-	existed, err := tenant.CreateRepo(ctx, b.spec, cred)
+	existed, err := host.CreateRepo(ctx, b.spec)
 	if err != nil {
 		return err
 	}
@@ -547,10 +563,10 @@ func (b *boxInit) create(ctx context.Context) error {
 			b.spec.GitOrg, b.spec.RepoName(), dir, dir, dir)
 	}
 	fmt.Printf("[box] created %s/%s\n", b.spec.GitOrg, b.spec.RepoName())
-	if err := tenant.Publish(ctx, dir, b.spec, cred); err != nil {
+	if err := host.Publish(ctx, dir, b.spec); err != nil {
 		return err
 	}
-	fmt.Printf("[box] pushed to https://github.com/%s/%s\n", b.spec.GitOrg, b.spec.RepoName())
+	fmt.Printf("[box] pushed to %s\n", host.RepoURL(b.spec))
 
 	if err := b.escrowProviderCredential(ctx); err != nil {
 		return err
@@ -561,7 +577,7 @@ func (b *boxInit) create(ctx context.Context) error {
 	if err := b.ensureBackupBucket(ctx); err != nil {
 		return err
 	}
-	if err := tenant.SetSecrets(ctx, b.spec, b.secrets); err != nil {
+	if err := host.SetSecrets(ctx, b.spec, b.secrets); err != nil {
 		return err
 	}
 
@@ -701,22 +717,15 @@ would read the wrong escrow.
 		return err
 	}
 
-	cred, err := tenant.EnsurePlatformCredential(!b.noPrompt)
+	host, err := b.repoHost()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[box] authenticating as the platform (%s)\n", cred.Kind())
 
-	existed, err := tenant.CreateRepo(ctx, b.spec, cred)
+	existed, err := host.CreateRepo(ctx, b.spec)
 	if err != nil {
 		return err
 	}
-	// THE BOX IS REAL NOW, so this workstation is configured for it.
-	//
-	// Recorded as soon as the repository exists rather than at the end, because
-	// a run that stops after this point has still created a box -- and the
-	// binding is what lets `--resume` find it and what stops a second box being
-	// created over its escrow.
 	if err := escrow.BindActiveBox(b.spec.BoxID); err != nil {
 		return err
 	}
@@ -724,22 +733,18 @@ would read the wrong escrow.
 		fmt.Printf("[box] created %s/%s\n", b.spec.GitOrg, b.spec.RepoName())
 	}
 
-	// WHOSE REPOSITORY IS THIS. A continuation may only reuse a repository that
-	// declares the box being continued. A name is not an identity, and a
-	// repository under this name that declares something else -- or declares
-	// nothing readable -- is one this command must not write to.
-	hasCommits, err := tenant.RemoteHasCommits(ctx, b.spec, cred)
+	hasCommits, err := host.RemoteHasCommits(ctx, b.spec)
 	if err != nil {
 		return err
 	}
 	switch {
 	case !hasCommits:
-		if err := tenant.Publish(ctx, b.resume, b.spec, cred); err != nil {
+		if err := host.Publish(ctx, b.resume, b.spec); err != nil {
 			return err
 		}
-		fmt.Printf("[box] pushed to https://github.com/%s/%s\n", b.spec.GitOrg, b.spec.RepoName())
+		fmt.Printf("[box] pushed to %s\n", host.RepoURL(b.spec))
 	default:
-		remote, err := tenant.RemoteBoxID(ctx, b.spec, cred)
+		remote, err := host.RemoteBoxID(ctx, b.spec)
 		if err != nil {
 			return fmt.Errorf("cannot read what %s/%s declares, so this run will not write to "+
 				"it: %w", b.spec.GitOrg, b.spec.RepoName(), err)
@@ -772,7 +777,7 @@ would read the wrong escrow.
 	if err := b.ensureBackupBucket(ctx); err != nil {
 		return err
 	}
-	if err := tenant.SetSecrets(ctx, b.spec, b.secrets); err != nil {
+	if err := host.SetSecrets(ctx, b.spec, b.secrets); err != nil {
 		return err
 	}
 	return boxCreatedVerdict(b.spec, b.resume)
@@ -807,7 +812,10 @@ func (b *boxInit) ensureBackupBucket(ctx context.Context) error {
 			objectstore.BackupBucket(b.spec.BoxID))
 	}
 	region := strings.TrimSpace(b.spec.Region)
-	endpoint := objectstore.Endpoint(region)
+	endpoint := strings.TrimSpace(b.localS3Endpoint)
+	if endpoint == "" {
+		endpoint = objectstore.Endpoint(region)
+	}
 	client, err := objectstore.New(endpoint, region, keyID, secret)
 	if err != nil {
 		return fmt.Errorf("object storage at %s: %w", endpoint, err)
@@ -860,7 +868,25 @@ func (b *boxInit) escrowCoordinates() hubaccess.Coordinates {
 		EscrowProjectID: strings.TrimSpace(b.spec.EscrowProjectID),
 		EscrowOrgID:     strings.TrimSpace(b.spec.EscrowOrgID),
 		PlatformAdmin:   strings.TrimSpace(b.spec.PlatformAdmin),
+		Provider:        strings.TrimSpace(b.spec.Provider),
 	}
+}
+
+func (b *boxInit) repoHost() (tenant.RepoHost, error) {
+	if strings.TrimSpace(b.spec.RepoHostURL) != "" {
+		return &tenant.GiteaHost{
+			BaseURL:    b.spec.RepoHostURL,
+			ClusterURL: b.spec.RepoClusterURL,
+			Username:   b.spec.RepoHostUser,
+			Token:      b.secrets.GitopsToken,
+		}, nil
+	}
+	cred, err := tenant.EnsurePlatformCredential(!b.noPrompt)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("[box] authenticating as the platform (%s)\n", cred.Kind())
+	return &tenant.GitHubHost{Cred: cred}, nil
 }
 
 // escrowBoxCredentials puts everything else this box is built with in its escrow.
@@ -929,6 +955,9 @@ func (b *boxInit) escrowBoxCredentials(ctx context.Context) error {
 }
 
 func (b *boxInit) escrowProviderCredential(ctx context.Context) error {
+	if strings.TrimSpace(b.spec.Provider) == "local" {
+		return nil
+	}
 	coords := b.escrowCoordinates()
 	// Not rotated from here. A re-run or a --resume enrols the same credential
 	// again, which is a no-op; replacing a DIFFERENT one is a deliberate act with

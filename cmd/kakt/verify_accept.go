@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/state"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
 	"github.com/kamarkat/kamarkat/internal/platform/embedded"
@@ -167,6 +168,9 @@ func clusterLabel(name, fallback string) string {
 // a green line that reads like acceptance is the failure this whole change
 // exists to remove. Only a complete assessment may say a cluster is accepted.
 func reportAcceptanceVerdict(o acceptOptions, err error) error {
+	if isLocalParityBox(o.GitopsDir) {
+		defer local.FprintSubstitutionReport(os.Stdout)
+	}
 	switch {
 	case o.Explain:
 		fmt.Println("[verify] nothing was asserted — applicability only")

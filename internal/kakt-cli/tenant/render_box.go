@@ -126,6 +126,18 @@ type Spec struct {
 	EscrowOrgID     string
 	// Private controls repository visibility at creation.
 	Private bool
+
+	// RepoHostURL selects an alternative repository host (e.g. local Gitea)
+	// instead of GitHub. Empty means GitHub.
+	RepoHostURL string
+	// RepoClusterURL overrides the repository base URL written into rendered
+	// manifests (`instanceRepoURL`) when the cluster reaches Gitea at a
+	// different address than the workstation.
+	RepoClusterURL string
+	// RepoHostUser is the username used for HTTP git pushes against RepoHostURL.
+	RepoHostUser string
+	// PublicTLSIssuer overrides the rendered publicTlsIssuer when set.
+	PublicTLSIssuer string
 }
 
 // RepoName is the repository this tenant's box reconciles from.
@@ -138,6 +150,13 @@ type Spec struct {
 func (s Spec) RepoName() string { return s.GitopsRepo }
 
 func (s Spec) repoURL() string {
+	base := strings.TrimSuffix(strings.TrimSpace(s.RepoClusterURL), "/")
+	if base == "" {
+		base = strings.TrimSuffix(strings.TrimSpace(s.RepoHostURL), "/")
+	}
+	if base != "" {
+		return fmt.Sprintf("%s/%s/%s", base, s.GitOrg, s.RepoName())
+	}
 	return fmt.Sprintf("https://github.com/%s/%s", s.GitOrg, s.RepoName())
 }
 
@@ -353,8 +372,21 @@ func setEnvFor(key, value string) (func(), error) {
 // premises to run it on.
 var supportedProviders = []string{"hetzner", "hybrid"}
 
+// boxProviders lists every provider accepted at box initialization / management bootstrap.
+var boxProviders = []string{"hetzner", "hybrid", "local"}
+
+// IsSupportedBoxProvider reports whether provider is accepted for a box.
+func IsSupportedBoxProvider(provider string) bool {
+	for _, p := range boxProviders {
+		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+
 // developmentOnlyProviders may be declared only by a box of the same provider.
-var developmentOnlyProviders = map[string]bool{"hybrid": true}
+var developmentOnlyProviders = map[string]bool{"hybrid": true, "local": true}
 
 // environmentName is the label an environment may be. It becomes a directory in
 // the tenant's repository, a Kubernetes label value the ApplicationSets select
@@ -493,6 +525,14 @@ func (s Spec) WithEscrowCoordinates() Spec {
 	s.EscrowURL = escrowCoordinate("ESCROW_PROVIDER_URL")
 	s.EscrowProjectID = escrowCoordinate("ESCROW_PROVIDER_PROJECT_ID")
 	s.EscrowOrgID = escrowCoordinate("ESCROW_PROVIDER_ORG_ID")
+	if escrow.IsFileURL(s.EscrowURL) {
+		if strings.TrimSpace(s.EscrowProjectID) == "" {
+			s.EscrowProjectID = "box"
+		}
+		if strings.TrimSpace(s.EscrowOrgID) == "" {
+			s.EscrowOrgID = "local"
+		}
+	}
 	return s
 }
 
@@ -510,7 +550,7 @@ func (s Spec) WithEscrowCoordinates() Spec {
 // is why this refusal names that command: the fix is to run it, not to type an
 // id in.
 func (s Spec) RequireEscrowOrganization() error {
-	if strings.TrimSpace(s.EscrowOrgID) != "" {
+	if strings.TrimSpace(s.EscrowOrgID) != "" || escrow.IsFileURL(s.EscrowURL) {
 		return nil
 	}
 	return fmt.Errorf(`this box has no Infisical organization to declare, and will not be created without one.
@@ -542,7 +582,7 @@ organization your session belongs to.%s`,
 func (s Spec) clusterTokens() map[string]string {
 	return map[string]string{
 		"<BUNDLE_VERSION>":    s.BundleVersion,
-		"<PUBLIC_TLS_ISSUER>": publicTLSIssuer(),
+		"<PUBLIC_TLS_ISSUER>": s.publicTLSIssuer(),
 		"<HUB_DOMAIN>":        hubDomain(s.Subdomain, s.Domain),
 		// The parts as well as the join: the chart composes from these, and a
 		// person edits them rather than a pre-joined string (kubefirst stores
@@ -738,6 +778,16 @@ func (s Spec) developmentRevision() string {
 // environment there is no input left to branch on.
 func publicTLSIssuer() string {
 	return "letsencrypt-prod"
+}
+
+func (s Spec) publicTLSIssuer() string {
+	if v := strings.TrimSpace(s.PublicTLSIssuer); v != "" {
+		return v
+	}
+	if strings.TrimSpace(s.Provider) == "local" {
+		return "mkcert-ca"
+	}
+	return publicTLSIssuer()
 }
 
 // hubDomain is the base domain this box publishes on, and the authority every
@@ -1337,66 +1387,8 @@ func authorize(r *http.Request, c Credential) {
 func Publish(ctx context.Context, dir string, s Spec, cred Credential) error {
 	remote := fmt.Sprintf("https://x-access-token:%s@github.com/%s/%s.git",
 		cred.Token, s.GitOrg, s.RepoName())
-
-	// A repository that already has history is not rendered over.
-	//
-	// This check used to be a claim: the caller said pushing was "refused below
-	// if it already has history", and nothing below refused it. What actually
-	// stopped it was GitHub rejecting a non-fast-forward push, which is a
-	// different thing -- it produced a raw git error advising `git pull`, which
-	// would merge a tenant's box into a freshly rendered template. Safe by
-	// accident, and unreadable.
-	//
-	// ADR-062: rendering happens once and the repository is a starting state
-	// rather than a fork. Re-rendering one that exists is not a resume, it is a
-	// second starting state for a box that already has one.
-	ls := exec.CommandContext(ctx, "git", "ls-remote", "--heads", remote)
-	out, err := ls.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git ls-remote: %w: %s", err,
-			strings.ReplaceAll(string(out), cred.Token, "***"))
-	}
-	if strings.TrimSpace(string(out)) != "" {
-		return fmt.Errorf("%s/%s already has commits, so it is not rendered again.\n"+
-			"`box init` produces a starting state, not a fork (ADR-062), and pushing\n"+
-			"this render over an existing box would replace declarations its clusters\n"+
-			"are reconciling.\n\n"+
-			"  To render it again from scratch: delete the repository, then run this again.\n"+
-			"  To inspect what would be written: re-run with --dry-run --out <dir>.\n"+
-			"  To bootstrap the box that is already there: dispatch its own\n"+
-			"  bootstrap-cluster workflow rather than `box init`.",
-			s.GitOrg, s.RepoName())
-	}
-
-	steps := [][]string{
-		{"init", "-q", "-b", "main"},
-		{"add", "."},
-		{"-c", "user.name=zero-ops", "-c", "user.email=platform\nzero-ops.local",
-			"commit", "-q", "-m", "Create box " + s.RepoName()},
-		{"remote", "add", "origin", remote},
-		{"push", "-q", "-u", "origin", "main"},
-		// The push URL carries the credential, and this directory is now a
-		// working checkout: the next command runs inside it to declare the box's
-		// first management cluster. Left as it was, the token would sit in
-		// .git/config of a directory nobody treats as secret.
-		{"remote", "set-url", "origin",
-			fmt.Sprintf("https://github.com/%s/%s.git", s.GitOrg, s.RepoName())},
-	}
-	for _, args := range steps {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			// The remote carries the credential, so it is replaced rather than
-			// printed: a failing push would otherwise write the token into logs
-			// and into whatever collects them.
-			clean := strings.ReplaceAll(string(out), cred.Token, "***")
-			if msg := workflowScopeRefusal(clean, s, dir); msg != "" {
-				return fmt.Errorf("%s", msg)
-			}
-			return fmt.Errorf("git %s: %w: %s", args[0], err, clean)
-		}
-	}
-	return nil
+	clean := fmt.Sprintf("https://github.com/%s/%s.git", s.GitOrg, s.RepoName())
+	return publishToRemote(ctx, dir, s, remote, clean, cred.Token, true)
 }
 
 // workflowScopeRefusal recognises the one push failure that is a scope and not

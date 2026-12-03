@@ -1,0 +1,8 @@
+- kind: Certificate
+  name: hub-wildcard
+  fields:
+    - path: [spec, issuerRef, name]
+      value: '{{ .Values.global.publicTlsIssuer | default "mkcert-ca" }}'
+    - path: [spec, dnsNames]
+      value:
+        - '*.{{ .Values.global.hubDomain }}'

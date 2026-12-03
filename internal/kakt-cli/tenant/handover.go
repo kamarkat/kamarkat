@@ -91,6 +91,9 @@ type Secrets struct {
 // and three of four produces an operator that attempts a backup on every reconcile
 // and fails -- an escrow that appears to exist and does not work.
 func (s Secrets) hasEscrow() bool {
+	if escrow.IsFileURL(s.EscrowURL) {
+		return true
+	}
 	return strings.TrimSpace(s.EscrowURL) != "" &&
 		strings.TrimSpace(s.EscrowClientID) != "" &&
 		strings.TrimSpace(s.EscrowClientSecret) != "" &&
@@ -117,6 +120,9 @@ func (s Secrets) Complete() bool {
 // Dispatching a hybrid box without a tailnet key produces a control plane that
 // never joins the tailnet, which is not a failure the run reports.
 func (s Secrets) CompleteFor(provider string) bool {
+	if strings.TrimSpace(provider) == "local" {
+		return strings.TrimSpace(s.GitopsToken) != ""
+	}
 	if !s.Complete() {
 		return false
 	}

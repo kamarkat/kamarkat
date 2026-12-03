@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/health"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
+	"github.com/kamarkat/kamarkat/internal/platform/escrow"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
 	"github.com/spf13/cobra"
 )
 
@@ -101,6 +104,9 @@ func newVerifyCmd() *cobra.Command {
 			fmt.Printf("[verify] ✓ %s converged\n", clusterLabel(clusterName, "the cluster"))
 
 			if !accept {
+				if isLocalParityBox(verifyGitops) {
+					local.FprintSubstitutionReport(os.Stdout)
+				}
 				return nil
 			}
 
@@ -162,4 +168,16 @@ func escrowKubeconfig(ctx context.Context, gitopsDir, cluster string) (path stri
 		return "", cleanup, err
 	}
 	return p, remove, nil
+}
+
+func isLocalParityBox(gitopsDir string) bool {
+	if escrow.IsFileURL(os.Getenv("ESCROW_PROVIDER_URL")) {
+		return true
+	}
+	if gitopsDir != "" {
+		if box, err := tenant.DiscoverBox(gitopsDir); err == nil && box.Decl.Provider == "local" {
+			return true
+		}
+	}
+	return false
 }

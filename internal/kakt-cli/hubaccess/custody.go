@@ -19,6 +19,29 @@ import (
 // identity is a member of the custody project, and a command that could reach it
 // with one would be the CI custody identity the architecture rejects.
 func OpenCustody(ctx context.Context, c Coordinates) (custody, box escrow.EscrowClient, who string, err error) {
+	if escrow.IsFileURL(c.EscrowURL) {
+		if c.Provider != "local" {
+			return nil, nil, "", fmt.Errorf("file-backed escrow (%s) is only valid for provider: local (got %q)",
+				c.EscrowURL, c.Provider)
+		}
+		box, err = escrow.NewEscrowClientForToken(ctx, c.EscrowURL, c.EscrowProjectID, "local")
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("open local box %s's escrow: %w", c.BoxID, err)
+		}
+		id, err := box.RestoreProjectArtifact(ctx, openbao.ArtifactCustodyProjectID)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("read local box %s's custody project record: %w", c.BoxID, err)
+		}
+		if strings.TrimSpace(id) == "" {
+			id = escrow.LocalCustodyProjectID
+		}
+		custody, err = escrow.NewEscrowClientForToken(ctx, c.EscrowURL, strings.TrimSpace(id), "local")
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("open local box %s's custody project: %w", c.BoxID, err)
+		}
+		return custody, box, "local-administrator", nil
+	}
+
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("KAKT_IDENTITY")), "machine") {
 		return nil, nil, "", fmt.Errorf("custody is reached only by the box's administrator, " +
 			"never by a machine identity (ADR-117 §6). Unset KAKT_IDENTITY and sign in: kakt login")

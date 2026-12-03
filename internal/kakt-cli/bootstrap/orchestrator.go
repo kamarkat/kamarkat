@@ -470,7 +470,7 @@ func (o *Orchestrator) runFresh(ctx context.Context, stateMgr *state.StateManage
 	}
 
 	// ── Phase 8: Cleanup bootstrap cluster ────────────────────────────
-	if !o.KeepBootstrap {
+	if !o.KeepBootstrap && o.providerName() != "local" {
 		fmt.Println("\n[cleanup] Deleting bootstrap cluster...")
 		kindMgr := &KindManager{ClusterName: o.ClusterName}
 		if err := kindMgr.Delete(ctx); err != nil {
@@ -1500,6 +1500,9 @@ func (o *Orchestrator) createKindCluster(ctx context.Context, bs *state.Bootstra
 	if o.BootstrapContext != "" {
 		fmt.Printf("[bootstrap-create] Using existing context: %s\n", o.BootstrapContext)
 		bs.BootstrapContext = o.BootstrapContext
+		if pinned, err := pinKubeconfig(defaultKubeconfigPath(), o.BootstrapContext); err == nil {
+			bs.BootstrapKubeconfig = pinned
+		}
 		return nil
 	}
 
@@ -1581,6 +1584,12 @@ func (o *Orchestrator) installCAPI(ctx context.Context, kubeconfig, contextName 
 		Namespace:  constants.NamespaceCAPI,
 		Providers:  o.Provider.CAPIProviders(),
 		Debug:      o.Debug,
+	}
+	if o.providerName() == "local" {
+		if err := capiInstaller.EnsureCertManager(ctx); err != nil {
+			return fmt.Errorf("failed to ensure cert-manager: %w", err)
+		}
+		return o.Provider.OnCAPIInit(ctx, kubeconfig, contextName, constants.NamespaceCAPI)
 	}
 	if err := capiInstaller.Install(ctx); err != nil {
 		return fmt.Errorf("failed to install CAPI operator: %w", err)
@@ -2520,6 +2529,9 @@ func (o *Orchestrator) getArgoCDPassword(ctx context.Context, kubeconfig string)
 }
 
 func (o *Orchestrator) checkKindClusterExists() error {
+	if o.providerName() == "local" || o.BootstrapContext != "" {
+		return nil
+	}
 	cmd := exec.Command("kind", "get", "clusters")
 	out, err := cmd.Output()
 	if err != nil {
@@ -2534,6 +2546,21 @@ func (o *Orchestrator) checkKindClusterExists() error {
 // ──────────────────────────────────────────────────────────────────────────
 // Shared kubectl / git helpers
 // ──────────────────────────────────────────────────────────────────────────
+
+func (o *Orchestrator) waitForPlatformOperators(ctx context.Context, kubeconfig string) error {
+	if o.providerName() == "local" {
+		patterns := append([]string{"cert-manager", "cnpg", "externalsecret"}, o.Provider.OperatorWebhookPatterns()...)
+		waiter := &health.HealthWaiter{
+			Checkers: []health.HealthChecker{
+				health.NewValidatingWebhookHealth(patterns...),
+			},
+			Interval: 10 * time.Second,
+			Timeout:  20 * time.Minute,
+		}
+		return waiter.Wait(ctx, kubeconfig)
+	}
+	return waitForOperators(ctx, kubeconfig, o.Provider.OperatorWebhookPatterns())
+}
 
 // waitForOperators waits for validating webhook configurations matching the
 // built-in platform operators and any extraPatterns provided by the
@@ -2647,6 +2674,11 @@ const platformBoxInstanceRepo = "https://github.com/kamarkat/fleet-registry"
 func (o *Orchestrator) instanceRepoURL() (string, error) {
 	if o.InstanceRepoURL != "" {
 		return o.InstanceRepoURL, nil
+	}
+	if o.GitopsDir != "" && o.providerName() == "local" {
+		if bv, err := ReadBoxValues(o.GitopsDir, o.ClusterName); err == nil && strings.TrimSpace(bv.InstanceRepoURL) != "" {
+			return strings.TrimSpace(bv.InstanceRepoURL), nil
+		}
 	}
 	if o.GitopsDir == "" {
 		// The platform's own box, bootstrapped from a checkout of this repository

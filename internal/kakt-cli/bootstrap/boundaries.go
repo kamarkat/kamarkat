@@ -171,7 +171,7 @@ var boundaryContracts = []boundaryContract{
 				"created the cluster; there is no earlier boundary to depend on."),
 		asserts(
 			check(capOperatorsReady, func(o *Orchestrator, ctx context.Context, kc string) error {
-				return waitForOperators(ctx, kc, o.Provider.OperatorWebhookPatterns())
+				return o.waitForPlatformOperators(ctx, kc)
 			}),
 			checkNamed("CRDs are queryable", (*Orchestrator).waitForCRDs),
 			checkNamed("operator pods are Ready", (*Orchestrator).waitForOperatorPods),

@@ -75,6 +75,8 @@ type Coordinates struct {
 	// Region is the cloud region the cluster declares; the box's object store
 	// is in the same region (objectstore.Endpoint).
 	Region string
+	// Provider is the box/cluster provider ("hetzner", "hybrid", "local").
+	Provider string
 }
 
 // boxDeclPath is the box's authoritative declaration (registry/box.yaml).
@@ -110,8 +112,9 @@ func readDeclaration(gitopsDir, clusterName string) (Coordinates, error) {
 	boxRaw, boxErr := os.ReadFile(boxPath)
 	if boxErr == nil {
 		var boxDecl struct {
-			BoxID  string `yaml:"boxId"`
-			Escrow struct {
+			BoxID    string `yaml:"boxId"`
+			Provider string `yaml:"provider"`
+			Escrow   struct {
 				URL            string `yaml:"url"`
 				ProjectID      string `yaml:"projectId"`
 				OrganizationID string `yaml:"organizationId"`
@@ -122,6 +125,7 @@ func readDeclaration(gitopsDir, clusterName string) (Coordinates, error) {
 			return c, fmt.Errorf("parse %s: %w", boxPath, err)
 		}
 		c.BoxID = strings.TrimSpace(boxDecl.BoxID)
+		c.Provider = strings.TrimSpace(boxDecl.Provider)
 		c.EscrowURL = strings.TrimSpace(boxDecl.Escrow.URL)
 		c.EscrowProjectID = strings.TrimSpace(boxDecl.Escrow.ProjectID)
 		c.EscrowOrgID = strings.TrimSpace(boxDecl.Escrow.OrganizationID)
@@ -134,6 +138,7 @@ func readDeclaration(gitopsDir, clusterName string) (Coordinates, error) {
 		var decl struct {
 			BoxID       string `yaml:"boxId"`
 			ClusterName string `yaml:"clusterName"`
+			Provider    string `yaml:"provider"`
 			Escrow      struct {
 				URL            string `yaml:"url"`
 				ProjectID      string `yaml:"projectId"`
@@ -149,6 +154,9 @@ func readDeclaration(gitopsDir, clusterName string) (Coordinates, error) {
 			c.ClusterName = strings.TrimSpace(decl.ClusterName)
 		}
 		c.Region = strings.TrimSpace(decl.Region)
+		if c.Provider == "" {
+			c.Provider = strings.TrimSpace(decl.Provider)
+		}
 		if c.BoxID == "" {
 			c.BoxID = strings.TrimSpace(decl.BoxID)
 		}
@@ -308,6 +316,18 @@ func Open(ctx context.Context, c Coordinates) (Access, error) {
 // that binding. Every other caller uses Open, so a declaration that disagrees
 // with its own escrow is refused before anything is read or written.
 func OpenUnbound(ctx context.Context, c Coordinates) (Access, error) {
+	if escrow.IsFileURL(c.EscrowURL) {
+		if c.Provider != "local" {
+			return nil, fmt.Errorf("file-backed escrow (%s) is only valid for provider: local (got %q)",
+				c.EscrowURL, c.Provider)
+		}
+		store, err := escrow.NewEscrowClientForToken(ctx, c.EscrowURL, c.EscrowProjectID, "local")
+		if err != nil {
+			return nil, fmt.Errorf("open local file escrow for box %s: %w", c.BoxID, err)
+		}
+		return &escrowAccess{store: store, who: "local-administrator"}, nil
+	}
+
 	machineID := strings.TrimSpace(os.Getenv("ESCROW_PROVIDER_CLIENT_ID"))
 	selected := strings.ToLower(strings.TrimSpace(os.Getenv("KAKT_IDENTITY")))
 

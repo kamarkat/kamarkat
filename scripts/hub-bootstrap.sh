@@ -893,9 +893,10 @@ step1_bootstrap_hub() {
             $hybrid_flags \
             --debug 2>&1 | tee "$LOG_DIR/bootstrap-hub.log")
     else
-        log "Running: $KAKT_BINARY bootstrap-mgmt --name=${CLUSTER_NAME} --region=${REGION} $gating_flag --debug"
+        log "Running: $KAKT_BINARY bootstrap-mgmt --name=${CLUSTER_NAME} --provider=${PROVIDER} --region=${REGION} $gating_flag --debug"
         (cd "$ZERO_OPS_DIR" && "$KAKT_BINARY" bootstrap-mgmt \
             --name="${CLUSTER_NAME}" \
+            --provider="${PROVIDER}" \
             --region="${REGION}" \
             $topo_flag \
             $gating_flag $gitops_flag \
@@ -2053,8 +2054,8 @@ main() {
         esac
     done
 
-    if [[ "$PROVIDER" != "hetzner" && "$PROVIDER" != "hybrid" ]]; then
-        error_exit "Invalid provider: $PROVIDER (must be 'hetzner' or 'hybrid')"
+    if [[ "$PROVIDER" != "hetzner" && "$PROVIDER" != "hybrid" && "$PROVIDER" != "local" ]]; then
+        error_exit "Invalid provider: $PROVIDER (must be 'hetzner', 'hybrid', or 'local')"
     fi
 
     case "$GATING" in

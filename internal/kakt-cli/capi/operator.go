@@ -98,6 +98,12 @@ func (i *OperatorInstaller) Install(ctx context.Context) error {
 	return i.waitForProviders(ctx, 5*time.Minute)
 }
 
+// EnsureCertManager installs cert-manager if absent and waits for its webhook
+// deployments to become available (used by non-CAPI local parity mode).
+func (i *OperatorInstaller) EnsureCertManager(ctx context.Context) error {
+	return i.ensureCertManager(ctx)
+}
+
 func (i *OperatorInstaller) ensureCertManager(ctx context.Context) error {
 	// Check if cert-manager namespace exists (upstream uses cert-manager namespace)
 	cmd := exec.CommandContext(ctx, "kubectl", i.kubectlArgs("get", "namespace", constants.NamespaceCertManager)...)

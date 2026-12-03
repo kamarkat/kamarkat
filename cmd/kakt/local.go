@@ -1,0 +1,223 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/bootstrap"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
+)
+
+func newLocalCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "local",
+		Short: "Run a full Kamarkat platform instance locally on kind with Cilium (development only)",
+		Long: `Manage local Cluster Parity Mode instances under ~/.kamarkat/local/<name>/.
+
+Every instance runs its own kind cluster with Cilium CNI (kube-proxy disabled),
+local container registry, rootless Gitea repository host, Apache-2.0 SeaweedFS S3
+gateway, mkcert local TLS CA, and file-backed escrow. Intended strictly for local
+development and parity testing.`,
+	}
+	cmd.AddCommand(
+		newLocalUpCmd(),
+		newLocalDownCmd(),
+		newLocalStatusCmd(),
+		newLocalResetCmd(),
+		newLocalRunCmd(),
+	)
+	return cmd
+}
+
+func newLocalUpCmd() *cobra.Command {
+	var (
+		name          string
+		profile       string
+		gitopsDir     string
+		bundleVersion string
+		infraOnly     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:          "up",
+		Short:        "Start or resume a local parity instance and bootstrap the platform",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			self, _ := os.Executable()
+			if strings.TrimSpace(bundleVersion) == "" {
+				bundleVersion = defaultBundleVersion()
+			}
+			opts := local.UpOptions{
+				Name:          name,
+				Profile:       profile,
+				GitopsDir:     gitopsDir,
+				BundleVersion: bundleVersion,
+				SelfBinary:    self,
+				PrepareDay0: func(ctx context.Context, clusterName, kubeconfigPath string) error {
+					return bootstrap.NewLocalProvider(clusterName, false).ProvisionDayZero(ctx, kubeconfigPath)
+				},
+			}
+			if !infraOnly {
+				opts.RunBootstrap = func(ctx context.Context, st *local.InstanceState, env []string) error {
+					env = append(env, "BOOTSTRAP_CONTEXT=kind-"+st.ClusterName)
+					fmt.Printf("[local] Bootstrapping cluster %s (%s)...\n", st.MgmtClusterName, st.GitopsDir)
+					c := exec.CommandContext(ctx, self, "bootstrap",
+						"--gitops-dir", st.GitopsDir,
+						"--cluster", st.MgmtClusterName,
+					)
+					c.Dir = st.GitopsDir
+					c.Env = env
+					c.Stdout = os.Stdout
+					c.Stderr = os.Stderr
+					return c.Run()
+				}
+			}
+			st, err := local.Up(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("\n[local] ✓ Instance %q ready\n", st.Name)
+			fmt.Printf("  Cluster:    %s (context kind-%s)\n", st.ClusterName, st.ClusterName)
+			fmt.Printf("  Kubeconfig: %s\n", st.KubeconfigPath)
+			fmt.Printf("  GitOps dir: %s (%s)\n", st.GitopsDir, st.GiteaHostURL)
+			fmt.Printf("  Escrow:     file://%s\n", st.EscrowDir)
+			fmt.Printf("  Registry:   localhost:%d\n", st.Ports.Registry)
+			fmt.Printf("  Run cmds:   kakt local run --name %s -- <command>\n", st.Name)
+			return nil
+		},
+	}
+
+	f := cmd.Flags()
+	f.StringVar(&name, "name", "default", "local instance name (isolates cluster, ports, state, escrow)")
+	f.StringVar(&profile, "profile", local.ProfileMinimal, "component profile: minimal or full")
+	f.StringVar(&gitopsDir, "gitops-dir", "", "reuse an existing local provider box GitOps checkout")
+	f.StringVar(&bundleVersion, "bundle-version", "", "platform bundle version (defaults to CLI build version)")
+	f.BoolVar(&infraOnly, "infra-only", false, "provision kind, Cilium, Gitea, registry, SeaweedFS and box repo without running bootstrap")
+	return cmd
+}
+
+func newLocalDownCmd() *cobra.Command {
+	var (
+		name string
+		all  bool
+	)
+	cmd := &cobra.Command{
+		Use:          "down",
+		Short:        "Tear down a local parity instance and remove all its state",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if all {
+				if err := local.DownAll(cmd.Context()); err != nil {
+					return err
+				}
+				fmt.Println("[local] ✓ All local instances removed")
+				return nil
+			}
+			if err := local.Down(cmd.Context(), name); err != nil {
+				return err
+			}
+			fmt.Printf("[local] ✓ Instance %q removed\n", name)
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&name, "name", "default", "local instance name to tear down")
+	f.BoolVar(&all, "all", false, "tear down every local instance")
+	return cmd
+}
+
+func newLocalStatusCmd() *cobra.Command {
+	var name string
+	cmd := &cobra.Command{
+		Use:          "status",
+		Short:        "Show local parity instances, ports, and running containers",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			items, err := local.Status(cmd.Context(), name)
+			if err != nil {
+				return err
+			}
+			if len(items) == 0 {
+				fmt.Println("No local instances found.")
+				return nil
+			}
+			for _, it := range items {
+				st := it.State
+				fmt.Printf("Instance: %s\n", st.Name)
+				fmt.Printf("  Cluster:    %s (running=%v)\n", st.ClusterName, it.ClusterRunning)
+				fmt.Printf("  Profile:    %s (bundle=%s)\n", st.Profile, st.BundleVersion)
+				fmt.Printf("  Registry:   localhost:%d (running=%v)\n", st.Ports.Registry, it.RegistryRunning)
+				fmt.Printf("  Gitea:      %s (running=%v)\n", st.GiteaHostURL, it.GiteaRunning)
+				fmt.Printf("  Ingress:    http=:%d https=:%d nodePorts=%d-%d\n",
+					st.Ports.HTTP, st.Ports.HTTPS, st.Ports.NodePortStart, st.Ports.NodePortStart+local.NodePortCount-1)
+				fmt.Printf("  Kubeconfig: %s\n", st.KubeconfigPath)
+				fmt.Printf("  GitOps dir: %s\n", st.GitopsDir)
+				fmt.Printf("  Escrow dir: file://%s\n", st.EscrowDir)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "", "filter status to one instance name")
+	return cmd
+}
+
+func newLocalResetCmd() *cobra.Command {
+	var name string
+	cmd := &cobra.Command{
+		Use:          "reset",
+		Short:        "Tear down a local instance and clean all persisted state so the next `up` starts fresh",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := local.Down(cmd.Context(), name); err != nil {
+				return err
+			}
+			fmt.Printf("[local] ✓ Instance %q reset cleanly. Re-create it with:\n  kakt local up --name %s\n", name, name)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "default", "local instance name to reset")
+	return cmd
+}
+
+func newLocalRunCmd() *cobra.Command {
+	var name string
+	cmd := &cobra.Command{
+		Use:          "run -- <command> [args...]",
+		Short:        "Execute a command with an instance's KUBECONFIG, escrow, and repo environment",
+		Args:         cobra.MinimumNArgs(1),
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := local.ValidateInstanceName(name); err != nil {
+				return err
+			}
+			dir, err := local.InstanceDir(name)
+			if err != nil {
+				return err
+			}
+			st, err := local.LoadState(dir)
+			if err != nil {
+				return err
+			}
+			if st == nil {
+				return fmt.Errorf("local instance %q does not exist; start it with:\n  kakt local up --name %s", name, name)
+			}
+			c := exec.CommandContext(cmd.Context(), args[0], args[1:]...)
+			c.Env = local.BuildInstanceEnv(st)
+			c.Stdin = os.Stdin
+			c.Stdout = os.Stdout
+			c.Stderr = os.Stderr
+			return c.Run()
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "default", "local instance name")
+	return cmd
+}

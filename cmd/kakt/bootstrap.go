@@ -236,9 +236,10 @@ func validateFlags(cmd *cobra.Command, args []string) error {
 	validProviders := map[string]bool{
 		"hetzner": true,
 		"hybrid":  true,
+		"local":   true,
 	}
 	if !validProviders[provider] {
-		return fmt.Errorf("invalid provider: must be 'hetzner' or 'hybrid'")
+		return fmt.Errorf("invalid provider: must be 'hetzner', 'hybrid', or 'local'")
 	}
 
 	// Validate cluster name (alphanumeric + hyphens)
@@ -354,22 +355,35 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	// provisioning step after it. One value from one source: a gate that asked a
 	// different credential than the provisioning uses would be answering about
 	// different infrastructure.
-	providerToken, err := resolveHCloudToken(ctx, gitopsDir, clusterName)
-	if err != nil {
-		return err
-	}
+	var admission bootstrap.Admission
+	if provider == "local" {
+		if gitopsDir != "" {
+			boxID, err := hubaccess.DeclaredBoxID(gitopsDir, clusterName)
+			if err != nil {
+				return err
+			}
+			admission.BoxID = boxID
+		} else {
+			admission.BoxID = "local"
+		}
+	} else {
+		providerToken, err := resolveHCloudToken(ctx, gitopsDir, clusterName)
+		if err != nil {
+			return err
+		}
 
-	admission, err := bootstrap.ManagementAdmission{
-		GitopsDir: gitopsDir,
-		Creating:  clusterName,
-		Owned:     providerOwnedCounts(providerToken),
-		// Box-wide: an incarnation whose directory was removed still owns its
-		// servers, and the repository's history is the box's own record of
-		// having declared it.
-		Incarnations: tenant.IncarnationsEverDeclared,
-	}.Admit(ctx)
-	if err != nil {
-		return err
+		admission, err = bootstrap.ManagementAdmission{
+			GitopsDir: gitopsDir,
+			Creating:  clusterName,
+			Owned:     providerOwnedCounts(providerToken),
+			// Box-wide: an incarnation whose directory was removed still owns its
+			// servers, and the repository's history is the box's own record of
+			// having declared it.
+			Incarnations: tenant.IncarnationsEverDeclared,
+		}.Admit(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	fmt.Printf("   Box: %s\n", admission.BoxID)
 	if admission.Resuming > 0 {
@@ -433,6 +447,8 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 			ClusterName:   clusterName,
 		}
 		bp = bootstrap.NewCloudProvider(hybridDriver, clusterName, debug)
+	case "local":
+		bp = bootstrap.NewLocalProvider(clusterName, debug)
 	default:
 		return fmt.Errorf("unsupported provider: %s", provider)
 	}
@@ -468,6 +484,9 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("[bootstrap] Cluster creation mode: %s\n", gatingMode)
 
+	if bootstrapContext == "" {
+		bootstrapContext = strings.TrimSpace(os.Getenv("BOOTSTRAP_CONTEXT"))
+	}
 	// Phase 2-12: Bootstrap pipeline
 	orchestrator := &bootstrap.Orchestrator{
 		Provider:         bp,
@@ -476,7 +495,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 		// What admission counted, not counted again. See
 		// Orchestrator.ProviderResourcesOwned.
 		ProviderResourcesOwned: admission.Resuming,
-		KeepBootstrap:          keepBootstrap,
+		KeepBootstrap:          keepBootstrap || provider == "local",
 		MergeKubeconfig:        mergeKubeconfig,
 		Debug:                  debug,
 		Topology:               topology,

@@ -75,6 +75,10 @@ PAIRINGS = (
         "manifests/providers/hybrid/k8s/cilium-config-base.yaml",
         "manifests/providers/hybrid/k8s/cilium-addon-hybrid.yaml",
     ),
+    (
+        "manifests/providers/local/k8s/cilium-config-base.yaml",
+        "manifests/spoke/spoke-bootstrap/cilium-addon-template.yaml",
+    ),
 )
 
 # unmanaged-pod-watcher-interval: a duration from v1.18 on, an integer of seconds

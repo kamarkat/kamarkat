@@ -177,7 +177,7 @@ def main() -> int:
     # nothing, and reported healthy. platform-redis is built for hetzner only.
     provider_charts = {}
     for name in names:
-        for provider in ("hetzner", "hybrid"):
+        for provider in ("hetzner", "hybrid", "local"):
             if name.endswith("-" + provider):
                 provider_charts[name] = (name[: -(len(provider) + 1)], provider)
 

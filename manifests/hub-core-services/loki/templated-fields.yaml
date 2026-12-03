@@ -23,6 +23,18 @@
         with: 'replication_factor: 1'
     - path: [data, config.yaml]
       replace:
+        from: 'https://PLACEHOLDER_REGION.your-objectstorage.com'
+        with: '{{ if eq .Values.global.region "local" }}http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333{{ else }}https://{{ .Values.global.region }}.your-objectstorage.com{{ end }}'
+    - path: [data, config.yaml]
+      replace:
+        from: 'insecure: false'
+        with: '{{ if eq .Values.global.region "local" }}insecure: true{{ else }}insecure: false{{ end }}'
+    - path: [data, config.yaml]
+      replace:
+        from: 's3forcepathstyle: false'
+        with: '{{ if eq .Values.global.region "local" }}s3forcepathstyle: true{{ else }}s3forcepathstyle: false{{ end }}'
+    - path: [data, config.yaml]
+      replace:
         from: PLACEHOLDER_REGION
         with: '{{ .Values.global.region }}'
 
@@ -30,9 +42,9 @@
   name: loki
   fields:
     - path: [spec, template, spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, replicas]
       type: int
       value: '1'
     - path: [spec, volumeClaimTemplates, 0, spec, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "local") }}local-path{{ else }}hcloud-volumes{{ end }}'

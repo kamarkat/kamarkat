@@ -18,6 +18,7 @@ package objectstore
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -29,14 +30,22 @@ type Client struct {
 	region string
 }
 
-// New connects to endpoint (a host, without scheme) over TLS.
+// New connects to endpoint (a host without scheme, or http:// / https:// URL).
 func New(endpoint, region, accessKeyID, secretAccessKey string) (*Client, error) {
 	if endpoint == "" || region == "" || accessKeyID == "" || secretAccessKey == "" {
 		return nil, fmt.Errorf("object storage needs an endpoint, a region and both keys; one is empty")
 	}
+	secure := true
+	if strings.HasPrefix(endpoint, "http://") {
+		secure = false
+		endpoint = strings.TrimPrefix(endpoint, "http://")
+	} else if strings.HasPrefix(endpoint, "https://") {
+		endpoint = strings.TrimPrefix(endpoint, "https://")
+	}
+	endpoint = strings.TrimSuffix(endpoint, "/")
 	c, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(accessKeyID, secretAccessKey, ""),
-		Secure: true,
+		Secure: secure,
 		Region: region,
 	})
 	if err != nil {

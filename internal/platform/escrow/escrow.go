@@ -381,6 +381,20 @@ func NewEscrowClient(ctx context.Context, inClusterURL string) (EscrowClient, er
 	clientSecret := escrowValue("ESCROW_PROVIDER_CLIENT_SECRET")
 	projectID := escrowValue("ESCROW_PROVIDER_PROJECT_ID")
 
+	if IsFileURL(url) {
+		if inClusterURL != "" {
+			return nil, fmt.Errorf("local file escrow cannot be used with an in-cluster Infisical URL")
+		}
+		rootDir, err := FileRootFromURL(url)
+		if err != nil {
+			return nil, err
+		}
+		if projectID == "" {
+			projectID = "box"
+		}
+		return NewFileEscrow(ctx, rootDir, projectID, "")
+	}
+
 	if url == "" && clientID == "" && clientSecret == "" && projectID == "" {
 		return nil, fmt.Errorf("no escrow configured")
 	}
@@ -450,6 +464,17 @@ func NewEscrowClientForToken(ctx context.Context, url, projectID, token string) 
 	url = strings.TrimSpace(url)
 	projectID = strings.TrimSpace(projectID)
 	token = strings.TrimSpace(token)
+
+	if IsFileURL(url) {
+		rootDir, err := FileRootFromURL(url)
+		if err != nil {
+			return nil, err
+		}
+		if projectID == "" {
+			projectID = "box"
+		}
+		return NewFileEscrow(ctx, rootDir, projectID, "")
+	}
 
 	var missing []string
 	for _, kv := range []struct{ name, value string }{

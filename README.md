@@ -250,6 +250,9 @@ from the tenant's own repository.
   support, the maintenance promise, and where Day-0 runs.
 - `docs/runbooks/bootstrap-and-binaries.md` — the binaries, teardown and state
   management.
+- `kakt local` (development-only Cluster Parity Mode) — see the CLI reference page
+  in `kamarkat-docs/cli/local.mdx` (`https://docs.kamarkat.in/cli/local`) for
+  subcommands, flags, and local substitutions.
 - `make build` builds `kakt`. A build from source reports its version as
   `development` and reads platform content from the working tree; a released
   build carries both.

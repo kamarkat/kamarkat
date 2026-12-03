@@ -227,7 +227,8 @@ metadata:
     argocd.argoproj.io/sync-options: Delete=false
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: {{ if eq (required "global.provider is required: it selects the volume's storage class" .Values.global.provider) "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}
+{{- $prov := required "global.provider is required: it selects the volume's storage class" .Values.global.provider }}
+  storageClassName: {{ if or (eq $prov "hybrid") (eq $prov "local") }}local-path{{ else }}hcloud-volumes{{ end }}
   resources:
     requests:
       storage: {{ .Values.storage.size }}

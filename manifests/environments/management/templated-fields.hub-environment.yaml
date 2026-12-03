@@ -35,4 +35,4 @@
     - path: [data, CLUSTER_REGION]
       value: '{{ .Values.global.region }}'
     - path: [data, OBJECT_STORAGE_ENDPOINT]
-      value: '{{ .Values.global.region }}.your-objectstorage.com'
+      value: '{{ if eq .Values.global.region "local" }}http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333{{ else }}{{ .Values.global.region }}.your-objectstorage.com{{ end }}'

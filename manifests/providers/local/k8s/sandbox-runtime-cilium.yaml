@@ -1,0 +1,15 @@
+# ADR-107 §3: Cilium socket-LB bypass on every kind node offering the
+# sandboxed runtime under kube-proxy replacement.
+apiVersion: cilium.io/v2
+kind: CiliumNodeConfig
+metadata:
+  name: sandboxed-runtime-socket-lb-bypass
+  namespace: kube-system
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  nodeSelector:
+    matchLabels:
+      sandbox.kamarkat.io/runtime: sandboxed
+  defaults:
+    bpf-lb-sock-hostns-only: "true"
