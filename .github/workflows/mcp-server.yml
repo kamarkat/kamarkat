@@ -52,42 +52,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/bake-action@v7
         id: build
+        env:
+          REGISTRY: ghcr.io/${{ github.repository }}
+          SHA_TAG: ${{ github.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
         with:
-          context: .
-          file: cmd/mcp-server/Dockerfile
-          # amd64 only. Every node in the fleet is x86: Hetzner control planes and
-          # the Flatcar home-lab workers alike, so an arm64 image is built and
-          # pushed for nothing.
-          #
-          # It is not merely wasted time. None of these Dockerfiles cross-compile —
-          # there is no --platform=$BUILDPLATFORM stage — so buildx runs the whole
-          # non-native leg under QEMU. That is slow for the Go images and fatal for
-          # the Node one, where pnpm install dies with "qemu: uncaught target
-          # signal 4 (Illegal instruction)" and the build hangs.
-          #
-          # Restore arm64 by adding a cross-compiling builder stage first, not by
-          # putting the platform back and emulating.
-          platforms: linux/amd64
+          files: docker-bake.hcl
+          targets: mcp-server
           push: true
-          # Links the GHCR package to this repository. Without the link an org
-          # package grants Actions access to no repository and CI is refused write
-          # with a 403 on blob upload, whatever `packages: write` says -- which is
-          # what every package re-created by hand at the 2026-11-04 org rename did.
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ghcr.io/${{ github.repository }}/mcp-server:${{ github.sha }}
-            ghcr.io/${{ github.repository }}/mcp-server:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
 
       - name: Pin the manifest to the digest just built
         env:
-          KUSTOMIZE_IMAGE_ARG: ghcr.io/${{ github.repository }}/mcp-server@${{ steps.build.outputs.digest }}
+          METADATA: ${{ steps.build.outputs.metadata }}
+          REPO: ${{ github.repository }}
           MANIFEST_DIR: manifests/hub-core-services/kamarkat-mcp
         run: |
+          DIGEST="$(jq -r '."mcp-server"."containerimage.digest"' <<< "${METADATA}")"
+          test -n "${DIGEST}" && [ "${DIGEST}" != "null" ]
+          KUSTOMIZE_IMAGE_ARG="ghcr.io/${REPO}/mcp-server@${DIGEST}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
