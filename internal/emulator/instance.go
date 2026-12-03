@@ -195,6 +195,12 @@ func StopProcess(desc InstanceDescriptor) error {
 
 // EnvMap produces the consumer environment variables for desc.
 func EnvMap(desc InstanceDescriptor) map[string]string {
+	sslCertFile := desc.CACertPath
+	if candidate := filepath.Join(filepath.Dir(desc.CACertPath), "ca-bundle.crt"); candidate != "" {
+		if _, err := os.Stat(candidate); err == nil {
+			sslCertFile = candidate
+		}
+	}
 	env := map[string]string{
 		"WAYPOINT_ENV":                    "emulated",
 		"IN_CLUSTER":                      "false",
@@ -218,7 +224,7 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		"WORKSPACE_SYNC_URL":              desc.Endpoints.WorkspaceSync,
 		"AGENT_VAULT_URL":                 desc.Endpoints.AgentVault,
 		"NODE_EXTRA_CA_CERTS":             desc.CACertPath,
-		"SSL_CERT_FILE":                   desc.CACertPath,
+		"SSL_CERT_FILE":                   sslCertFile,
 		"OTEL_EXPORTER_OTLP_ENDPOINT":     desc.Endpoints.OTLP,
 		"KAMARKAT_MCP_URL":                desc.Endpoints.MCP,
 		"SANDBOX_CPU_REQUEST":             "150m",

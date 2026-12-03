@@ -193,16 +193,16 @@ func (g *GatewayServer) WorkspaceSyncHandler() http.Handler {
 			req.Key = "checkpoints/latest"
 		}
 		g.S3.Put(req.Key, []byte(time.Now().UTC().Format(time.RFC3339)))
-		writeJSONResp(w, http.StatusOK, map[string]any{"checkpointed": true, "key": req.Key})
+		writeJSONResp(w, http.StatusOK, map[string]any{"checkpointed": true, "checkpointId": req.Key, "key": req.Key})
 	})
 	mux.HandleFunc("POST /flush", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONResp(w, http.StatusOK, map[string]any{"flushed": true})
 	})
 	mux.HandleFunc("POST /restore", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSONResp(w, http.StatusOK, map[string]any{"restored": true})
+		writeJSONResp(w, http.StatusOK, map[string]any{"restored": true, "outcome": "restored"})
 	})
 	mux.HandleFunc("POST /refresh", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSONResp(w, http.StatusOK, map[string]any{"refreshed": true})
+		writeJSONResp(w, http.StatusOK, map[string]any{"refreshed": true, "outcome": "refreshed"})
 	})
 	return mux
 }

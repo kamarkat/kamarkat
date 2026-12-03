@@ -29,10 +29,11 @@ var ciliumPolicyListGVK = schema.GroupVersionKind{
 //   - allows explicit platform endpoints (SDK sandbox port 3009, agent-vault, workspace-sync)
 //   - evaluates CiliumNetworkPolicy toFQDNs rules in the pod's namespace
 type NetworkPolicyGuard struct {
-	Client       client.Reader
-	Events       *EventLog
-	AllowedAddrs map[string]bool // explicit host:port local platform services allowed
-	ExtraFQDNs   []string
+	Client         client.Reader
+	Events         *EventLog
+	AllowedAddrs   map[string]bool // explicit host:port local platform services allowed
+	SidecarTargets map[int]string  // local pod sidecar ports (e.g. 7070/7071) redirected to emulator handlers
+	ExtraFQDNs     []string
 }
 
 // PodProxy represents a dedicated HTTP/CONNECT proxy bound to 127.0.0.1:0 for one sandbox pod.
@@ -60,6 +61,13 @@ func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string) (*PodProxy
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHost, targetPort := extractHostPort(r)
+		normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(targetHost)), ".")
+		if r.Method != http.MethodConnect && (normHost == "127.0.0.1" || normHost == "localhost") {
+			if target, ok := g.SidecarTargets[targetPort]; ok && target != "" {
+				forwardHTTPTo(w, r, target)
+				return
+			}
+		}
 		allowed, policy, reason := g.Evaluate(r.Context(), namespace, targetHost, targetPort)
 		if !allowed {
 			if g.Events != nil {
@@ -233,12 +241,19 @@ func tunnelConnect(w http.ResponseWriter, addr string) {
 }
 
 func forwardHTTP(w http.ResponseWriter, r *http.Request) {
+	forwardHTTPTo(w, r, "")
+}
+
+func forwardHTTPTo(w http.ResponseWriter, r *http.Request, overrideHost string) {
 	req := r.Clone(r.Context())
 	req.RequestURI = ""
 	if req.URL.Scheme == "" {
 		req.URL.Scheme = "http"
 	}
-	if req.URL.Host == "" {
+	if overrideHost != "" {
+		req.URL.Host = overrideHost
+		req.Host = overrideHost
+	} else if req.URL.Host == "" {
 		req.URL.Host = r.Host
 	}
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)

@@ -248,7 +248,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		Client:       directClient,
 		Events:       events,
 		AllowedAddrs: allowedAddrs,
-		ExtraFQDNs:   cfg.AllowedEgressHosts,
+		SidecarTargets: map[int]string{
+			7070: hostPortFromURL(wsURL),
+			7071: hostPortFromURL(wsURL),
+		},
+		ExtraFQDNs: cfg.AllowedEgressHosts,
 	}
 	podRunner := NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
 	podRunner.AgentServeURL = cfg.AgentServeURL

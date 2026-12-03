@@ -122,6 +122,7 @@ func StartEnvtest(assetsDir, kubeconfigPath string) (*envtest.Environment, *rest
 		},
 	}
 	env.ControlPlane.GetAPIServer().Configure().Set("service-node-port-range", "31000-32767")
+	env.ControlPlane.GetAPIServer().Configure().Disable("disable-admission-plugins")
 	cfg, err := env.Start()
 	if err != nil {
 		return nil, nil, fmt.Errorf("starting envtest (kube-apiserver + etcd): %w", err)

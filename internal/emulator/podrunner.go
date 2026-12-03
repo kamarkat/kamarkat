@@ -58,6 +58,7 @@ type runningProc struct {
 	workspace string
 	port      int
 	ejName    string
+	labels    map[string]string
 	cancel    context.CancelFunc
 }
 
@@ -276,6 +277,12 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
+	sslCertFile := r.CACertPath
+	if candidate := filepath.Join(filepath.Dir(r.CACertPath), "ca-bundle.crt"); candidate != "" {
+		if _, err := os.Stat(candidate); err == nil {
+			sslCertFile = candidate
+		}
+	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + wsDir,
@@ -285,7 +292,7 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		"AGENT_VAULT_URL=" + r.AgentVaultURL,
 		"WORKSPACE_SYNC_URL=" + r.WorkspaceSync,
 		"NODE_EXTRA_CA_CERTS=" + r.CACertPath,
-		"SSL_CERT_FILE=" + r.CACertPath,
+		"SSL_CERT_FILE=" + sslCertFile,
 	}
 	if tokenFile != "" {
 		env = append(env, "KAKT_IDENTITY_TOKEN_FILE="+tokenFile)
@@ -330,12 +337,13 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	ejName := pod.Labels["compute.nutgraf.in/ephemeraljob-name"]
 
 	r.mu.Lock()
-	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, ejName: ejName, cancel: pcancel}
+	podLabels := copyMap(pod.Labels)
+	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, ejName: ejName, labels: podLabels, cancel: pcancel}
 	r.logs[key] = buf
 	r.mu.Unlock()
 
-	if ejName != "" && childPort > 0 {
-		r.syncMatchingServices(ctx, pod.Namespace, ejName, childPort)
+	if childPort > 0 {
+		r.syncMatchingServices(ctx, pod.Namespace, podLabels, childPort)
 	}
 
 	if childPort > 0 {
@@ -571,14 +579,13 @@ func (r *PodRunner) reconcileService(ctx context.Context, req ctrl.Request) (ctr
 		r.stopForward(skey)
 		return ctrl.Result{}, nil
 	}
-	ejName := svc.Spec.Selector["compute.nutgraf.in/ephemeraljob-name"]
-	if ejName == "" {
+	if len(svc.Spec.Selector) == 0 {
 		return ctrl.Result{}, nil
 	}
 	r.mu.Lock()
 	targetPort := 0
 	for _, rp := range r.procs {
-		if rp.ejName == ejName && rp.port > 0 {
+		if rp.port > 0 && labelsMatchSelector(rp.labels, svc.Spec.Selector) {
 			targetPort = rp.port
 			break
 		}
@@ -590,17 +597,29 @@ func (r *PodRunner) reconcileService(ctx context.Context, req ctrl.Request) (ctr
 	return ctrl.Result{}, nil
 }
 
-func (r *PodRunner) syncMatchingServices(ctx context.Context, ns, ejName string, childPort int) {
+func (r *PodRunner) syncMatchingServices(ctx context.Context, ns string, podLabels map[string]string, childPort int) {
 	var svcs corev1.ServiceList
 	if err := r.Client.List(ctx, &svcs, client.InNamespace(ns)); err != nil {
 		return
 	}
 	for i := range svcs.Items {
 		svc := &svcs.Items[i]
-		if svc.Spec.Selector["compute.nutgraf.in/ephemeraljob-name"] == ejName && len(svc.Spec.Ports) > 0 && svc.Spec.Ports[0].NodePort > 0 {
+		if len(svc.Spec.Selector) > 0 && labelsMatchSelector(podLabels, svc.Spec.Selector) && len(svc.Spec.Ports) > 0 && svc.Spec.Ports[0].NodePort > 0 {
 			_ = r.ensureForward(svc.Namespace+"/"+svc.Name, svc.Spec.Ports[0].NodePort, fmt.Sprintf("127.0.0.1:%d", childPort))
 		}
 	}
+}
+
+func labelsMatchSelector(labels, selector map[string]string) bool {
+	if len(labels) == 0 || len(selector) == 0 {
+		return false
+	}
+	for k, v := range selector {
+		if labels[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *PodRunner) ensureForward(skey string, nodePort int32, target string) error {

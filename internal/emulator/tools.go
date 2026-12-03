@@ -22,6 +22,7 @@ import (
 // leaf TLS certificate covering loopback and *.preview.localhost.
 type LocalPKI struct {
 	CACertPath     string
+	CABundlePath   string
 	ServerCertPath string
 	ServerKeyPath  string
 	CACertPEM      []byte
@@ -90,11 +91,29 @@ func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) 
 
 	pki := &LocalPKI{
 		CACertPath:     filepath.Join(dir, "ca.crt"),
+		CABundlePath:   filepath.Join(dir, "ca-bundle.crt"),
 		ServerCertPath: filepath.Join(dir, "server.crt"),
 		ServerKeyPath:  filepath.Join(dir, "server.key"),
 		CACertPEM:      caPEM,
 	}
 	if err := os.WriteFile(pki.CACertPath, caPEM, 0o644); err != nil {
+		return nil, err
+	}
+	var bundlePEM []byte
+	for _, sysCA := range []string{
+		"/etc/ssl/cert.pem",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/ca-bundle.pem",
+	} {
+		if b, err := os.ReadFile(sysCA); err == nil && len(b) > 0 {
+			bundlePEM = append(bundlePEM, b...)
+			bundlePEM = append(bundlePEM, '\n')
+			break
+		}
+	}
+	bundlePEM = append(bundlePEM, caPEM...)
+	if err := os.WriteFile(pki.CABundlePath, bundlePEM, 0o644); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(pki.ServerCertPath, leafPEM, 0o644); err != nil {
