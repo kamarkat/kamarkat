@@ -64,27 +64,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/bake-action@v7
         id: build
+        env:
+          REGISTRY: ghcr.io/${{ github.repository }}
+          SHA_TAG: ${{ github.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
         with:
-          context: operators/workspace-sync
-          # amd64 only, for the reason documented at length in
-          # ephemeral-job-operator.yml: every node in the fleet is x86, nothing
-          # here cross-compiles, and the non-native leg runs under QEMU.
-          platforms: linux/amd64
+          files: docker-bake.hcl
+          targets: workspace-sync
           push: true
-          # Links the GHCR package to this repository. Without the link an org
-          # package grants Actions access to no repository and CI is refused write
-          # with a 403 on blob upload, whatever `packages: write` says -- which is
-          # what every package re-created by hand at the 2026-11-04 org rename did.
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ghcr.io/${{ github.repository }}/workspace-sync:${{ github.sha }}
-            ghcr.io/${{ github.repository }}/workspace-sync:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: false
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
 
       # The digest is written into the OPERATOR's config, not this component's:
       # workspace-sync has no Deployment of its own. It runs as an init
@@ -109,8 +102,11 @@ jobs:
       # and postgres-partman.
       - name: Pin the digest just built, re-deriving from the branch tip
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          METADATA: ${{ steps.build.outputs.metadata }}
         run: |
+          DIGEST="$(jq -r '."workspace-sync"."containerimage.digest"' <<< "${METADATA}")"
+          test -n "${DIGEST}" && [ "${DIGEST}" != "null" ]
+          export DIGEST
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
