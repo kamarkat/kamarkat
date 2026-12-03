@@ -5,19 +5,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// FileURLPrefix identifies a local directory-backed escrow (WP4).
-// Only valid for `provider: local` against a kind cluster.
-const FileURLPrefix = "file://"
+const (
+	// FileURLPrefix identifies a local directory-backed escrow (WP4).
+	// Only valid for `provider: local` against a kind cluster.
+	FileURLPrefix = "file://"
+
+	// LogicalFileURLPrefix is the logical, host-independent URL form stored in
+	// box declarations, DestinationRecord bindings, and ESCROW_PROVIDER_URL.
+	LogicalFileURLPrefix = "file://local/"
+
+	// LocalEscrowDirEnv names the environment variable resolving FileURLPrefix
+	// to the real directory on each side (workstation path for kakt,
+	// NodeEscrowDir inside the hub-operator pod).
+	LocalEscrowDirEnv = "KAMARKAT_LOCAL_ESCROW_DIR"
+
+	// NodeEscrowDir is the fixed mount point inside the kind node and pod.
+	NodeEscrowDir = "/var/lib/kamarkat/escrow"
+)
 
 // LocalCustodyProjectID is the project subdirectory holding custody root material.
 const LocalCustodyProjectID = "custody"
+
+var (
+	validLogicalInstance = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	inClusterConfig      = rest.InClusterConfig
+)
 
 // KindClusterChecker validates that the target Kubernetes cluster is a kind
 // cluster (every node's spec.providerID starts with "kind://").
@@ -28,19 +49,34 @@ func IsFileURL(url string) bool {
 	return strings.HasPrefix(strings.TrimSpace(url), FileURLPrefix)
 }
 
-// FileRootFromURL extracts and cleans the filesystem root path from a file:// URL.
-func FileRootFromURL(url string) (string, error) {
+// LogicalInstanceFromURL validates that url uses the logical `file://local/<instance>`
+// scheme (refusing workstation paths) and returns the instance name.
+func LogicalInstanceFromURL(url string) (string, error) {
 	raw := strings.TrimSpace(url)
-	if !strings.HasPrefix(raw, FileURLPrefix) {
-		return "", fmt.Errorf("not a file:// escrow URL: %q", url)
+	if !strings.HasPrefix(raw, LogicalFileURLPrefix) {
+		return "", fmt.Errorf("local file escrow URL %q must use logical form %s<instance-name> (workstation paths are forbidden)",
+			url, LogicalFileURLPrefix)
 	}
-	p := strings.TrimPrefix(raw, FileURLPrefix)
-	if p == "" {
-		return "", fmt.Errorf("empty path in file:// escrow URL")
+	inst := strings.TrimSuffix(strings.TrimPrefix(raw, LogicalFileURLPrefix), "/")
+	if !validLogicalInstance.MatchString(inst) || len(inst) > 64 {
+		return "", fmt.Errorf("invalid local escrow instance %q in URL %q", inst, url)
 	}
-	abs, err := filepath.Abs(filepath.Clean(p))
+	return inst, nil
+}
+
+// FileRootFromURL validates a logical file://local/<instance> URL and resolves the
+// underlying host or pod filesystem directory from KAMARKAT_LOCAL_ESCROW_DIR.
+func FileRootFromURL(url string) (string, error) {
+	if _, err := LogicalInstanceFromURL(url); err != nil {
+		return "", err
+	}
+	dir := strings.TrimSpace(os.Getenv(LocalEscrowDirEnv))
+	if dir == "" {
+		return "", fmt.Errorf("%s is not set (required to resolve local escrow %s)", LocalEscrowDirEnv, url)
+	}
+	abs, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {
-		return "", fmt.Errorf("resolve file escrow root %q: %w", p, err)
+		return "", fmt.Errorf("resolve %s %q: %w", LocalEscrowDirEnv, dir, err)
 	}
 	return abs, nil
 }
@@ -88,16 +124,24 @@ func newFileEscrowWithChecker(ctx context.Context, rootDir, projectID, kubeconfi
 	}, nil
 }
 
-// RequireKindCluster verifies that kubeconfig points to a reachable cluster whose
-// nodes all carry a `kind://` providerID. Refuses empty kubeconfigs, empty node
-// lists, and any non-kind node.
+// RequireKindCluster verifies that the target cluster's nodes all carry a `kind://`
+// providerID. It loads kubeconfig when provided and falls back to rest.InClusterConfig()
+// when running inside a Pod. Refuses empty node lists and any non-kind node.
 func RequireKindCluster(ctx context.Context, kubeconfig string) error {
-	if strings.TrimSpace(kubeconfig) == "" {
-		return fmt.Errorf("no kubeconfig provided to verify the target cluster is kind")
-	}
-	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
-	if err != nil {
-		return fmt.Errorf("load kubeconfig %s: %w", kubeconfig, err)
+	var (
+		cfg *rest.Config
+		err error
+	)
+	if strings.TrimSpace(kubeconfig) != "" {
+		cfg, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
+		if err != nil {
+			return fmt.Errorf("load kubeconfig %s: %w", kubeconfig, err)
+		}
+	} else {
+		cfg, err = inClusterConfig()
+		if err != nil {
+			return fmt.Errorf("no kubeconfig provided and not running in-cluster to verify kind://: %w", err)
+		}
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

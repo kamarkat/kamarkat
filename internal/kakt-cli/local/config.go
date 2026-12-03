@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
+	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
 
 const (
@@ -24,13 +25,14 @@ const (
 
 // ClusterConfigParams parameterizes the kind cluster YAML generated for an instance.
 type ClusterConfigParams struct {
-	InstanceName    string
-	NodeImage       string
-	StorageHostDir  string
-	HTTPPort        int
-	HTTPSPort       int
-	NodePortStart   int
-	APIHostPort     int
+	InstanceName      string
+	NodeImage         string
+	StorageHostDir    string
+	EscrowHostDir     string
+	HTTPPort          int
+	HTTPSPort         int
+	NodePortStart     int
+	APIHostPort       int
 	DisableDefaultCNI bool
 	KubeProxyNone     bool
 }
@@ -67,6 +69,9 @@ func ExpectedK8sMinor() (int, error) {
 func RenderKindConfig(p ClusterConfigParams) (string, error) {
 	if strings.TrimSpace(p.StorageHostDir) == "" {
 		return "", fmt.Errorf("StorageHostDir is required so PVCs survive Docker restarts")
+	}
+	if strings.TrimSpace(p.EscrowHostDir) == "" {
+		return "", fmt.Errorf("EscrowHostDir is required so hub-operator mounts %s", escrow.NodeEscrowDir)
 	}
 	nodeImage := p.NodeImage
 	if nodeImage == "" {
@@ -115,6 +120,8 @@ func RenderKindConfig(p ClusterConfigParams) (string, error) {
 	b.WriteString("  extraMounts:\n")
 	fmt.Fprintf(&b, "  - hostPath: %s\n", p.StorageHostDir)
 	b.WriteString("    containerPath: /var/local-path-provisioner\n")
+	fmt.Fprintf(&b, "  - hostPath: %s\n", p.EscrowHostDir)
+	fmt.Fprintf(&b, "    containerPath: %s\n", escrow.NodeEscrowDir)
 	b.WriteString("  extraPortMappings:\n")
 	fmt.Fprintf(&b, "  - containerPort: 80\n    hostPort: %d\n    listenAddress: \"127.0.0.1\"\n    protocol: TCP\n", httpPort)
 	fmt.Fprintf(&b, "  - containerPort: 443\n    hostPort: %d\n    listenAddress: \"127.0.0.1\"\n    protocol: TCP\n", httpsPort)

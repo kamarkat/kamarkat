@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"k8s.io/client-go/rest"
 )
 
-func mockNodesServer(t *testing.T, providerIDs ...string) (kubeconfigPath string) {
+func mockNodesAPIServer(t *testing.T, providerIDs ...string) *httptest.Server {
 	t.Helper()
 	type nodeSpec struct {
 		ProviderID string `json:"providerID"`
@@ -42,7 +44,12 @@ func mockNodesServer(t *testing.T, providerIDs ...string) (kubeconfigPath string
 		})
 	}))
 	t.Cleanup(srv.Close)
+	return srv
+}
 
+func mockNodesServer(t *testing.T, providerIDs ...string) (kubeconfigPath string) {
+	t.Helper()
+	srv := mockNodesAPIServer(t, providerIDs...)
 	kc := filepath.Join(t.TempDir(), "kubeconfig")
 	cfg := "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: " + srv.URL +
 		"\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\ncurrent-context: test\nusers:\n- name: test\n  user:\n    token: dummy\n"
@@ -95,6 +102,40 @@ func TestFileEscrowRoundTripAndPermissions(t *testing.T) {
 	}
 }
 
+func TestFileEscrowLogicalURLResolution(t *testing.T) {
+	// Reject workstation paths and unset KAMARKAT_LOCAL_ESCROW_DIR.
+	t.Setenv(LocalEscrowDirEnv, "")
+	if _, err := FileRootFromURL("file://local/dev1"); err == nil {
+		t.Fatal("expected missing KAMARKAT_LOCAL_ESCROW_DIR to fail")
+	}
+
+	hostDir := t.TempDir()
+	t.Setenv(LocalEscrowDirEnv, hostDir)
+	for _, bad := range []string{
+		"file:///Users/alice/.kamarkat/local/dev1/escrow",
+		"file:///tmp/escrow",
+		"file://local/",
+		"file://local/../escape",
+		"https://app.infisical.com",
+	} {
+		if _, err := FileRootFromURL(bad); err == nil {
+			t.Errorf("FileRootFromURL(%q) succeeded, expected logical URL refusal", bad)
+		}
+	}
+
+	// Same logical URL resolves workstation path in kakt and node path in pod.
+	gotHost, err := FileRootFromURL("file://local/dev1")
+	if err != nil || gotHost != hostDir {
+		t.Fatalf("workstation FileRootFromURL = (%q, %v), want %q", gotHost, err, hostDir)
+	}
+	podDir := t.TempDir()
+	t.Setenv(LocalEscrowDirEnv, podDir)
+	gotPod, err := FileRootFromURL("file://local/dev1")
+	if err != nil || gotPod != podDir {
+		t.Fatalf("pod FileRootFromURL = (%q, %v), want %q", gotPod, err, podDir)
+	}
+}
+
 func TestFileEscrowRefusesInsideGitRepo(t *testing.T) {
 	kc := mockNodesServer(t, "kind://docker/kamarkat-local-default-control-plane")
 	repoDir := t.TempDir()
@@ -109,11 +150,43 @@ func TestFileEscrowRefusesInsideGitRepo(t *testing.T) {
 	}
 }
 
-func TestFileEscrowRefusesNonKindCluster(t *testing.T) {
-	kc := mockNodesServer(t, "hcloud://99999")
-	rootDir := filepath.Join(t.TempDir(), "escrow")
-	_, err := NewFileEscrow(context.Background(), rootDir, "box-1", kc)
-	if err == nil || !strings.Contains(err.Error(), "kind://") {
-		t.Fatalf("expected kind:// refusal off kind cluster, got: %v", err)
+func TestRequireKindClusterRefusesOffKindBothKubeconfigAndInPod(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Kubeconfig path: refuses non-kind node, accepts kind node.
+	cloudKC := mockNodesServer(t, "hcloud://99999")
+	if err := RequireKindCluster(ctx, cloudKC); err == nil || !strings.Contains(err.Error(), "kind://") {
+		t.Fatalf("kubeconfig mode did not refuse hcloud node: %v", err)
+	}
+	kindKC := mockNodesServer(t, "kind://docker/kamarkat-local-default-control-plane")
+	if err := RequireKindCluster(ctx, kindKC); err != nil {
+		t.Fatalf("kubeconfig mode refused kind node: %v", err)
+	}
+
+	// 2. Empty kubeconfig (in-pod rest.InClusterConfig fallback).
+	origInCluster := inClusterConfig
+	t.Cleanup(func() { inClusterConfig = origInCluster })
+
+	cloudSrv := mockNodesAPIServer(t, "hcloud://99999")
+	inClusterConfig = func() (*rest.Config, error) {
+		return &rest.Config{Host: cloudSrv.URL}, nil
+	}
+	if err := RequireKindCluster(ctx, ""); err == nil || !strings.Contains(err.Error(), "kind://") {
+		t.Fatalf("in-pod mode did not refuse hcloud node: %v", err)
+	}
+
+	kindSrv := mockNodesAPIServer(t, "kind://docker/kamarkat-local-default-control-plane")
+	inClusterConfig = func() (*rest.Config, error) {
+		return &rest.Config{Host: kindSrv.URL}, nil
+	}
+	if err := RequireKindCluster(ctx, ""); err != nil {
+		t.Fatalf("in-pod mode refused kind node: %v", err)
+	}
+
+	inClusterConfig = func() (*rest.Config, error) {
+		return nil, rest.ErrNotInCluster
+	}
+	if err := RequireKindCluster(ctx, ""); err == nil {
+		t.Fatal("expected RequireKindCluster to refuse when not in cluster and kubeconfig empty")
 	}
 }

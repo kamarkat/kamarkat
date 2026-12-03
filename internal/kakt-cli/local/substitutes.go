@@ -350,6 +350,11 @@ spec:
               containerPort: 9333
             - name: volume
               containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8333
+            initialDelaySeconds: 1
+            periodSeconds: 2
           volumeMounts:
             - name: data
               mountPath: /data
@@ -386,6 +391,11 @@ spec:
 		"-n", LocalInfraNamespace, "rollout", "status", "deployment/seaweedfs-s3", "--timeout=180s").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("wait for seaweedfs-s3 rollout: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	if s3NodePort > 0 {
+		if err := waitHTTPReachable(ctx, fmt.Sprintf("http://127.0.0.1:%d/", s3NodePort), 60*time.Second); err != nil {
+			return fmt.Errorf("wait for SeaweedFS S3 on 127.0.0.1:%d: %w", s3NodePort, err)
+		}
 	}
 	return nil
 }
@@ -529,6 +539,28 @@ func waitHTTPReady(ctx context.Context, url string, timeout time.Duration) error
 		}
 	}
 	return fmt.Errorf("timed out waiting for %s", url)
+}
+
+func waitHTTPReachable(ctx context.Context, url string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 3 * time.Second}
+	for time.Now().Before(deadline) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err == nil {
+			if resp, rerr := client.Do(req); rerr == nil {
+				resp.Body.Close()
+				if resp.StatusCode < 500 {
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+	return fmt.Errorf("timed out waiting for HTTP response from %s", url)
 }
 
 func kubectlApplyStdin(ctx context.Context, kubeconfigPath, manifestYAML string) error {

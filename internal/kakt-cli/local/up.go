@@ -12,6 +12,7 @@ import (
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
+	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
 
 // UpOptions parameterizes `kakt local up`.
@@ -23,6 +24,11 @@ type UpOptions struct {
 	PrepareDay0   func(ctx context.Context, clusterName, kubeconfigPath string) error
 	RunBootstrap  func(ctx context.Context, st *InstanceState, env []string) error
 	SelfBinary    string
+}
+
+// LogicalEscrowURL returns the host-independent logical escrow URL for instance name.
+func LogicalEscrowURL(instanceName string) string {
+	return escrow.LogicalFileURLPrefix + instanceName
 }
 
 // Tools holds resolved pinned binary paths for local parity mode.
@@ -174,6 +180,7 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		InstanceName:   st.Name,
 		NodeImage:      PinnedNodeImage,
 		StorageHostDir: st.StorageDir,
+		EscrowHostDir:  st.EscrowDir,
 		HTTPPort:       st.Ports.HTTP,
 		HTTPSPort:      st.Ports.HTTPS,
 		NodePortStart:  st.Ports.NodePortStart,
@@ -268,7 +275,7 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 			"--repo-host-user", st.GiteaUser,
 			"--local-s3-endpoint", st.S3Endpoint,
 			"--gitops-token", st.GiteaToken,
-			"--escrow-url", "file://" + st.EscrowDir,
+			"--escrow-url", LogicalEscrowURL(st.Name),
 			"--escrow-project-id", st.Name,
 			"--escrow-client-id", "local",
 			"--escrow-client-secret", "local",
@@ -331,15 +338,12 @@ func runKaktSubcommand(ctx context.Context, kaktBin, dir string, env []string, a
 // BuildInstanceEnv returns the process environment pointing kubectl, GitOps,
 // SeaweedFS S3, and file-backed escrow at this local instance.
 func BuildInstanceEnv(st *InstanceState) []string {
-	projectID := st.BoxID
-	if projectID == "" {
-		projectID = st.Name
-	}
 	overrides := map[string]string{
-		"KUBECONFIG":                   st.KubeconfigPath,
-		"ESCROW_PROVIDER_URL":          "file://" + st.EscrowDir,
-		"ESCROW_PROVIDER_PROJECT_ID":   projectID,
-		"ESCROW_PROVIDER_CLIENT_ID":    "local",
+		"KUBECONFIG":                    st.KubeconfigPath,
+		"ESCROW_PROVIDER_URL":           LogicalEscrowURL(st.Name),
+		escrow.LocalEscrowDirEnv:        st.EscrowDir,
+		"ESCROW_PROVIDER_PROJECT_ID":    st.Name,
+		"ESCROW_PROVIDER_CLIENT_ID":     "local",
 		"ESCROW_PROVIDER_CLIENT_SECRET": "local",
 		"GITOPS_REPO_WRITE_TOKEN":      st.GiteaToken,
 		"S3_ACCESS_KEY_ID":             st.S3AccessKey,

@@ -1,0 +1,34 @@
+resources:
+- ../default
+
+# Local Cluster Parity Mode (`provider: local`) overlay:
+# Mounts the kind node's /var/lib/kamarkat/escrow directory (backed by the
+# instance's host escrow directory via kind extraMounts) using hostPath type
+# Directory so a missing mount fails loudly rather than creating an empty dir.
+# ESCROW_PROVIDER_URL arrives per-instance as logical `file://local/<instance>`
+# via Secret/hub-operator-escrow-credentials and resolves here through
+# KAMARKAT_LOCAL_ESCROW_DIR.
+patches:
+- target:
+    kind: Deployment
+    name: hub-operator
+  patch: |-
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: local-escrow
+        hostPath:
+          path: /var/lib/kamarkat/escrow
+          type: Directory
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value:
+        name: local-escrow
+        mountPath: /var/lib/kamarkat/escrow
+    - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value:
+        name: KAMARKAT_LOCAL_ESCROW_DIR
+        value: /var/lib/kamarkat/escrow
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization

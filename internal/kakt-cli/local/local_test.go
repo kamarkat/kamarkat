@@ -2,6 +2,8 @@ package local
 
 import (
 	"bytes"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -10,10 +12,14 @@ func TestRenderKindConfig(t *testing.T) {
 	if _, err := RenderKindConfig(ClusterConfigParams{}); err == nil {
 		t.Fatal("expected error when StorageHostDir is empty")
 	}
+	if _, err := RenderKindConfig(ClusterConfigParams{StorageHostDir: "/tmp/s"}); err == nil {
+		t.Fatal("expected error when EscrowHostDir is empty")
+	}
 
 	out, err := RenderKindConfig(ClusterConfigParams{
 		InstanceName:   "dev1",
 		StorageHostDir: "/tmp/kamarkat-local-dev1/storage",
+		EscrowHostDir:  "/tmp/kamarkat-local-dev1/escrow",
 		HTTPPort:       18080,
 		HTTPSPort:      18443,
 		NodePortStart:  30000,
@@ -28,7 +34,9 @@ func TestRenderKindConfig(t *testing.T) {
 		PinnedNodeImage,
 		"/var/local-path-provisioner",
 		"hostPath: /tmp/kamarkat-local-dev1/storage",
-		`service-node-port-range: 30000-30009`,
+		"/var/lib/kamarkat/escrow",
+		"hostPath: /tmp/kamarkat-local-dev1/escrow",
+		"service-node-port-range: 30000-30009",
 		`config_path = "/etc/containerd/certs.d"`,
 		"containerPort: 80",
 		"hostPort: 18080",
@@ -130,5 +138,61 @@ func TestParseDockerPublishedPorts(t *testing.T) {
 	}
 	if !used[64209] || !used[5433] {
 		t.Fatalf("expected 64209 and 5433 to be marked used, got %+v", used)
+	}
+}
+
+func TestHubOperatorLocalOverlayOnlyOnLocal(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify kustomize overlays: default must NOT mount local escrow; local MUST.
+	if _, err := exec.LookPath("kustomize"); err == nil {
+		defOut, err := exec.Command("kustomize", "build", filepath.Join(repoRoot, "operators/hub-operator/config/default")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("kustomize build default: %v\n%s", err, defOut)
+		}
+		if strings.Contains(string(defOut), "KAMARKAT_LOCAL_ESCROW_DIR") || strings.Contains(string(defOut), "/var/lib/kamarkat/escrow") {
+			t.Fatal("hub-operator config/default must not carry local escrow env or mount")
+		}
+
+		locOut, err := exec.Command("kustomize", "build", filepath.Join(repoRoot, "operators/hub-operator/config/local")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("kustomize build local: %v\n%s", err, locOut)
+		}
+		for _, want := range []string{"KAMARKAT_LOCAL_ESCROW_DIR", "/var/lib/kamarkat/escrow", "type: Directory"} {
+			if !strings.Contains(string(locOut), want) {
+				t.Errorf("hub-operator config/local missing %q", want)
+			}
+		}
+	}
+
+	// Verify boundary-03 ApplicationSet picks config/local ONLY for provider=local.
+	if _, err := exec.LookPath("helm"); err == nil {
+		chart := filepath.Join(repoRoot, "manifests/argocd/environment-manager")
+		for _, tc := range []struct {
+			provider string
+			wantPath string
+		}{
+			{"hetzner", "operators/hub-operator/config/default"},
+			{"hybrid", "operators/hub-operator/config/default"},
+			{"local", "operators/hub-operator/config/local"},
+		} {
+			out, err := exec.Command("helm", "template", "test", chart,
+				"--set", "provider="+tc.provider,
+				"--set", "boxId=test-1",
+				"--set", "alerting.emailTo=dev@localtest.me",
+				"--set", "instanceRepoURL=https://github.com/acme/repo",
+				"--set", "domain=localtest.me",
+				"--set", "publicTlsIssuer=mkcert-ca",
+				"--show-only", "templates/03-platform-services-appset.yaml",
+			).CombinedOutput()
+			if err != nil {
+				t.Fatalf("helm template (%s): %v\n%s", tc.provider, err, out)
+			}
+			if !strings.Contains(string(out), tc.wantPath) {
+				t.Errorf("provider=%s missing path %q in 03-platform-services-appset", tc.provider, tc.wantPath)
+			}
+		}
 	}
 }

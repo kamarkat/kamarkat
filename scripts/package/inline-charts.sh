@@ -162,6 +162,9 @@ package_path cluster-autoscaler manifests/hub-core-services/cluster-autoscaler
 package_path platform-external-dns manifests/hub-core-services/external-dns
 package_path ingress-config manifests/hub-core-services/ingress
 package_path ingress-config-local manifests/hub-core-services/ingress-local
+package_path hub-operator-hetzner operators/hub-operator/config/default
+package_path hub-operator-hybrid operators/hub-operator/config/default
+package_path hub-operator-local operators/hub-operator/config/local
 
 # Parameterised paths: one chart per combination the boundary can ask for.
 # A directory a sibling overlay lists as a resource is a Kustomize base, not an

@@ -86,7 +86,7 @@ func newLocalUpCmd() *cobra.Command {
 			fmt.Printf("  Cluster:    %s (context kind-%s)\n", st.ClusterName, st.ClusterName)
 			fmt.Printf("  Kubeconfig: %s\n", st.KubeconfigPath)
 			fmt.Printf("  GitOps dir: %s (%s)\n", st.GitopsDir, st.GiteaHostURL)
-			fmt.Printf("  Escrow:     file://%s\n", st.EscrowDir)
+			fmt.Printf("  Escrow:     %s (host dir: %s)\n", local.LogicalEscrowURL(st.Name), st.EscrowDir)
 			fmt.Printf("  Registry:   localhost:%d\n", st.Ports.Registry)
 			fmt.Printf("  Run cmds:   kakt local run --name %s -- <command>\n", st.Name)
 			return nil
@@ -160,7 +160,8 @@ func newLocalStatusCmd() *cobra.Command {
 					st.Ports.HTTP, st.Ports.HTTPS, st.Ports.NodePortStart, st.Ports.NodePortStart+local.NodePortCount-1)
 				fmt.Printf("  Kubeconfig: %s\n", st.KubeconfigPath)
 				fmt.Printf("  GitOps dir: %s\n", st.GitopsDir)
-				fmt.Printf("  Escrow dir: file://%s\n", st.EscrowDir)
+				fmt.Printf("  Escrow URL: %s\n", local.LogicalEscrowURL(st.Name))
+				fmt.Printf("  Escrow dir: %s\n", st.EscrowDir)
 			}
 			return nil
 		},

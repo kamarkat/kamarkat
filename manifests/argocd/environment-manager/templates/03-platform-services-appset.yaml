@@ -516,6 +516,26 @@ spec:
           {{- end }}
 
           - boundary: '03'
+            appName: 'hub-operator'
+            destinationNamespace: 'platform-ops'
+            isPlatformOwned: 'true'
+            repoURL: ''
+            targetRevision: ''
+            path: '{{- if eq .Values.provider "local" }}operators/hub-operator/config/local{{- else }}operators/hub-operator/config/default{{- end }}'
+            chart: ''
+            directoryRecurse: ''
+            directoryInclude: ''
+            helmValues: |
+              {{- if $released }}
+              hub-operator:
+                enabled: true
+              {{- include "environment-manager.globalValues" $ | nindent 14 }}
+              {{- else }}
+              {{- end }}
+            helmReleaseName: ''
+            ignoreDifferencesNamespace: ''
+            extraManifestsPath: ''
+          - boundary: '03'
             appName: 'hub-environment'
             destinationNamespace: 'platform-ops'
             isPlatformOwned: 'true'
