@@ -179,6 +179,9 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		NodePortStart:  st.Ports.NodePortStart,
 	})
 	if err != nil {
+		if existing == nil {
+			_ = os.Remove(StateFilePath(instanceDir))
+		}
 		return nil, err
 	}
 
@@ -253,7 +256,7 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 		args := []string{
 			"box", "init",
 			"--tenant", st.Name,
-			"--git-org", st.GiteaUser,
+			"--git-org", st.GiteaUser + "-org",
 			"--domain", "localtest.me",
 			"--preview-domain", "preview.localtest.me",
 			"--provider", constants.ProviderLocal,

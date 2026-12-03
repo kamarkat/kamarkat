@@ -110,10 +110,25 @@ func (g *GiteaHost) ensureOrg(ctx context.Context, org string) error {
 	if err != nil {
 		return fmt.Errorf("create gitea org %s: %w", org, err)
 	}
-	if status == http.StatusCreated || status == http.StatusOK || status == http.StatusUnprocessableEntity {
+	if status == http.StatusCreated || status == http.StatusOK {
 		return nil
 	}
 	return fmt.Errorf("create gitea org %s: HTTP %d: %s", org, status, strings.TrimSpace(string(body)))
+}
+
+func (g *GiteaHost) isCurrentUser(ctx context.Context, name string) bool {
+	status, body, err := g.doJSON(ctx, http.MethodGet, "/api/v1/user", nil)
+	if err != nil || status != http.StatusOK {
+		return false
+	}
+	var u struct {
+		Username string `json:"username"`
+		Login    string `json:"login"`
+	}
+	if err := json.Unmarshal(body, &u); err != nil {
+		return false
+	}
+	return u.Username == name || u.Login == name
 }
 
 // CreateRepo creates the organization (if needed) and <org>/<repo> in Gitea.
@@ -128,6 +143,27 @@ func (g *GiteaHost) CreateRepo(ctx context.Context, s Spec) (bool, error) {
 	}
 
 	if err := g.ensureOrg(ctx, s.GitOrg); err != nil {
+		// If the target name belongs to the authenticated user rather than a
+		// Gitea organization, create directly under `/api/v1/user/repos`.
+		if g.isCurrentUser(ctx, s.GitOrg) {
+			status, body, uerr := g.doJSON(ctx, http.MethodPost, "/api/v1/user/repos", map[string]any{
+				"name":        s.RepoName(),
+				"private":     s.Private,
+				"description": fmt.Sprintf("Infrastructure for the %s box, maintained by proposal", s.TenantID),
+				"auto_init":   false,
+			})
+			if uerr != nil {
+				return false, fmt.Errorf("create gitea user repo %s/%s: %w", s.GitOrg, s.RepoName(), uerr)
+			}
+			if status >= 200 && status < 300 {
+				return false, nil
+			}
+			if status == http.StatusConflict {
+				return true, nil
+			}
+			return false, fmt.Errorf("create gitea user repo %s/%s: HTTP %d: %s",
+				s.GitOrg, s.RepoName(), status, strings.TrimSpace(string(body)))
+		}
 		return false, err
 	}
 

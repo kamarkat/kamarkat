@@ -119,3 +119,16 @@ func TestSubstitutionReportMarksNotVerified(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDockerPublishedPorts(t *testing.T) {
+	sample := "0.0.0.0:30000-30009->30000-30009/tcp, 127.0.0.1:64209->6443/tcp\n0.0.0.0:5433->5432/tcp, [::]:5433->5432/tcp\n"
+	used := parseDockerPublishedPorts(sample)
+	for p := 30000; p <= 30009; p++ {
+		if !used[p] {
+			t.Errorf("expected port %d to be marked used", p)
+		}
+	}
+	if !used[64209] || !used[5433] {
+		t.Fatalf("expected 64209 and 5433 to be marked used, got %+v", used)
+	}
+}

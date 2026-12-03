@@ -284,24 +284,25 @@ func interactive() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 //
 // Targets point into s, so collecting fills the caller's own struct.
 func CredentialAsks(spec Spec, s *Secrets) []Ask {
-	credName, err := ProviderCredential(spec.Provider)
-	if err != nil {
-		credName = "PROVIDER_TOKEN"
-	}
-	asks := []Ask{
-		{
+	var asks []Ask
+	if strings.TrimSpace(spec.Provider) != constants.ProviderLocal {
+		credName, err := ProviderCredential(spec.Provider)
+		if err != nil {
+			credName = "PROVIDER_TOKEN"
+		}
+		asks = append(asks, Ask{
 			Secret: credName,
 			Why:    "creates this box's clusters, in your own cloud account",
 			Store:  providerTokenPath(spec.Provider),
 			Target: &s.ProviderToken,
-		},
-		{
-			Secret: "GITOPS_REPO_WRITE_TOKEN",
-			Why:    "Day-0 commits what it generates with it, and builds inherit it",
-			Store:  "github/gitops-token",
-			Target: &s.GitopsToken,
-		},
+		})
 	}
+	asks = append(asks, Ask{
+		Secret: "GITOPS_REPO_WRITE_TOKEN",
+		Why:    "Day-0 commits what it generates with it, and builds inherit it",
+		Store:  "github/gitops-token",
+		Target: &s.GitopsToken,
+	})
 	// Hybrid only. Asked for here rather than left for the tenant to discover,
 	// because a box that bootstraps without it reports success and then cannot
 	// pass pod traffic between its control plane and its home workers.

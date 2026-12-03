@@ -1,15 +1,18 @@
 package local
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -219,9 +222,10 @@ func ValidateWarmReuse(existing *InstanceState, desired ConfigInput) error {
 }
 
 // AllocatePorts assigns non-colliding host ports for a new instance, avoiding
-// any port already claimed by another persisted instance or currently bound on localhost.
+// any port already claimed by another persisted instance, running Docker
+// containers, or currently bound listeners on localhost.
 func AllocatePorts(existing []*InstanceState, preferStandardIngress bool) (InstancePorts, error) {
-	used := map[int]bool{}
+	used := dockerPublishedPorts()
 	for _, st := range existing {
 		used[st.Ports.HTTP] = true
 		used[st.Ports.HTTPS] = true
@@ -301,11 +305,48 @@ func pickFreeRange(start, end, width int, used map[int]bool) (int, error) {
 	return 0, fmt.Errorf("no free %d-port block in [%d,%d]", width, start, end)
 }
 
-func portFree(port int) bool {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+var dockerPortRe = regexp.MustCompile(`:(\d+)(?:-(\d+))?->`)
+
+func dockerPublishedPorts() map[int]bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "--format", "{{.Ports}}").Output()
 	if err != nil {
-		return false
+		return map[int]bool{}
 	}
-	_ = ln.Close()
+	return parseDockerPublishedPorts(string(out))
+}
+
+func parseDockerPublishedPorts(output string) map[int]bool {
+	used := map[int]bool{}
+	for _, match := range dockerPortRe.FindAllStringSubmatch(output, -1) {
+		start, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		end := start
+		if match[2] != "" {
+			if e, err := strconv.Atoi(match[2]); err == nil && e >= start {
+				end = e
+			}
+		}
+		if end-start > 1000 {
+			continue
+		}
+		for p := start; p <= end; p++ {
+			used[p] = true
+		}
+	}
+	return used
+}
+
+func portFree(port int) bool {
+	for _, addr := range []string{fmt.Sprintf(":%d", port), fmt.Sprintf("127.0.0.1:%d", port)} {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return false
+		}
+		_ = ln.Close()
+	}
 	return true
 }

@@ -402,22 +402,19 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, kubeconfigPath 
 	rootCertPath := filepath.Join(caDir, "rootCA.pem")
 	rootKeyPath := filepath.Join(caDir, "rootCA-key.pem")
 	if !fileExists(rootCertPath) || !fileExists(rootKeyPath) {
-		cmd := exec.CommandContext(ctx, mkcertBin, "-install")
-		cmd.Env = append(os.Environ(), "CAROOT="+caDir)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			// On headless hosts without trust-store privileges `-install` may warn,
-			// so generate a leaf cert in a temp file to ensure rootCA files exist in CAROOT.
-			fmt.Printf("[local] warning: mkcert -install skipped (%s)\n", strings.TrimSpace(string(out)))
-			gen := exec.CommandContext(ctx, mkcertBin,
-				"-cert-file", filepath.Join(caDir, "bootstrap-check.crt"),
-				"-key-file", filepath.Join(caDir, "bootstrap-check.key"),
-				"*.localtest.me", "localhost",
-			)
-			gen.Env = append(os.Environ(), "CAROOT="+caDir)
-			if gout, gerr := gen.CombinedOutput(); gerr != nil {
-				return fmt.Errorf("generate mkcert root CA: %w\n%s", gerr, strings.TrimSpace(string(gout)))
-			}
+		// Generate rootCA.pem and rootCA-key.pem non-interactively in CAROOT without
+		// invoking `mkcert -install`, which blocks waiting on a sudo password prompt.
+		gen := exec.CommandContext(ctx, mkcertBin,
+			"-cert-file", filepath.Join(caDir, "bootstrap-check.crt"),
+			"-key-file", filepath.Join(caDir, "bootstrap-check.key"),
+			"*.localtest.me", "localhost",
+		)
+		gen.Env = append(os.Environ(), "CAROOT="+caDir)
+		if gout, gerr := gen.CombinedOutput(); gerr != nil {
+			return fmt.Errorf("generate mkcert root CA: %w\n%s", gerr, strings.TrimSpace(string(gout)))
 		}
+		fmt.Printf("[local] Tip: run `CAROOT=%s %s -install` to trust *.localtest.me in your host browser store\n",
+			caDir, mkcertBin)
 	}
 
 	caCert, err := os.ReadFile(rootCertPath)
