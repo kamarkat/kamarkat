@@ -18,6 +18,8 @@ on:
       - internal/kube-sbt/**
       - go.mod
       - go.sum
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
       - .github/workflows/kube-sbt.yml
   workflow_dispatch:
 

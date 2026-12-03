@@ -5,6 +5,8 @@ on:
     branches: [main, feat/**]
     paths:
       - operators/ephemeral-vm-provisioner/**
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
       # The workflow watches its own definition.
       #
       # Without this a change to the build, the verification steps or the

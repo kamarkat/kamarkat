@@ -5,6 +5,15 @@ on:
     branches: [main, feat/**]
     paths:
       - operators/hub-operator/**
+      - internal/assets/**
+      - internal/pki/**
+      - internal/platform/encryption/**
+      - internal/platform/escrow/**
+      - internal/platform/objectstore/**
+      - go.mod
+      - go.sum
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
       # This file. A workflow that does not watch itself cannot react to
       # its own change: when the image path moved to the kamarkat
       # organisation, every workflow was edited and not one of them ran,

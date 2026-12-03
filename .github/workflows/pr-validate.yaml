@@ -17,6 +17,12 @@ on:
       - 'scripts/**'
       - '.pre-commit-config.yaml'
       - '.github/workflows/pr-validate.yaml'
+      - '.github/workflows/*.yml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'operators/*/go.mod'
+      - 'operators/*/go.sum'
+      - 'docker-bake.hcl'
       - 'test/e2e/**'
   pull_request:
     paths:
@@ -34,6 +40,12 @@ on:
       # ephemeral-vm-provisioner.yml gives: a fix to CI that CI never runs is
       # validated whenever someone next touches something else.
       - '.github/workflows/pr-validate.yaml'
+      - '.github/workflows/*.yml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'operators/*/go.mod'
+      - 'operators/*/go.sum'
+      - 'docker-bake.hcl'
       # The e2e suites are a separate module nothing else compiles; one that no
       # longer builds is found when a deployment needs it, not here.
       - 'test/e2e/**'

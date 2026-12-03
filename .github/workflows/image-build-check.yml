@@ -1,0 +1,47 @@
+name: image-build-check
+
+on:
+  push:
+    branches: [main, feat/**]
+    paths:
+      - go.mod
+      - go.sum
+      - go.work
+      - go.work.sum
+      - operators/*/go.mod
+      - operators/*/go.sum
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
+      - .dockerignore
+      - .github/workflows/image-build-check.yml
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - go.work
+      - go.work.sum
+      - operators/*/go.mod
+      - operators/*/go.sum
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
+      - .dockerignore
+      - .github/workflows/image-build-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-all-images:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # cmd/kakt embeds internal/platform/embedded/{manifests,scripts,_operators}.
+      - name: Stage the platform content a release carries
+        run: ./scripts/package/embed-platform-assets.sh
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build all nine Go images without pushing
+        run: docker buildx bake --set '*.output=type=cacheonly'
