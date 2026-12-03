@@ -158,6 +158,10 @@ func (m *ToolManager) GetPath() string {
 }
 
 func extractBinaryFromTarGz(archivePath, binaryName, destPath string) error {
+	return extractBinariesFromTarGz(archivePath, map[string]string{binaryName: destPath})
+}
+
+func extractBinariesFromTarGz(archivePath string, targets map[string]string) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -170,11 +174,16 @@ func extractBinaryFromTarGz(archivePath, binaryName, destPath string) error {
 	}
 	defer gz.Close()
 
+	remaining := make(map[string]string, len(targets))
+	for name, dest := range targets {
+		remaining[name] = dest
+	}
+
 	tr := tar.NewReader(gz)
-	for {
+	for len(remaining) > 0 {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return fmt.Errorf("binary %q not found in %s", binaryName, archivePath)
+			break
 		}
 		if err != nil {
 			return err
@@ -182,8 +191,13 @@ func extractBinaryFromTarGz(archivePath, binaryName, destPath string) error {
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		if filepath.Base(strings.TrimSpace(hdr.Name)) != binaryName {
+		base := filepath.Base(strings.TrimSpace(hdr.Name))
+		destPath, ok := remaining[base]
+		if !ok {
 			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return err
 		}
 		out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 		if err != nil {
@@ -194,6 +208,16 @@ func extractBinaryFromTarGz(archivePath, binaryName, destPath string) error {
 		if copyErr != nil {
 			return copyErr
 		}
-		return closeErr
+		if closeErr != nil {
+			return closeErr
+		}
+		delete(remaining, base)
 	}
+
+	if len(remaining) > 0 {
+		for missing := range remaining {
+			return fmt.Errorf("binary %q not found in %s", missing, archivePath)
+		}
+	}
+	return nil
 }

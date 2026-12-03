@@ -122,7 +122,8 @@ components:
         tag: '^TAG \?= (\d+)\.(\d+)(?:\.(\d+))?$'
     layer: machinery
     match: ["registry.k8s.io/kube-apiserver", "registry.k8s.io/kube-controller-manager",
-            "registry.k8s.io/kube-scheduler", "registry.k8s.io/kube-proxy", "registry.k8s.io/pause"]
+            "registry.k8s.io/kube-scheduler", "registry.k8s.io/kube-proxy", "registry.k8s.io/pause",
+            "tool:kube-apiserver"]
     behind:
       - versions: ["v1.36.6"]
         status: held
@@ -142,7 +143,7 @@ components:
     license: Apache-2.0
     repo: etcd-io/etcd
     layer: machinery
-    match: ["registry.k8s.io/etcd"]
+    match: ["registry.k8s.io/etcd", "tool:etcd"]
     behind:
       - versions: ["3.6.8-0"]
         status: held

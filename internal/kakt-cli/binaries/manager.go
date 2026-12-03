@@ -3,6 +3,7 @@ package binaries
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -136,8 +137,15 @@ func verifyFileHash(filepath, expectedHash string) error {
 		return err
 	}
 
-	hash := sha256.Sum256(data)
-	actual := hex.EncodeToString(hash[:])
+	var actual string
+	switch len(expectedHash) {
+	case sha512.Size * 2:
+		sum := sha512.Sum512(data)
+		actual = hex.EncodeToString(sum[:])
+	default:
+		sum := sha256.Sum256(data)
+		actual = hex.EncodeToString(sum[:])
+	}
 
 	if actual != expectedHash {
 		return fmt.Errorf("expected %s, got %s", expectedHash, actual)
