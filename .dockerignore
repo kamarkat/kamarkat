@@ -1,45 +1,53 @@
 # Dockerignore for monorepo builds
-# Only exclude what's not needed for build
+# Exclude reference/local/VCS directories and build outputs not needed by Go builds.
 
 # Git
 .git/
 .gitignore
 .gitmodules
 
-# IDE
+# Reference checkouts & scratch state (not part of the build)
+reference-projects/
+scratch-pad/
+
+# JS dependencies & build artifacts
+node_modules/
+**/node_modules/
+/dist/
+
+# IDE & OS
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Test files (but keep source)
+# Test files (keep production Go source and internal/platform/embedded assets)
 *_test.go
 test/
 tests/
 *.test
 
-# CI/CD
+# CI/CD, archives, docs, local secrets & binaries
 .github/
-
-# Kiro
 .kiro/
-
-# Archives
 archived/
-
-# Memory
 memory/
-
-# Documentation
 docs/
-
-# Secrets at root level only (not operator internal packages)
 /secrets/
+/bin/
+operators/*/bin/
+/kakt
+/kube-sbt
+/mcp-server
+/auth-proxy
+/support-agent
+cmd/kakt/kakt
+cmd/mcp-server/mcp-server
+cmd/auth-proxy/auth-proxy
+cmd/kube-sbt/kube-sbt
 
 # Misc
 .aidigestignore
@@ -47,7 +55,3 @@ docs/
 plan.md
 deploy-*.sh
 verify-*.sh
-
-# Keep operators directory and all its contents
-!operators/
-
