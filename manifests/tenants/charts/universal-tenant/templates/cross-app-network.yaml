@@ -127,17 +127,18 @@ spec:
     matchLabels:
       app: sdk
   ingress:
-  # THIS APPLICATION'S OWN PODS. The BFF calling its SDK over the internal
-  # channel (ADR-057), and the gateway, both of which live in this namespace and
-  # were admitted by the absence of any policy until this one existed.
+  # THIS APPLICATION'S OWN NON-SANDBOX PODS. The BFF calling its SDK over the
+  # internal channel (ADR-057), and the gateway, both of which live in this
+  # namespace and were admitted by the absence of any policy until this one existed.
   #
-  # Matched by namespace rather than by `app:` label so a second component of the
-  # same application does not have to be added here to keep working: the boundary
-  # this file enforces is the APPLICATION, and everything in this namespace is
-  # already inside it.
+  # Sandboxes also run in this namespace and are explicitly excluded from port
+  # 3000: they reach the SDK only on the sandbox port (3009).
   - fromEndpoints:
     - matchLabels:
         k8s:io.kubernetes.pod.namespace: {{ $ns }}
+      matchExpressions:
+        - key: agents.x-k8s.io/sandbox
+          operator: DoesNotExist
     toPorts:
     - ports:
       - port: "3000"

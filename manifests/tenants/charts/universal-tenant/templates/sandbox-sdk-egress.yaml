@@ -57,7 +57,7 @@ spec:
             k8s:app: sdk
       toPorts:
         - ports:
-            - port: "3000"
+            - port: "3009"
               protocol: TCP
 ---
 # This fleet's SDK -> its sandboxes (ADR-047). The other half of the pair above,
@@ -67,7 +67,7 @@ spec:
 # is followed by waitHttpReady polling GET /healthz/ready, then POST
 # /session/<id>/message, then a GET /event SSE stream. All three are SDK -> pod on
 # 3000, and the SDK's own egress contract is default-deny, enumerating postgres,
-# the cache, infisical, builder-serve, code-builders and oranger-serve — every
+# the cache, product-builders-serve, code-builders and oranger-serve — every
 # sibling it talks to except the sandboxes.
 #
 # The failure is silent and reads as anything but a policy problem. Cilium DROPS

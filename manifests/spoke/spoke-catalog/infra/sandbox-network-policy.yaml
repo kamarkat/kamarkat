@@ -152,3 +152,16 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+
+  # Sandboxes must never reach the SDK's internal port (3000), regardless of
+  # any tenant-level policy. They call the SDK strictly on its sandbox port (3009).
+  egressDeny:
+    - toEndpoints:
+        - matchLabels:
+            k8s:app: sdk
+        - matchLabels:
+            k8s:app: waypoint-sdk
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
