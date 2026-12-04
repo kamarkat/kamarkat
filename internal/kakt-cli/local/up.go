@@ -302,6 +302,41 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 			return fmt.Errorf("tenant add-management: %w", err)
 		}
 	}
+	return ensureRegistryClustersPushed(ctx, st.GitopsDir)
+}
+
+// ensureRegistryClustersPushed commits and pushes registry/clusters declarations
+// to origin so ArgoCD sees values.yaml and root.yaml when the seed renders.
+func ensureRegistryClustersPushed(ctx context.Context, gitopsDir string) error {
+	clustersDir := filepath.Join(gitopsDir, tenant.RegistryDir, "clusters")
+	if _, err := os.Stat(clustersDir); os.IsNotExist(err) {
+		return nil
+	}
+	git := func(args ...string) ([]byte, error) {
+		c := exec.CommandContext(ctx, "git", args...)
+		c.Dir = gitopsDir
+		return c.CombinedOutput()
+	}
+	if out, err := git("add", filepath.Join(tenant.RegistryDir, "clusters")); err != nil {
+		return fmt.Errorf("git add registry/clusters in %s: %w\n%s", gitopsDir, err, strings.TrimSpace(string(out)))
+	}
+	if _, err := git("diff", "--cached", "--quiet"); err != nil {
+		if out, err := git(
+			"-c", "user.name=kakt local",
+			"-c", "user.email=local@kamarkat.invalid",
+			"commit", "-m", "chore(local): declare management cluster [skip ci]",
+		); err != nil {
+			return fmt.Errorf("git commit registry/clusters in %s: %w\n%s", gitopsDir, err, strings.TrimSpace(string(out)))
+		}
+	}
+	// Push if unpushed commits exist (covers both newly committed and interrupted runs).
+	aheadOut, aheadErr := git("rev-list", "--count", "@{u}..HEAD")
+	if aheadErr != nil || strings.TrimSpace(string(aheadOut)) != "0" {
+		if out, err := git("push"); err != nil {
+			return fmt.Errorf("git push registry/clusters from %s: %w\n%s", gitopsDir, err, strings.TrimSpace(string(out)))
+		}
+		fmt.Printf("[local] ✓ Pushed cluster declaration from %s to origin\n", gitopsDir)
+	}
 	return nil
 }
 

@@ -2,6 +2,8 @@ package local
 
 import (
 	"bytes"
+	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -194,5 +196,54 @@ func TestHubOperatorLocalOverlayOnlyOnLocal(t *testing.T) {
 				t.Errorf("provider=%s missing path %q in 03-platform-services-appset", tc.provider, tc.wantPath)
 			}
 		}
+	}
+}
+
+func TestEnsureRegistryClustersPushed(t *testing.T) {
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	work := filepath.Join(tmp, "work")
+
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	run(tmp, "init", "--bare", remote)
+	run(tmp, "clone", remote, work)
+	run(work, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(work, "add", "README.md")
+	run(work, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+	run(work, "push", "-u", "origin", "main")
+
+	clusterFile := filepath.Join(work, "registry", "clusters", "c1", "values.yaml")
+	if err := os.MkdirAll(filepath.Dir(clusterFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clusterFile, []byte("provider: local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureRegistryClustersPushed(context.Background(), work); err != nil {
+		t.Fatalf("ensureRegistryClustersPushed: %v", err)
+	}
+	// Idempotent second call must succeed cleanly.
+	if err := ensureRegistryClustersPushed(context.Background(), work); err != nil {
+		t.Fatalf("second ensureRegistryClustersPushed: %v", err)
+	}
+
+	out, err := exec.Command("git", "-C", remote, "ls-tree", "-r", "--name-only", "refs/heads/main").Output()
+	if err != nil {
+		t.Fatalf("ls-tree remote: %v", err)
+	}
+	if !strings.Contains(string(out), "registry/clusters/c1/values.yaml") {
+		t.Fatalf("expected cluster file in remote main, got:\n%s", out)
 	}
 }
