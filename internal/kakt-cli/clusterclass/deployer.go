@@ -19,6 +19,9 @@ type Deployer struct {
 
 // Deploy applies all ClusterClass definitions
 func (d *Deployer) Deploy(ctx context.Context) error {
+	if len(d.ClassPaths) == 0 {
+		return nil
+	}
 	for _, classPath := range d.ClassPaths {
 		manifest, err := assets.ReadManifest(classPath)
 		if err != nil {

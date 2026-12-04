@@ -23,6 +23,9 @@ func (o *Orchestrator) recordInfrastructureName(ctx context.Context, stateMgr *s
 	if bs.Metadata[state.MetadataInfrastructureName] != "" {
 		return nil
 	}
+	if o.Provider != nil && len(o.Provider.CAPIProviders()) == 0 {
+		return nil // no CAPI infrastructure installed (e.g. local parity mode)
+	}
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(kctx, "kubectl", "--kubeconfig", kubeconfig, "get",
