@@ -3,27 +3,11 @@ package bootstrap
 import (
 	"strings"
 	"testing"
-
-	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
 )
 
-// The seed must read the chart from wherever the rest of the platform is read
-// from (ADR-068). A released seed pointing at git asks for a chart that only
-// renders when it carries the descriptors copied in at package time, so the
-// render fails, no ApplicationSet is created, and the boundary reports that it
-// was activated but never rendered.
+// The seed must read the environment-manager chart from the packaged OCI
+// bundle registry (ADR-063, ADR-068). Raw-Git development mode is retired.
 func TestSeedSourceFollowsBuildMode(t *testing.T) {
-	unreleased := renderSeedApplication("main", "hybrid", "", "1.2.3.4",
-		"letsencrypt-prod", "https://auth.example", "https://auth.example/jwks",
-		versions.DevelopmentBundle, "https://github.com/example-org/example-gitops", "dev.example.test", nil)
-
-	if !strings.Contains(unreleased, "path: manifests/argocd/environment-manager") {
-		t.Error("an unreleased seed must read the chart from the working tree")
-	}
-	if strings.Contains(unreleased, "chart: environment-manager") {
-		t.Error("an unreleased seed must not name a published chart")
-	}
-
 	released := renderSeedApplication("main", "hybrid", "", "1.2.3.4",
 		"letsencrypt-prod", "https://auth.example", "https://auth.example/jwks",
 		"0.1.3", "https://github.com/example-org/example-gitops", "dev.example.test", nil)

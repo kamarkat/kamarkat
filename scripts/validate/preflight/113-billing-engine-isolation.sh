@@ -58,7 +58,9 @@ DECL_FIXTURE = _decl.name
 
 BE = "manifests/hub-core-services/billing-engine"
 GW = "manifests/hub-core-services/gateway"
-EM = "manifests/argocd/environment-manager"
+_em_stage = tempfile.TemporaryDirectory()
+subprocess.run(["scripts/package/bundle-chart.sh", "0.0.0-test", _em_stage.name], check=True, stdout=subprocess.DEVNULL)
+EM = f"{_em_stage.name}/platform-bundle"
 UT = "manifests/tenants/charts/universal-tenant"
 DB = f"{BE}/database"
 FIXTURE = {"oidcIssuer": "https://id.example.test", "oidcJwksUrl": "https://id.example.test/keys",
@@ -242,7 +244,7 @@ if e3 or e4 or e5 or e6:
     fails.append(f"B9 environment-manager did not render: {e3 or e4 or e5 or e6}")
 else:
     off, on = elements(s_off), elements(s_on)
-    gw_flag = lambda els: yaml.safe_load(els["hub-gateway"]["helmValues"]).get("billingEngine", {}).get("enabled")
+    gw_flag = lambda els: (yaml.safe_load(els["hub-gateway"]["helmValues"]).get("hub-gateway") or {}).get("billingEngine", {}).get("enabled")
     declared = {"tenantId": "acme", "hubDomain": "box.example.test", "appId": "waypoint", "clusterName": "spoke-1", "oidcIssuer": "https://id.example.test",
                 "capabilities": {"billing": {"enabled": True}}}
     _, refused = render(UT, declared)

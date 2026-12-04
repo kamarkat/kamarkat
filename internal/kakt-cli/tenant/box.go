@@ -48,12 +48,13 @@ type BoxDecl struct {
 	// from "unset" otherwise.
 	Workers *int `yaml:"workers"`
 
-	BundleVersion   string `yaml:"bundleVersion"`
-	PlatformRepoURL string `yaml:"platformRepoUrl"`
-	BundleRegistry  string `yaml:"bundleRegistry"`
-	// PlatformRevision is the platform branch a development box reads its charts
-	// from, and empty on a released box.
-	PlatformRevision string `yaml:"platformRevision"`
+	BundleVersion   string            `yaml:"bundleVersion"`
+	PlatformRepoURL string            `yaml:"platformRepoUrl"`
+	BundleRegistry  string            `yaml:"bundleRegistry"`
+	ChartDigests    map[string]string `yaml:"chartDigests,omitempty"`
+	// PlatformRevision is retained for reading existing box declarations; raw-Git
+	// development mode is retired.
+	PlatformRevision string `yaml:"platformRevision,omitempty"`
 
 	Escrow struct {
 		URL            string `yaml:"url"`
@@ -122,6 +123,7 @@ func (b BoxDecl) specFor(cluster string, ov ClusterOverrides) Spec {
 		PlatformRevision:   b.PlatformRevision,
 		PlatformRepoURL:    b.PlatformRepoURL,
 		BundleRegistry:     b.BundleRegistry,
+		ChartDigests:       b.ChartDigests,
 		EscrowURL:          b.Escrow.URL,
 		EscrowProjectID:    b.Escrow.ProjectID,
 		EscrowOrgID:        b.Escrow.OrganizationID,
@@ -238,6 +240,7 @@ func SpecFromDecl(b BoxDecl) Spec {
 		PlatformRevision:   b.PlatformRevision,
 		PlatformRepoURL:    b.PlatformRepoURL,
 		BundleRegistry:     b.BundleRegistry,
+		ChartDigests:       b.ChartDigests,
 		EscrowURL:          b.Escrow.URL,
 		EscrowProjectID:    b.Escrow.ProjectID,
 		EscrowOrgID:        b.Escrow.OrganizationID,

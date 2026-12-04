@@ -1,14 +1,16 @@
 environmentRevision: "main"
 
-# ADR-068: the bundle version this build requests, written by Day-0 from the
-# version the CLI binary carries.
-#
-# "development" is what an uninjected build carries and is not a fallback: it
-# means unreleased, and platform content is then reconciled from the repository
-# at environmentRevision. A real version means the content comes from the bundle
-# published under it. Day-0 writes this once; the cluster owns it afterwards, so
-# a re-applied seed must not overwrite a version a promotion set (ADR-064).
-bundleVersion: "development"
+# The bundle version this build requests, written by Day-0 from the packaged
+# version (or `0.0.0-dev.<sha>[.dirty]` in local parity mode). Raw-Git
+# `development` mode is retired; platform content always comes from a packaged
+# OCI bundle. Day-0 writes this once; the cluster owns it afterwards, so a
+# re-applied seed must not overwrite a version a promotion set (ADR-064).
+bundleVersion: "0.0.0-dev"
+
+# Optional per-chart OCI manifest digests (`<chart>: sha256:...`). When set
+# (as by `kakt local up`), ArgoCD pins platform charts by digest using native
+# `oci://<bundleRegistry>/<chart>` sources rather than mutable tags.
+chartDigests: {}
 
 # Where published bundles are pulled from. Only consulted by a released build.
 #

@@ -75,19 +75,28 @@ validate_manifest_renders() {
                      --set hubDomain=box.example.test
                      --set oidcIssuer=https://id.example.test)
 
-    local chart
+    local chart staged_em=""
+    staged_em=$(mktemp -d)
+    if ! (cd "$VALIDATE_ROOT" && "$VALIDATE_ROOT/scripts/package/bundle-chart.sh" 0.0.0-test "$staged_em" >/dev/null 2>&1); then
+        rm -rf "$staged_em"
+        hard_fail "could not stage environment-manager bundle chart"
+        return 1
+    fi
     for chart in manifests/argocd/environment-manager manifests/tenants/charts/universal-tenant internal/kube-sbt/providers/gitops/helm-chart; do
         local values=()
+        local target="$VALIDATE_ROOT/$chart"
         if [[ "$chart" == "manifests/argocd/environment-manager" ]]; then
-            values=("${em_values[@]}")
+            values=("${em_values[@]}" --set bundleVersion=0.0.0-test)
+            target="$staged_em/platform-bundle"
         fi
         if [[ "$chart" == "manifests/tenants/charts/universal-tenant" ]]; then
             values=("${ut_values[@]}")
         fi
-        if err=$(helm template "$VALIDATE_ROOT/$chart" "${values[@]+"${values[@]}"}" 2>&1 >/dev/null); then
+        if err=$(helm template "$target" "${values[@]+"${values[@]}"}" 2>&1 >/dev/null); then
             pass "helm renders: $chart"
         else
             hard_fail "helm fails: $chart — $(head -1 <<< "$err")"
         fi
     done
+    rm -rf "$staged_em"
 }

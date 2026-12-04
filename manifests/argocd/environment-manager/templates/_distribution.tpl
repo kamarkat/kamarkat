@@ -33,7 +33,11 @@ Takes: app, values (the component's own, possibly empty), root.
        together into `enabled: trueglobal:` -- which helm reports four layers
        away as "error converting YAML to JSON: yaml: line 2: mapping values are
        not allowed in this context". */}}
+{{- if .placement }}
+{{ include "environment-manager.placementGlobalValues" .root }}
+{{- else }}
 {{ include "environment-manager.globalValues" .root }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -56,7 +60,44 @@ by the descriptor and move with the bundle rather than being resolved here.
 {{- if not $d.repoURL -}}
 {{- $_ := set $d "chart" "platform" -}}
 {{- $_ := set $d "path" "" -}}
-{{- $_ := set $d "helmValues" (include "environment-manager.distributionValues" (dict "app" $d.appName "values" $d.helmValues "root" .root)) -}}
+{{- $_ := set $d "helmValues" (include "environment-manager.distributionValues" (dict "app" $d.appName "values" $d.helmValues "root" .root "placement" (eq ($d.boundary | default "") "02"))) -}}
 {{- end -}}
 {{- $d | toYaml -}}
+{{- end -}}
+
+{{/*
+Render an ArgoCD chart source for one published platform chart. When
+.Values.chartDigests.<chart> is present, emit a native OCI source pinned by
+sha256 digest (path: .); otherwise emit the versioned Helm OCI source.
+*/}}
+{{- define "environment-manager.chartSource" -}}
+{{- $root := .root -}}
+{{- $chart := .chart -}}
+{{- $digests := $root.Values.chartDigests | default dict -}}
+{{- $digest := index $digests $chart | default "" -}}
+{{- if $digest -}}
+repoURL: {{ printf "oci://%s/%s" (trimPrefix "oci://" $root.Values.bundleRegistry) $chart | quote }}
+path: .
+targetRevision: {{ $digest | quote }}
+{{- else -}}
+repoURL: {{ $root.Values.bundleRegistry | quote }}
+targetRevision: {{ $root.Values.bundleVersion | quote }}
+chart: {{ $chart | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Render the ArgoCD template.spec.source mapping for descriptor-driven
+boundaries (01-04). Third-party elements keep their own repoURL/chart/
+targetRevision; platform-owned elements (empty repoURL) resolve the `platform`
+distribution chart either by digest (when .Values.chartDigests.platform is set)
+or by .Values.bundleVersion.
+*/}}
+{{- define "environment-manager.descriptorSource" -}}
+{{- $digests := .Values.chartDigests | default dict -}}
+{{- $digest := index $digests "platform" | default "" -}}
+repoURL: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .repoURL {{"}}"}}{{"{{"}} else {{"}}"}}{{ if $digest }}oci://{{ trimPrefix "oci://" .Values.bundleRegistry }}/platform{{ else }}{{ .Values.bundleRegistry }}{{ end }}{{"{{"}} end {{"}}"}}'
+targetRevision: '{{"{{"}} if eq .isPlatformOwned "true" {{"}}"}}{{ $digest | default .Values.bundleVersion }}{{"{{"}} else {{"}}"}}{{"{{"}} .targetRevision {{"}}"}}{{"{{"}} end {{"}}"}}'
+path: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .path {{"}}"}}{{"{{"}} else {{"}}"}}{{ if $digest }}.{{ end }}{{"{{"}} end {{"}}"}}'
+chart: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .chart {{"}}"}}{{"{{"}} else {{"}}"}}{{ if not $digest }}platform{{ end }}{{"{{"}} end {{"}}"}}'
 {{- end -}}

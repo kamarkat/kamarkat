@@ -36,9 +36,6 @@
 # tenant-gateway (:80) remains the ACME solver attachment point and stays
 # untouched by this ApplicationSet; the two Gateways partition ports :80/:443.
 ---
-{{- /* ADR-068: unreleased builds source from the working tree, released builds
-     from the published bundle. Known at render time. */}}
-{{- $released := ne .Values.bundleVersion "development" }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -154,31 +151,7 @@ spec:
         # Source 1: Platform TLS chart. The issuer comes from THIS environment's
         # bootstrap policy (publicTlsIssuer) — never from the application values, never
         # defaulted. An empty value fails chart rendering by design.
-{{- if $released }}
-        # Released: the chart that renders every tenant's platform-owned
-        # infrastructure is published, so a tenant's own clusters do not reach
-        # into the platform's repository to reconcile it.
-        - repoURL: {{ .Values.bundleRegistry | quote }}
-          targetRevision: {{ .Values.bundleVersion | quote }}
-          # Not folded into the distribution, and the reason is a constraint
-          # rather than a preference: this Application loads a tenant-authored
-          # values file from the instance repository, and a values file lands at the
-          # chart's root. As a subchart of the distribution its values would
-          # have to nest under the subchart's name, so every tenant's file
-          # would have to be rewritten and the file's shape is a published
-          # interface tenants hold in their own repositories.
-          #
-          # ADR-063's test is whether an artefact is independently installable,
-          # versioned, supported, and able to change without the bundle moving.
-          # This is installed per tenant but is none of the other three, so it
-          # does not pass -- it is published separately because a mechanism
-          # forces it, which is worth revisiting rather than settling.
-          chart: tenant-public-tls
-{{- else }}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          path: manifests/tenants/charts/tenant-public-tls
-{{- end }}
+        - {{ include "environment-manager.chartSource" (dict "root" $ "chart" "tenant-public-tls") | indent 10 | trim }}
           helm:
             valueFiles:
               - $values/{{"{{"}} .path.path {{"}}"}}/values.yaml

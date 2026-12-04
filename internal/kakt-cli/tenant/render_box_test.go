@@ -397,7 +397,7 @@ func TestRender_BootstrapWorkflowCarriesNoVersionOfItsOwn(t *testing.T) {
 // Ordering cannot fix it: the file is written by bootstrap-infisical-api, which
 // runs after the boundaries it would unblock.
 func TestBundleToleratesTheGeneratedValuesFileNotExistingYet(t *testing.T) {
-	for _, version := range []string{"0.1.16-rc.8", "development"} {
+	for _, version := range []string{"0.1.16-rc.8", "0.0.0-dev.deadbeef"} {
 		t.Run(version, func(t *testing.T) {
 			spec := Spec{
 				TenantID: "acme", GitOrg: "acme-io", Domain: "nutgraf.in",

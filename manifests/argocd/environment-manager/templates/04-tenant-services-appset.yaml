@@ -1,9 +1,4 @@
 ---
-{{- /* ADR-068: an uninjected build is unreleased and sources from the working
-     tree; a build carrying a version sources from the bundle published under
-     it. Known at render time, so the choice is made here rather than by ArgoCD
-     per element. */}}
-{{- $released := ne .Values.bundleVersion "development" }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -19,39 +14,13 @@ spec:
   generators:
     # ADR-061: components with a fixed source are one file each under
     # manifests/argocd/components/04/.
-    {{- if $released }}
-    # Released: the descriptors are files of this chart, so a cluster
-    # reconciling a published bundle fetches nothing from the platform's
-    # repository to learn what its own boundaries contain. Read from Git,
-    # a bundle would be portable only in appearance (ADR-063).
     - list:
         elements:
     {{- $descriptors := $.Files.Glob "descriptors/04/*.yaml" }}
-    {{- if not $descriptors }}{{ fail "released bundle carries no descriptors for boundary 04: they are copied in at package time, and a chart without them would generate an empty boundary and report it healthy" }}{{ end }}
-    {{- range $path, $_ := $.Files.Glob "descriptors/04/*.yaml" }}
+    {{- if not $descriptors }}{{ fail "bundle carries no descriptors for boundary 04: they are copied in at package time, and a chart without them would generate an empty boundary and report it healthy" }}{{ end }}
+    {{- range $path, $_ := $descriptors }}
 {{- $d := $.Files.Get $path | fromYaml }}
-{{- if $released }}
           -{{ include "environment-manager.releasedElement" (dict "descriptor" $d "root" $) | nindent 12 }}
-{{- else }}
-          -{{ $d | toYaml | nindent 12 }}
-{{- end }}
-    {{- end }}
-    {{- else }}
-    - git:
-        repoURL: {{ .Values.platformRepoURL | quote }}
-        revision: {{ .Values.environmentRevision | quote }}
-        # ADR-061: the git files generator injects a `path` parameter of its
-        # own -- an object of basename/filename/segments -- and with goTemplate
-        # it writes that key AFTER merging the file's contents, so it silently
-        # overwrites the `path` every descriptor declares. The Application then
-        # renders spec.source.path as that object and dies with "app path does
-        # not exist", while chart-based components survive by accident because
-        # chart takes precedence over path. This prefix moves the generator's
-        # parameters under .descriptorPath and leaves .path meaning what the
-        # descriptor says it means.
-        pathParamPrefix: descriptorPath
-        files:
-          - path: 'manifests/argocd/components/04/*.yaml'
     {{- end }}
 
   template:
@@ -61,33 +30,7 @@ spec:
     spec:
       project: boundary-04
       source:
-        # Empty means the platform's own repository (ADR-061), supplied from
-        # platformRepoURL rather than repeated per descriptor.
-        # Where the platform's own content comes from is decided here, once, from
-        # the build's version (ADR-068) -- not named by each component. A
-        # component pinned to a published chart could never be exercised from a
-        # working tree, and one pinned to a path would never be exercised as
-        # published; the distinction is a property of the build.
-        #
-        # An empty repoURL means "the platform's own content". A component that
-        # names its own registry is third-party: its URL and version are pinned
-        # by the descriptor, the descriptor is bundle content, and so those move
-        # with the bundle without being resolved here.
-        repoURL: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .repoURL {{"}}"}}{{"{{"}} else {{"}}"}}{{ if $released }}{{ .Values.bundleRegistry }}{{ else }}{{ .Values.platformRepoURL }}{{ end }}{{"{{"}} end {{"}}"}}'
-        targetRevision: '{{"{{"}} if eq .isPlatformOwned "true" {{"}}"}}{{ if $released }}{{ .Values.bundleVersion }}{{ else }}{{ .Values.environmentRevision }}{{ end }}{{"{{"}} else {{"}}"}}{{"{{"}} .targetRevision {{"}}"}}{{"{{"}} end {{"}}"}}'
-{{- if $released }}
-        # Released: platform content is a chart in the bundle, named for the
-        # component. Its path is dropped -- an Application carrying both is
-        # rejected.
-        path: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .path {{"}}"}}{{"{{"}} end {{"}}"}}'
-        # One artefact (ADR-063): platform-owned content resolves the
-        # distribution and enables its component through values; a component
-        # naming its own repoURL keeps the chart its descriptor pins.
-        chart: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .chart {{"}}"}}{{"{{"}} else {{"}}"}}platform{{"{{"}} end {{"}}"}}'
-{{- else }}
-        path: '{{"{{"}} .path {{"}}"}}'
-        chart: '{{"{{"}} .chart {{"}}"}}'
-{{- end }}
+        {{ include "environment-manager.descriptorSource" . | nindent 8 | trim }}
         helm:
           releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
           values: '{{"{{"}} .helmValues {{"}}"}}'
@@ -116,14 +59,6 @@ spec:
             factor: 2
             maxDuration: 3m
   templatePatch: |
-{{- if not $released }}
-    {{"{{-"}} if eq .directoryRecurse "true" {{"}}"}}
-    spec:
-      source:
-        directory:
-          recurse: true
-    {{"{{-"}} end {{"}}"}}
-{{- end }}
     {{"{{-"}} if eq .ignoreDifferencesNamespace "true" {{"}}"}}
     spec:
       ignoreDifferences:

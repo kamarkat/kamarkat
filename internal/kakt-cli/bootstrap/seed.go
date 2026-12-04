@@ -193,23 +193,12 @@ func renderSeedApplication(envRevision, provider, topology, hubIngressAddress, p
 	for _, sc := range oidcScopes {
 		scopes += fmt.Sprintf("\n        - %q", sc)
 	}
-	// Where the seed reads the chart from follows the same rule as everything
-	// the chart goes on to render (ADR-068): an unreleased build sources from
-	// the working tree, a released one from the published distribution.
-	//
-	// The seed used to name git unconditionally, and a released run therefore
-	// asked git for a chart that only renders when it carries the descriptors
-	// copied in at package time. The render failed, no ApplicationSet was ever
-	// created, and the boundary reported that it had been activated but never
-	// rendered -- true, and pointing at the boundary rather than at the seed.
-	source := fmt.Sprintf(`    repoURL: https://github.com/kamarkat/kamarkat
-    targetRevision: %q
-    path: manifests/argocd/environment-manager`, envRevision)
-	if bundleVersion != versions.DevelopmentBundle {
-		source = fmt.Sprintf(`    repoURL: %q
+	// Where the seed reads the chart from follows the same packaged OCI path as
+	// every cluster boundary (ADR-063, ADR-068). Raw-Git development mode is
+	// retired.
+	source := fmt.Sprintf(`    repoURL: %q
     targetRevision: %q
     chart: environment-manager`, bundleRegistry, bundleVersion)
-	}
 
 	return fmt.Sprintf(`apiVersion: argoproj.io/v1alpha1
 kind: Application

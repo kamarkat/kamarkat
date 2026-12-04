@@ -77,9 +77,11 @@ fi
 
 echo "Validating component descriptors..."
 
+staged_dir="$(mktemp -d)"
 rendered="$(mktemp)"
-trap 'rm -f "$rendered"' EXIT
-helm template descriptor-check "$env_mgr" \
+trap 'rm -rf "$staged_dir" "$rendered"' EXIT
+"$repo_root/scripts/package/bundle-chart.sh" 0.0.0-test "$staged_dir" >/dev/null
+helm template descriptor-check "$staged_dir/platform-bundle" \
   --set environmentSlug=dev --set boxId=example-box \
   --set provider=hybrid \
   --set instanceRepoURL=https://github.com/example-org/example-gitops \
@@ -143,23 +145,19 @@ $name"
     fi
   done
 
-  # 3b. a descriptor must not collide with an inline element of the same boundary
-  inline_names="$(yq -r "select(.kind == \"ApplicationSet\" and .metadata.name == \"${appset_name}\")
+  # 3b. no appName may be emitted twice across the boundary's generators (e.g., both
+  # from a descriptor file and from an inline list element).
+  all_names="$(yq -r "select(.kind == \"ApplicationSet\" and .metadata.name == \"${appset_name}\")
     | .spec.generators[] | select(has(\"list\")) | .list.elements[].appName" "$rendered" 2>/dev/null \
     | grep -v '^null$' || true)"
 
-  collisions=""
-  while IFS= read -r n; do
-    [[ -z "$n" ]] && continue
-    printf '%s\n' "$seen_names" | grep -qx "$n" && collisions="$collisions $n"
-  done <<EOF
-$inline_names
-EOF
+  collisions="$(printf '%s\n' "$all_names" | sed '/^$/d' | sort | uniq -d | tr '\n' ' ' || true)"
+  total_count="$(printf '%s\n' "$all_names" | grep -c . || true)"
+  inline_count=$((total_count - descriptor_count))
+  [[ "$inline_count" -lt 0 ]] && inline_count=0
 
-  inline_count="$(printf '%s\n' "$inline_names" | grep -c . || true)"
-
-  if [[ -n "$collisions" ]]; then
-    fail "boundary ${boundary}: appName(s) declared both as a descriptor and inline:${collisions} -- two generators would produce the same Application"
+  if [[ -n "${collisions// /}" ]]; then
+    fail "boundary ${boundary}: appName(s) declared more than once:${collisions} -- two generators would produce the same Application"
   else
     pass "boundary ${boundary}: ${descriptor_count} descriptor(s) + ${inline_count} inline, no collisions"
   fi

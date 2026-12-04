@@ -1,4 +1,3 @@
-{{- $released := ne .Values.bundleVersion "development" }}
 {{- $audience := dig "viewer" "audience" "" (.Values.observability | default dict) }}
 {{- if $audience }}
 ---
@@ -43,15 +42,7 @@ spec:
     spec:
       project: boundary-06
       sources:
-{{- if $released }}
-        - repoURL: {{ .Values.bundleRegistry | quote }}
-          targetRevision: {{ .Values.bundleVersion | quote }}
-          chart: platform-spoke-datasources
-{{- else }}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          path: manifests/tenants/charts/platform-spoke-datasources
-{{- end }}
+        - {{ include "environment-manager.chartSource" (dict "root" $ "chart" "platform-spoke-datasources") | indent 10 | trim }}
           helm:
             parameters:
               - name: spokeName

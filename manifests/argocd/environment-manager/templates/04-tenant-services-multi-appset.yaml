@@ -1,7 +1,4 @@
 ---
-{{- /* ADR-068: unreleased builds source from the working tree, released builds
-     from the published bundle. Known at render time. */}}
-{{- $released := ne .Values.bundleVersion "development" }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -24,11 +21,9 @@ spec:
             targetRevision: '10.4.0'
             chart: 'zitadel'
             valueFilesPath: 'manifests/hub-core-services/identity/zitadel/values.yaml'
-{{- if $released }}
             # The same values, carried in the bundle chart rather than fetched.
             valuesInline: |
 {{ $.Files.Get "values/zitadel.yaml" | indent 14 }}
-{{- end }}
             helmReleaseName: ''
             # Empty, deliberately. These manifests are now the zitadel-credentials
             # component (manifests/argocd/components/04/zitadel-credentials.yaml).
@@ -46,7 +41,6 @@ spec:
       namespace: platform-ops
     spec:
       project: boundary-04
-{{- if $released }}
       # One source. The second existed only to make $values resolve, and it
       # named the platform's repository -- so a released cluster would fetch a
       # values file from us for the life of the cluster, which is the dependency
@@ -65,10 +59,7 @@ spec:
           # PLATFORM's domain as its ExternalDomain -- which is the OIDC issuer
           # clients compare byte-for-byte, so every token it minted was rejected.
           #
-          # Parameters rather than values, because the two build modes deliver
-          # the values file differently -- inlined from the bundle when released,
-          # read from the repository when not -- and a parameter overrides a path
-          # in either. A values file cannot carry Helm syntax: ArgoCD hands it to
+          # A values file cannot carry Helm syntax: ArgoCD hands it to
           # helm as data, and `{{ "{{" }} .Values.hubDomain {{ "}}" }}` would
           # reach Zitadel's config verbatim.
           parameters:
@@ -88,48 +79,6 @@ spec:
             - name: login.gateway.httpRoute.annotations.external-dns\.kubernetes\.io/target
               value: {{ $.Values.hubIngressAddress | quote }}
             {{- end }}
-{{- else }}
-      sources:
-        - repoURL: '{{"{{"}} .repoURL {{"}}"}}'
-          chart: '{{"{{"}} .chart {{"}}"}}'
-          targetRevision: '{{"{{"}} .targetRevision {{"}}"}}'
-          helm:
-            releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
-            valueFiles:
-              - $values/{{"{{"}} .valueFilesPath {{"}}"}}
-            # The three values that name this box's own identity host. ADR-051
-            # derives it from the base domain; the chart's values file carried
-            # id.dev.nutgraf.in as a literal, so a tenant's Zitadel announced the
-            # PLATFORM's domain as its ExternalDomain -- which is the OIDC issuer
-            # clients compare byte-for-byte, so every token it minted was rejected.
-            #
-            # Parameters rather than values, because the two build modes deliver
-            # the values file differently -- inlined from the bundle when released,
-            # read from the repository when not -- and a parameter overrides a path
-            # in either. A values file cannot carry Helm syntax: ArgoCD hands it to
-            # helm as data, and `{{ "{{" }} .Values.hubDomain {{ "}}" }}` would
-            # reach Zitadel's config verbatim.
-            parameters:
-              - name: zitadel.configmapConfig.ExternalDomain
-                value: 'id.{{ include "environment-manager.hubDomain" $ }}'
-              - name: gateway.httpRoute.hostnames[0]
-                value: 'id.{{ include "environment-manager.hubDomain" $ }}'
-              - name: login.gateway.httpRoute.hostnames[0]
-                value: 'id.{{ include "environment-manager.hubDomain" $ }}'
-              {{- if $.Values.hubIngressAddress }}
-              - name: gateway.httpRoute.annotations.external-dns\.alpha\.kubernetes\.io/target
-                value: {{ $.Values.hubIngressAddress | quote }}
-              - name: gateway.httpRoute.annotations.external-dns\.kubernetes\.io/target
-                value: {{ $.Values.hubIngressAddress | quote }}
-              - name: login.gateway.httpRoute.annotations.external-dns\.alpha\.kubernetes\.io/target
-                value: {{ $.Values.hubIngressAddress | quote }}
-              - name: login.gateway.httpRoute.annotations.external-dns\.kubernetes\.io/target
-                value: {{ $.Values.hubIngressAddress | quote }}
-              {{- end }}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          ref: values
-{{- end }}
       destination:
         server: https://kubernetes.default.svc
         namespace: '{{"{{"}} .destinationNamespace {{"}}"}}'
@@ -146,40 +95,8 @@ spec:
             duration: 30s
             maxDuration: 10m
   templatePatch: |
-    {{"{{-"}} if or (ne .extraManifestsPath "") (eq .ignoreDifferencesExtSecrets "true") {{"}}"}}
+    {{"{{-"}} if eq .ignoreDifferencesExtSecrets "true" {{"}}"}}
     spec:
-{{- if not $released }}
-      {{- /*
-        Unreleased only. This rebuilds the multi-source form so a component with
-        extraManifestsPath can pull those manifests from a working tree.
-
-        Released, it must not run at all. templatePatch is applied after the
-        template, so emitting `sources` here puts it beside the `source` the
-        released template produced -- and ArgoCD does not treat that as a
-        conflict. GetSources returns spec.sources whenever it is non-empty and
-        never consults spec.source, so the Application resolves this array and
-        silently ignores the single OCI source it was given. Both entries below
-        name the platform's repository, which is the runtime dependency ADR-063
-        forbids, reintroduced on a cluster whose bundle is clean.
-      */}}
-      {{"{{-"}} if ne .extraManifestsPath "" {{"}}"}}
-      sources:
-        - repoURL: '{{"{{"}} .repoURL {{"}}"}}'
-          chart: '{{"{{"}} .chart {{"}}"}}'
-          targetRevision: '{{"{{"}} .targetRevision {{"}}"}}'
-          helm:
-            releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
-            valueFiles:
-              - $values/{{"{{"}} .valueFilesPath {{"}}"}}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          ref: values
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          path: '{{"{{"}} .extraManifestsPath {{"}}"}}'
-      {{"{{-"}} end {{"}}"}}
-{{- end }}
-      {{"{{-"}} if eq .ignoreDifferencesExtSecrets "true" {{"}}"}}
       ignoreDifferences:
         - group: external-secrets.io
           kind: ExternalSecret

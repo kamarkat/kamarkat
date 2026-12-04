@@ -1,5 +1,4 @@
 ---
-{{- $released := ne .Values.bundleVersion "development" }}
 # ADR-096: the spoke's shared public TLS Gateway, with exactly one owner.
 #
 # One Application per spoke, rendering ONE object whose listener list comes from
@@ -44,15 +43,7 @@ spec:
     spec:
       project: boundary-06
       sources:
-{{- if $released }}
-        - repoURL: {{ .Values.bundleRegistry | quote }}
-          targetRevision: {{ .Values.bundleVersion | quote }}
-          chart: platform-spoke-gateway
-{{- else }}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          path: manifests/tenants/charts/platform-spoke-gateway
-{{- end }}
+        - {{ include "environment-manager.chartSource" (dict "root" $ "chart" "platform-spoke-gateway") | indent 10 | trim }}
           helm:
             # The aggregate does not exist until the producer has written it,
             # and helm EXITS on a values file it cannot open -- which would stop

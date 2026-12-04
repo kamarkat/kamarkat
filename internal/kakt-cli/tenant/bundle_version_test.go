@@ -202,71 +202,65 @@ func TestDevelopmentModeLeavesTheReleasedDeclarationIntact(t *testing.T) {
 		t.Errorf("the released source names a git path, which makes it a git source:\n%s", src)
 	}
 
-	// And development is the other shape entirely, not the same one with a
-	// different version string.
-	dev := released
-	dev.BundleVersion = "development"
-	dev.PlatformRevision = "some-branch"
-	d := dev.chartSource()
-	if !strings.Contains(d, "path: manifests/argocd/environment-manager") ||
-		!strings.Contains(d, "targetRevision: some-branch") {
-		t.Errorf("a development box does not read the platform repository:\n%s", d)
+	// Local digest-pinned bundle uses native oci://<registry>/environment-manager
+	// with path: . and targetRevision: sha256:... plus per-chart chartDigests parameters.
+	local := released
+	local.BundleVersion = "0.0.0-dev.12345678"
+	local.BundleRegistry = "kakt-local-registry-default:5000/charts"
+	local.ChartDigests = map[string]string{
+		"environment-manager": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		"platform":            "sha256:2222222222222222222222222222222222222222222222222222222222222222",
 	}
-	if strings.Contains(d, "chart: environment-manager") {
-		t.Errorf("a development box names a published chart that does not exist:\n%s", d)
+	ls := local.chartSource()
+	for _, want := range []string{
+		"repoURL: oci://kakt-local-registry-default:5000/charts/environment-manager",
+		"path: .",
+		"targetRevision: sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		"- name: chartDigests.platform",
+		`value: "sha256:2222222222222222222222222222222222222222222222222222222222222222"`,
+	} {
+		if !strings.Contains(ls, want) {
+			t.Errorf("digest-pinned source missing %q:\n%s", want, ls)
+		}
 	}
-	// It must not claim a version either: "development" is the chart's own
-	// default, and passing it as a parameter would be asserting a published
-	// version by that name.
-	if strings.Contains(d, "bundleVersion") {
-		t.Errorf("a development box passes a bundleVersion parameter:\n%s", d)
+	if strings.Contains(ls, "chart: environment-manager") {
+		t.Errorf("digest-pinned source must omit chart: field so ArgoCD fetches native OCI digest:\n%s", ls)
 	}
 }
 
-// THE BRANCH A DEVELOPMENT BOX READS IS NEVER DEFAULTED.
-//
-// It defaulted to "main", so a box whose branch could not be determined pinned
-// a branch that exists and resolves: the declaration was valid, ArgoCD was
-// happy, and the cluster reconciled something other than the change under
-// test. The detection it depended on read the working directory, which stopped
-// being a checkout the day a box had to be initialized in an empty directory.
-//
-// Refused instead, by Validate, naming the flag that resolves it.
-func TestDevelopmentBoxRefusesAnUnknownBranch(t *testing.T) {
-	if got := (Spec{}).developmentRevision(); got != "" {
-		t.Errorf("developmentRevision() = %q, want empty: nothing may be assumed", got)
-	}
-	if got := (Spec{PlatformRevision: "wip"}).developmentRevision(); got != "wip" {
-		t.Errorf("developmentRevision() = %q, want %q", got, "wip")
-	}
-
+// Raw-Git "development" mode is retired: boxes must name a packaged OCI bundle
+// version, and local development boxes persist ChartDigests across BoxDecl.
+func TestRawGitDevelopmentModeIsRetiredAndDigestsRoundTrip(t *testing.T) {
 	s := testSpec()
 	s.BundleVersion = versions.DevelopmentBundle
-	s.PlatformRevision = ""
-	err := s.Validate()
-	if err == nil {
-		t.Fatal("a development box with no branch was accepted; it would pin whatever " +
-			"the renderer assumed")
-	}
-	if !strings.Contains(err.Error(), "--platform-revision") {
-		t.Errorf("the refusal must name the flag that resolves it, got: %v", err)
+	if err := s.Validate(); err == nil {
+		t.Fatal("raw-Git development mode should be rejected by Validate")
 	}
 
-	s.PlatformRevision = "wip"
+	s.BundleVersion = "0.0.0-dev.abcd1234.dirty"
+	s.BundleRegistry = "kakt-local-registry-default:5000/charts"
+	s.ChartDigests = map[string]string{
+		"environment-manager": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"platform":            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}
 	if err := s.Validate(); err != nil {
-		t.Errorf("a development box that names its branch is exactly what this permits: %v", err)
+		t.Fatalf("digest-pinned dev box Validate: %v", err)
 	}
 
-	// Render the cluster's values.yaml and verify environmentRevision tracks
-	// PlatformRevision rather than the literal "development" string (which does
-	// not resolve as a git revision in ArgoCD's ApplicationSet git generators).
 	dst := render(t, s)
-	boxDecl := read(t, dst, "registry", "box.yaml")
-	if !strings.Contains(boxDecl, "bundleVersion: development") {
-		t.Errorf("registry/box.yaml lost bundleVersion: development:\n%s", boxDecl)
+	decl, err := ReadBoxDecl(dst)
+	if err != nil {
+		t.Fatalf("ReadBoxDecl: %v", err)
+	}
+	if decl.ChartDigests["platform"] != s.ChartDigests["platform"] {
+		t.Errorf("ReadBoxDecl lost ChartDigests.platform: got %q", decl.ChartDigests["platform"])
+	}
+	roundTrip := SpecFromDecl(decl)
+	if roundTrip.ChartDigests["environment-manager"] != s.ChartDigests["environment-manager"] {
+		t.Errorf("SpecFromDecl lost ChartDigests.environment-manager: got %q", roundTrip.ChartDigests["environment-manager"])
 	}
 	vals := read(t, dst, "registry", "clusters", s.ClusterName, "values.yaml")
-	if !strings.Contains(vals, "environmentRevision: wip") {
-		t.Errorf("cluster values.yaml should pin environmentRevision to PlatformRevision 'wip', got:\n%s", vals)
+	if !strings.Contains(vals, "environmentRevision: 0.0.0-dev.abcd1234.dirty") {
+		t.Errorf("cluster values.yaml should pin environmentRevision to BundleVersion, got:\n%s", vals)
 	}
 }

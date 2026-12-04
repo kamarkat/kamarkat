@@ -1,9 +1,4 @@
 ---
-{{- /* ADR-068: an uninjected build is unreleased and sources from the working
-     tree; a build carrying a version sources from the bundle published under
-     it. Known at render time, so the choice is made here rather than by ArgoCD
-     per element. */}}
-{{- $released := ne .Values.bundleVersion "development" }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -41,39 +36,13 @@ spec:
     # The descriptors sit outside every deployed path on purpose: six components
     # in this boundary are recursive directory sources, so a descriptor stored
     # beside the content it describes would itself be applied to the cluster.
-    {{- if $released }}
-    # Released: the descriptors are files of this chart, so a cluster
-    # reconciling a published bundle fetches nothing from the platform's
-    # repository to learn what its own boundaries contain. Read from Git,
-    # a bundle would be portable only in appearance (ADR-063).
     - list:
         elements:
     {{- $descriptors := $.Files.Glob "descriptors/03/*.yaml" }}
-    {{- if not $descriptors }}{{ fail "released bundle carries no descriptors for boundary 03: they are copied in at package time, and a chart without them would generate an empty boundary and report it healthy" }}{{ end }}
-    {{- range $path, $_ := $.Files.Glob "descriptors/03/*.yaml" }}
+    {{- if not $descriptors }}{{ fail "bundle carries no descriptors for boundary 03: they are copied in at package time, and a chart without them would generate an empty boundary and report it healthy" }}{{ end }}
+    {{- range $path, $_ := $descriptors }}
 {{- $d := $.Files.Get $path | fromYaml }}
-{{- if $released }}
           -{{ include "environment-manager.releasedElement" (dict "descriptor" $d "root" $) | nindent 12 }}
-{{- else }}
-          -{{ $d | toYaml | nindent 12 }}
-{{- end }}
-    {{- end }}
-    {{- else }}
-    - git:
-        repoURL: {{ .Values.platformRepoURL | quote }}
-        revision: {{ .Values.environmentRevision | quote }}
-        # ADR-061: the git files generator injects a `path` parameter of its
-        # own -- an object of basename/filename/segments -- and with goTemplate
-        # it writes that key AFTER merging the file's contents, so it silently
-        # overwrites the `path` every descriptor declares. The Application then
-        # renders spec.source.path as that object and dies with "app path does
-        # not exist", while chart-based components survive by accident because
-        # chart takes precedence over path. This prefix moves the generator's
-        # parameters under .descriptorPath and leaves .path meaning what the
-        # descriptor says it means.
-        pathParamPrefix: descriptorPath
-        files:
-          - path: 'manifests/argocd/components/03/*.yaml'
     {{- end }}
 
     # The three components below are NOT descriptors because they have no fixed
@@ -109,17 +78,11 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               credit-authority:
                 enabled: true
                 oidcIssuer: {{ include "environment-manager.oidcIssuer" . | quote }}
                 oidcJwksUrl: {{ include "environment-manager.oidcJwksUrl" . | quote }}
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              oidcIssuer: {{ include "environment-manager.oidcIssuer" . | quote }}
-              oidcJwksUrl: {{ include "environment-manager.oidcJwksUrl" . | quote }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -141,17 +104,11 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               billing-engine:
                 enabled: true
                 oidcIssuer: {{ include "environment-manager.oidcIssuer" . | quote }}
                 oidcJwksUrl: {{ include "environment-manager.oidcJwksUrl" . | quote }}
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              oidcIssuer: {{ include "environment-manager.oidcIssuer" . | quote }}
-              oidcJwksUrl: {{ include "environment-manager.oidcJwksUrl" . | quote }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -176,11 +133,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               support-agent:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -200,11 +155,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               kamarkat-mcp:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -221,11 +174,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               mcp-grafana:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -262,11 +213,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               platform-dashboards:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -289,11 +238,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               grafana:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -311,11 +258,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               victoriametrics-operator:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -334,11 +279,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               victoriametrics:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -355,11 +298,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               loki:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -400,11 +341,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               cluster-autoscaler:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -421,7 +360,6 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               hub-gateway:
                 enabled: true
                 externalDns:
@@ -433,17 +371,6 @@ spec:
                 platformMcp:
                   enabled: {{ dig "platformMcp" "enabled" false .Values.capabilities }}
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              externalDns:
-                target: {{ .Values.hubIngressAddress | quote }}
-              creditAuthority:
-                enabled: {{ .Values.capabilities.credits.enabled }}
-              billingEngine:
-                enabled: {{ .Values.capabilities.billing.enabled }}
-              platformMcp:
-                enabled: {{ dig "platformMcp" "enabled" false .Values.capabilities }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -460,13 +387,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               platform-external-dns:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -481,13 +404,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               ingress-config:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -503,13 +422,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               ingress-config-local:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- include "environment-manager.globalValues" . | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -526,12 +441,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               hub-operator:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -546,12 +458,9 @@ spec:
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               hub-environment:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -566,12 +475,9 @@ spec:
             directoryRecurse: 'false'
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               infrastructure-provider:
                 enabled: true
               {{- include "environment-manager.globalValues" $ | nindent 14 }}
-              {{- else }}
-              {{- end }}
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
@@ -611,48 +517,7 @@ spec:
     spec:
       project: boundary-03
       source:
-        # An empty repoURL means "the platform's own repository", supplied here
-        # from platformRepoURL rather than repeated in every descriptor. Same
-        # treatment targetRevision gets on the line below, for the same reason:
-        # ArgoCD keys credentials and its repo-server cache by the literal URL
-        # string, so a repository named in 21 places is one that will eventually
-        # be named 21 ways.
-        #
-        # The condition is emptiness, NOT the ownership flag. A component can be
-        # platform-owned and still name its own chart registry, and keying on
-        # the flag would silently retarget it at the platform repo. No component
-        # is in that state today -- the one that was, the mail server, has been
-        # removed -- so this is a guard rather than a live case.
-        # Where the platform's own content comes from is decided here, once, from
-        # the build's version (ADR-068) -- not named by each component. A
-        # component pinned to a published chart could never be exercised from a
-        # working tree, and one pinned to a path would never be exercised as
-        # published; the distinction is a property of the build.
-        #
-        # An empty repoURL means "the platform's own content". A component that
-        # names its own registry is third-party: its URL and version are pinned
-        # by the descriptor, the descriptor is bundle content, and so those move
-        # with the bundle without being resolved here.
-        repoURL: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .repoURL {{"}}"}}{{"{{"}} else {{"}}"}}{{ if $released }}{{ .Values.bundleRegistry }}{{ else }}{{ .Values.platformRepoURL }}{{ end }}{{"{{"}} end {{"}}"}}'
-        targetRevision: '{{"{{"}} if eq .isPlatformOwned "true" {{"}}"}}{{ if $released }}{{ .Values.bundleVersion }}{{ else }}{{ .Values.environmentRevision }}{{ end }}{{"{{"}} else {{"}}"}}{{"{{"}} .targetRevision {{"}}"}}{{"{{"}} end {{"}}"}}'
-{{- if $released }}
-        # Released: platform content is a chart in the bundle. Its path is
-        # dropped -- an Application carrying both is rejected.
-        #
-        # The chart is named for the component unless the element names one
-        # itself. A component whose source path varies by environment or
-        # provider is packaged per combination, so it has to say which chart it
-        # wants; falling back to the appName would name a chart no release
-        # publishes, and the Application would resolve nothing.
-        path: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .path {{"}}"}}{{"{{"}} end {{"}}"}}'
-        # One artefact (ADR-063). A component naming its own repoURL keeps the
-        # chart its descriptor pins; everything platform-owned resolves the
-        # distribution and enables its own component through values.
-        chart: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .chart {{"}}"}}{{"{{"}} else {{"}}"}}platform{{"{{"}} end {{"}}"}}'
-{{- else }}
-        path: '{{"{{"}} .path {{"}}"}}'
-        chart: '{{"{{"}} .chart {{"}}"}}'
-{{- end }}
+        {{ include "environment-manager.descriptorSource" . | nindent 8 | trim }}
         helm:
           releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
           # Single-quoted ON PURPOSE, and NOT a block scalar. This is inside
@@ -693,17 +558,6 @@ spec:
             factor: 2
             maxDuration: 3m
   templatePatch: |
-{{- if not $released }}
-    {{"{{-"}} if eq .directoryRecurse "true" {{"}}"}}
-    spec:
-      source:
-        directory:
-          recurse: true
-    {{"{{-"}} if ne .directoryInclude "" {{"}}"}}
-          include: '{{"{{"}} .directoryInclude {{"}}"}}'
-    {{"{{-"}} end {{"}}"}}
-    {{"{{-"}} end {{"}}"}}
-{{- end }}
     {{"{{-"}} if eq .ignoreDifferencesNamespace "true" {{"}}"}}
     spec:
       ignoreDifferences:
@@ -713,39 +567,6 @@ spec:
             - /metadata/annotations
             - /metadata/labels
     {{"{{-"}} end {{"}}"}}
-{{- if not $released }}
-    {{- /*
-      Unreleased only. templatePatch is applied after the template, so emitting
-      `sources` here puts it beside the `source` the released template produced.
-      ArgoCD does not treat that as a conflict: GetSources returns spec.sources
-      whenever it is non-empty and never consults spec.source, so the Application
-      resolves this array and silently ignores the single OCI source. Two of its
-      entries name the platform repository, which is the runtime dependency
-      ADR-063 forbids -- reintroduced on a cluster whose bundle is clean.
-    */}}
-    {{"{{-"}} if ne .extraManifestsPath "" {{"}}"}}
-    spec:
-      sources:
-        # Same empty-means-platform fallback as spec.template above. Nothing
-        # takes this branch today, so the fallback is unreachable -- it is here
-        # so that the first platform-owned component to use extraManifestsPath
-        # does not silently render an empty repoURL.
-        - repoURL: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .repoURL {{"}}"}}{{"{{"}} else {{"}}"}}{{ .Values.platformRepoURL }}{{"{{"}} end {{"}}"}}'
-          chart: '{{"{{"}} .chart {{"}}"}}'
-          targetRevision: '{{"{{"}} .targetRevision {{"}}"}}'
-          helm:
-            releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
-            # Same folding bug as the single-source block above.
-            values: |
-              {{"{{-"}} .helmValues | nindent 14 {{"}}"}}
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          ref: values
-        - repoURL: {{ .Values.platformRepoURL | quote }}
-          targetRevision: '{{ .Values.environmentRevision }}'
-          path: '{{"{{"}} .extraManifestsPath {{"}}"}}'
-    {{"{{-"}} end {{"}}"}}
-{{- end }}
     {{"{{-"}} if eq .appName "infrastructure-provider" {{"}}"}}
     spec:
       ignoreDifferences:
@@ -824,44 +645,7 @@ spec:
       project: boundary-03
 
       source:
-{{- if $released }}
-        repoURL: {{ .Values.bundleRegistry | quote }}
-        targetRevision: {{ .Values.bundleVersion | quote }}
-{{- else }}
-        repoURL: {{ .Values.platformRepoURL | quote }}
-        targetRevision: '{{ .Values.environmentRevision }}'
-{{- end }}
-        # ADR-046 §11: spoke-catalog is structured per environment and provider;
-        # the CNPG overlay lives at manifests/spoke/spoke-catalog/providers/<provider>.
-        # The cluster generator exposes labels under .metadata.labels; fail closed
-        # on any provider other than hybrid/hetzner (index + fail primitive also
-        # covers a spoke whose provider take-along label is missing).
-{{- if $released }}
-        # Released: the catalogue is a published chart per environment and
-        # provider. The provider is still read from the cluster's own label, so
-        # a spoke gets the catalogue matching what it actually is rather than
-        # what the hub assumed.
-        # One artefact (ADR-063). The spoke's own provider label still chooses
-        # the content -- it selects a variant inside the distribution now
-        # instead of a separate chart, so a spoke still gets the catalogue
-        # matching what it is rather than what the hub assumed.
-        chart: 'platform'
-{{- else }}
-        # PROVIDER only. The catalogue had an environment axis as well, and the
-        # three environments were identical: cnpg-cluster.yaml and
-        # scheduled-backup.yaml matched byte for byte across dev, stg and prod once
-        # comments were stripped, and the only files unique to one of them --
-        # ephemeral-vm-provisioner and tenant-identity-egress -- justify themselves
-        # entirely by provider ("on hybrid spokes only", "a pure-Hetzner spoke has
-        # no such conflict"). They sat under dev/ because dev was the only
-        # environment that had a hybrid spoke, not because they were dev's.
-        #
-        # kubefirst splits platform content by provider and by nothing else; its
-        # environment directories hold tenant workloads. ADR-051's amendment of
-        # 2026-09-18 adopts that, and this is what it looks like in the path.
-        path: 'manifests/spoke/spoke-catalog/providers/{{"{{"}} if eq (index .metadata.labels "provider") "hybrid" {{"}}"}}hybrid{{"{{"}} else if eq (index .metadata.labels "provider") "hetzner" {{"}}"}}hetzner{{"{{"}} else {{"}}"}}{{"{{"}} fail "unknown provider label: spoke-catalog path" {{"}}"}}{{"{{"}} end {{"}}"}}'
-{{- end }}
-{{- if $released }}
+        {{ include "environment-manager.chartSource" (dict "root" $ "chart" "platform") | indent 8 | trim }}
         # Released: the per-spoke fields are chart values, because ArgoCD
         # permits one source type per source and an Application naming a Helm
         # chart cannot also carry Kustomize patches -- it is refused with
@@ -912,259 +696,7 @@ spec:
             # No line here may end in a colon: these comments sit at the top
             # level of a values block, and application-specs.py reads that
             # position for enabled components.
-            {{- include "environment-manager.globalValues" (dict "root" $ "environmentSlug" (printf "'%s index .metadata.labels \"environment\" %s'" "{{" "}}") "provider" (printf "'%s index .metadata.labels \"provider\" %s'" "{{" "}}")) | nindent 12 }}
-{{- else }}
-        kustomize:
-          patches:
-            # Inject the per-spoke crossplane-admin password key (ADR-003/tenant-db
-            # bootstrap). The hub-operator generates <spoke>-crossplane-admin-password
-            # in the hub-secrets project; the ExternalSecret remoteRef must match
-            # that exact key for the spoke CNPG/provider-sql bootstrap to resolve.
-            - target:
-                kind: ExternalSecret
-                name: crossplane-admin-credentials
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-            # ADR-014 backup contract: per-spoke barman prefix. destinationPath is
-            # a Cluster property — ScheduledBackup has no destination fields and
-            # inherits this configuration.
-            - target:
-                kind: Cluster
-                name: shared-cnpg
-              patch: |
-                - op: replace
-                  path: /spec/backup/barmanObjectStore/destinationPath
-                  value: 's3://{{ $.Values.boxId }}/spokes/{{"{{"}}.name{{"}}"}}/'
-                - op: replace
-                  path: /spec/backup/barmanObjectStore/endpointURL
-                  value: 'https://{{ $.Values.region }}.your-objectstorage.com'
-            # The SAME per-spoke prefix on the RECOVERY source.
-            #
-            # externalClusters is a second, independent copy of the object-store
-            # configuration, and it is the one a restore actually reads. Patching
-            # only the backup path above leaves recovery pointing at the bucket
-            # ROOT — s3://spoke-pool-backups/<incarnation>/ instead of
-            # s3://spoke-pool-backups/<spoke>/<incarnation>/ — where no spoke has
-            # ever written anything. CNPG then fails the restore with
-            #
-            #   Recovering from external cluster ... sourceName=shared-cnpg-v3
-            #   Error while restoring a backup: no target backup found
-            #
-            # which names the source it could not find and says nothing about the
-            # path it looked in, so it reads as a missing BACKUP rather than a
-            # wrong PREFIX. Observed on the 2026-09-25 restore, against an archive
-            # that was intact and listable the whole time.
-            #
-            # This is why externalClusters is declared in EVERY state, including
-            # the steady one where bootstrap is initdb and nothing reads it. A
-            # JSON-Patch op against an absent path fails the whole kustomization,
-            # so a patch that only applied during a recovery would take every
-            # spoke's sync down in between recoveries. An inert externalClusters
-            # entry costs nothing and keeps this target always present.
-            - target:
-                kind: Cluster
-                name: shared-cnpg
-              patch: |
-                - op: replace
-                  path: /spec/externalClusters/0/barmanObjectStore/destinationPath
-                  value: 's3://{{ $.Values.boxId }}/spokes/{{"{{"}}.name{{"}}"}}/'
-                - op: replace
-                  path: /spec/externalClusters/0/barmanObjectStore/endpointURL
-                  value: 'https://{{ $.Values.region }}.your-objectstorage.com'
-            # ADR-014 backup contract: per-spoke S3 keys in the hub-secrets
-            # project at spokes/<spoke>/platform . The hcloud-token is an
-            # HCloud API token, NOT a Hetzner Object Storage key — it fails with
-            # InvalidAccessKeyId (verified live 2026-08-18).
-            - target:
-                kind: ExternalSecret
-                name: s3-credentials
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-                - op: replace
-                  path: /spec/data/1/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-                - op: replace
-                  path: /spec/target/template/data/region
-                  value: {{ $.Values.region | quote }}
-            # The provider DNS credential, from this cluster's own project.
-            #
-            # It read `hcloud-token` at the project ROOT, which was reachable while
-            # every cluster shared hub-secrets. Under one project per cluster the
-            # root of a cluster's project holds nothing: the box's authority is
-            # elsewhere, and what this cluster may read is materialised into
-            # spokes/<cluster>/platform  by hub-operator. Classified as
-            # centrally rotated, so a replaced account token converges here rather
-            # than leaving each cluster on whatever it was first given.
-            - target:
-                kind: ExternalSecret
-                name: hetzner-dns-credentials
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-            # The same credential, read a second time by cert-manager's DNS-01
-            # solver through Secret cert-manager/hetzner-dns. A different object in
-            # a different namespace from the hetzner provider overlay, and the one
-            # that gates public TLS: without it the solver cannot present a
-            # challenge, so no certificate, no programmed listener, and no DNS
-            # record for the tenant's hostname.
-            - target:
-                kind: ExternalSecret
-                name: hetzner-dns-cert-manager
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-            # ADR-031 cell-scoped authorisation. The cell Machine Identity may read
-            # /spoke-pool/<cell-id>/ only, so every spoke ExternalSecret must resolve
-            # inside that prefix. Both of these previously used ROOT-path keys and so
-            # could never resolve on any spoke — the hub reads the same keys fine,
-            # which is what made it look like a seeding gap rather than an
-            # authorisation contract violation.
-            #
-            # S3_* and the alert-delivery keys are fleet credentials materialised into
-            # each cell's own path — deliberate duplication, chosen over a privileged
-            # cross-cell read path that would weaken ADR-031's invariant.
-            #
-            # The agentgateway-oidc-cookie-secret patch that stood here was removed
-            # on 2026-09-02. d3b7303d moved the gateway to one instance per tenant,
-            # so the spoke-catalog no longer renders that ExternalSecret and the
-            # tenant chart reads its own per-tenant path directly. A kustomize patch
-            # whose target does not exist is a BUILD error, so this did not merely
-            # do nothing — it would fail the whole spoke-catalog Application.
-            # ADR-078 add.5 §5: the spoke Alertmanager's credentials, in its own cell.
-            - target:
-                kind: ExternalSecret
-                name: alertmanager-credentials
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-            # ADR-078 add.5 §4: the spoke Loki's object-storage keys, in its own cell.
-            - target:
-                kind: ExternalSecret
-                name: loki-object-storage
-              patch: |
-                - op: replace
-                  path: /spec/data/0/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-                - op: replace
-                  path: /spec/data/1/remoteRef/key
-                  value: 'spokes/{{"{{"}}.name{{"}}"}}/platform'
-            # WS3: external-dns blast-radius + record ownership.
-            # --domain-filter scopes which zone this spoke may write, so a dev
-            # spoke can never touch prod records. --txt-owner-id keys the TXT
-            # registry; two spokes sharing an owner id would fight over records.
-            # Both are args[0]/args[1] by contract (see external-dns.yaml) — they
-            # are pinned first precisely so appended flags cannot shift the index.
-            # environmentSlug is a Helm value resolved at bootstrap; .name is the
-            # ArgoCD cluster name resolved per generated Application.
-            - target:
-                kind: Deployment
-                name: external-dns
-              patch: |
-                - op: replace
-                  path: /spec/template/spec/containers/0/args/0
-                  # hubDomain already is the env-prefixed zone, or the apex in
-                  # prod, so the conditional this replaces is now the value.
-                  value: '--domain-filter={{ include "environment-manager.hubDomain" $ }}'
-                - op: replace
-                  path: /spec/template/spec/containers/0/args/1
-                  value: '--txt-owner-id={{"{{"}}.name{{"}}"}}'
-                # ADR-108: the preview domain, args[2] by the same contract.
-                #
-                # DECLARING IT IS WHAT TURNS PREVIEWS ON, and a box that serves
-                # none does not carry the slot at all. The arg is REMOVED rather
-                # than left empty or defaulted: an empty --domain-filter matches
-                # every zone the credential can reach, which is the hazard this
-                # ADR is about, and the catalogue ships the slot as
-                # `--domain-filter=PLACEHOLDER`, which would be worse.
-                #
-                # It used to be `required`, so a declaration without a preview
-                # domain did not render -- and the whole seed went with it: every
-                # ApplicationSet, boundary 01 waiting out its budget on "no
-                # ApplicationSet targets project boundary-01". Previews are a
-                # thing a box adds when it wants them, not a precondition for
-                # having a box.
-                {{- if .Values.previewDomain }}
-                - op: replace
-                  path: /spec/template/spec/containers/0/args/2
-                  value: '--domain-filter={{ .Values.previewDomain }}'
-                {{- else }}
-                - op: remove
-                  path: /spec/template/spec/containers/0/args/2
-                {{- end }}
-            # ADR-108: the preview-access service's issuer and preview domain.
-            # env[1..3] by contract (operators/ephemeral-job-operator/config/
-            # preview-access/deployment.yaml pins the order).
-            - target:
-                kind: Deployment
-                name: preview-access
-              patch: |
-                - op: replace
-                  path: /spec/template/spec/containers/0/env/1/value
-                  value: 'https://id.{{ include "environment-manager.hubDomain" $ }}'
-                - op: replace
-                  path: /spec/template/spec/containers/0/env/2/value
-                  value: 'https://id.{{ include "environment-manager.hubDomain" $ }}/oauth/v2/keys'
-                - op: replace
-                  path: /spec/template/spec/containers/0/env/3/value
-                  value: '{{ .Values.previewDomain }}'
-                # Not running on a box that serves no previews. preview-access
-                # requires PREVIEW_DOMAIN and exits when it is empty, which is
-                # right for the process and wrong as a steady state: the
-                # Deployment would sit in CrashLoopBackOff on every box without
-                # a preview domain, and a permanently unhealthy workload is what
-                # the boundary gates watch for. Declaring the domain later scales
-                # it back up.
-                - op: replace
-                  path: /spec/replicas
-                  value: {{ if .Values.previewDomain }}1{{ else }}0{{ end }}
-            # THE CLUSTER'S OWN AUTH MOUNT (ADR-117 §4). spoke-<cluster> trusts
-            # only this cluster's ServiceAccount signing key; the same field is
-            # set on the released path by spoke-catalog/templated-fields.yaml.
-            - target:
-                kind: ClusterSecretStore
-                name: openbao-platform
-              patch: |
-                - op: replace
-                  path: /spec/provider/vault/auth/jwt/path
-                  value: 'spoke-{{"{{"}} .name {{"}}"}}'
-                - op: replace
-                  path: /spec/provider/vault/server
-                  value: 'https://openbao.{{ include "environment-manager.hubDomain" $ }}'
-            - target:
-                kind: ClusterIssuer
-                name: openbao-fleet
-              patch: |
-                - op: replace
-                  path: /spec/vault/path
-                  value: 'pki_int/sign/spoke-{{"{{"}} .name {{"}}"}}'
-                - op: replace
-                  path: /spec/vault/server
-                  value: 'https://openbao.{{ include "environment-manager.hubDomain" $ }}'
-                - op: replace
-                  path: /spec/vault/auth/kubernetes/mountPath
-                  value: '/v1/auth/spoke-{{"{{"}} .name {{"}}"}}'
-            - target:
-                kind: ClusterIssuer
-                name: openbao-tenant-cache
-              patch: |
-                - op: replace
-                  path: /spec/vault/path
-                  value: 'pki_int/sign/spoke-{{"{{"}} .name {{"}}"}}-cache'
-                - op: replace
-                  path: /spec/vault/server
-                  value: 'https://openbao.{{ include "environment-manager.hubDomain" $ }}'
-                - op: replace
-                  path: /spec/vault/auth/kubernetes/mountPath
-                  value: '/v1/auth/spoke-{{"{{"}} .name {{"}}"}}'
-
-{{- end }}
+      {{- include "environment-manager.globalValues" (dict "root" $ "environmentSlug" (printf "'%s index .metadata.labels \"environment\" %s'" "{{" "}}") "provider" (printf "'%s index .metadata.labels \"provider\" %s'" "{{" "}}")) | nindent 12 }}
       destination:
         name: '{{"{{"}} .name {{"}}"}}'
         namespace: platform-ops

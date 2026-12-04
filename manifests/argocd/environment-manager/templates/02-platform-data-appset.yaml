@@ -1,7 +1,4 @@
 ---
-{{- /* ADR-068: unreleased builds source from the working tree, released builds
-     from the published bundle. Known at render time. */}}
-{{- $released := ne .Values.bundleVersion "development" }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -18,19 +15,13 @@ spec:
           - appName: 'platform-redis'
             destinationNamespace: 'platform-data'
             isPlatformOwned: 'true'
-            repoURL: {{ .Values.platformRepoURL | quote }}
+            repoURL: ''
             targetRevision: ''
-            # ADR-046 §11: the provider overlay supplies the placement class
-            # (workload-location + matching storage class). The base under
-            # hub-core-services/redis is provider-neutral and must not be
-            # deployed directly. Same convention as
-            # spoke-catalog/providers/<provider>.
-            path: 'manifests/hub-core-services/providers/{{ include "environment-manager.placementClass" . }}/redis'
+            path: ''
             chart: ''
             directoryRecurse: ''
             directoryInclude: ''
             helmValues: |
-              {{- if $released }}
               # One artefact (ADR-063): enable this component and
               # give it the topology, or the distribution renders
               # nothing and reports the Application healthy.
@@ -40,7 +31,6 @@ spec:
               # provider: the variant selector must follow where the data is
               # placed (ADR-046 §11, ADR-075). See placementGlobalValues.
               {{- include "environment-manager.placementGlobalValues" $ | nindent 14 }}
-              {{- end }}
             helmReleaseName: ''
 
     # Components whose source is fixed in the repository are declared one file per
@@ -51,29 +41,13 @@ spec:
     #
     # The per-application clusters (ADR-112) need no such substitution -- each has one
     # fixed path -- so each is a descriptor, and adding one is adding a file.
-    {{- if $released }}
-    # Released: the descriptors are files of this chart, so a cluster reconciling a
-    # published bundle fetches nothing from the platform's repository to learn what its
-    # own boundaries contain (ADR-063).
     - list:
         elements:
     {{- $descriptors := $.Files.Glob "descriptors/02/*.yaml" }}
-    {{- if not $descriptors }}{{ fail "released bundle carries no descriptors for boundary 02: they are copied in at package time, and a chart without them would generate a data boundary holding no application databases and report it healthy" }}{{ end }}
+    {{- if not $descriptors }}{{ fail "bundle carries no descriptors for boundary 02: they are copied in at package time, and a chart without them would generate a data boundary holding no application databases and report it healthy" }}{{ end }}
     {{- range $path, $_ := $descriptors }}
 {{- $d := $.Files.Get $path | fromYaml }}
           -{{ include "environment-manager.releasedElement" (dict "descriptor" $d "root" $) | nindent 12 }}
-    {{- end }}
-    {{- else }}
-    - git:
-        repoURL: {{ .Values.platformRepoURL | quote }}
-        revision: {{ .Values.environmentRevision | quote }}
-        # ADR-061: the git files generator injects a `path` parameter of its own and, with
-        # goTemplate, writes it AFTER merging the file's contents -- silently overwriting
-        # the `path` every descriptor declares. This prefix moves the generator's
-        # parameters under .descriptorPath and leaves .path meaning what the descriptor says.
-        pathParamPrefix: descriptorPath
-        files:
-          - path: 'manifests/argocd/components/02/*.yaml'
     {{- end }}
 
   template:
@@ -83,31 +57,7 @@ spec:
     spec:
       project: boundary-02
       source:
-        # This boundary's components are provider overlays: their path is a
-        # function of .Values.provider, which ADR-061 gives as the reason they
-        # are declared here rather than as descriptors.
-        #
-        # Published, that is a chart per component per provider, named for both.
-        # The overlay differs from its base only in ADR-046 §11's placement
-        # class -- a matched workload-location and storageClass -- so packaging
-        # the overlay keeps that pair intact, where one chart selecting a
-        # provider from a value would let the two drift apart, which is the
-        # failure §11 exists to prevent.
-{{- if $released }}
-        repoURL: {{ .Values.bundleRegistry | quote }}
-        targetRevision: {{ .Values.bundleVersion | quote }}
-        path: ''
-        # One artefact (ADR-063). The provider used to be part of the chart
-        # name because each overlay was published separately; it now selects a
-        # variant inside the distribution, so the name is the same everywhere
-        # and adding a provider publishes nothing new.
-        chart: 'platform'
-{{- else }}
-        repoURL: '{{"{{"}} if .repoURL {{"}}"}}{{"{{"}} .repoURL {{"}}"}}{{"{{"}} else {{"}}"}}{{ .Values.platformRepoURL }}{{"{{"}} end {{"}}"}}'
-        targetRevision: '{{"{{"}} if eq .isPlatformOwned "true" {{"}}"}}{{ .Values.environmentRevision }}{{"{{"}} else {{"}}"}}{{"{{"}} .targetRevision {{"}}"}}{{"{{"}} end {{"}}"}}'
-        path: '{{"{{"}} .path {{"}}"}}'
-        chart: '{{"{{"}} .chart {{"}}"}}'
-{{- end }}
+        {{ include "environment-manager.descriptorSource" . | nindent 8 | trim }}
         helm:
           releaseName: '{{"{{"}} .helmReleaseName {{"}}"}}'
           values: '{{"{{"}} .helmValues {{"}}"}}'
@@ -154,14 +104,6 @@ spec:
         # bootstrap, not here.
         argocd.argoproj.io/compare-options: ServerSideDiff=false
     {{"{{-"}} end {{"}}"}}
-{{- if not $released }}
-    {{"{{-"}} if eq .directoryRecurse "true" {{"}}"}}
-    spec:
-      source:
-        directory:
-          recurse: true
-    {{"{{-"}} end {{"}}"}}
-{{- end }}
     spec:
       ignoreDifferences:
         - group: apps

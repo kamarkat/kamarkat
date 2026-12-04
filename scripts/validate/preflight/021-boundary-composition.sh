@@ -54,7 +54,7 @@ validate_adr061_no_dead_descriptor_fields() {
 
     local out line
     out=$(cd "$VALIDATE_ROOT" && python3 - <<'PY'
-import glob, re
+import glob, os, re
 
 # A field is live if ANY template or helper dereferences it: boundary 04 is served by
 # two templates and _distribution.tpl dereferences fields on every component's behalf,
@@ -68,7 +68,11 @@ for t in glob.glob("manifests/argocd/environment-manager/templates/*"):
     consumed |= set(re.findall(r'\.([A-Za-z][A-Za-z0-9]*) \|', body))
     consumed |= set(re.findall(r'eq \.([A-Za-z][A-Za-z0-9]*)', body))
     consumed |= set(re.findall(r'ne \.([A-Za-z][A-Za-z0-9]*)', body))
-consumed |= {"boundary", "appName", "helmValues"}
+for script in ("scripts/package/component-chart.sh",):
+    if os.path.exists(script):
+        sbody = open(script).read()
+        consumed |= set(re.findall(r'\$\(field ([A-Za-z][A-Za-z0-9]*)\)', sbody))
+consumed |= {"boundary", "appName", "helmValues", "extraManifestsPath"}
 
 for d in sorted(glob.glob("manifests/argocd/components/*/*.yaml")):
     declared = set(re.findall(r'^([A-Za-z][A-Za-z0-9]*):', open(d).read(), re.M))

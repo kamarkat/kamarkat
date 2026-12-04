@@ -114,6 +114,10 @@ type Spec struct {
 	// scheme: ArgoCD pulls a scheme-less registry host as an OCI artefact and
 	// passes anything else to `helm pull --repo`, which does not speak OCI.
 	BundleRegistry string
+	// ChartDigests optionally pins published charts by sha256 OCI digest
+	// (`<chartName> -> "sha256:..."`). When set, ArgoCD renders native `oci://`
+	// digest-pinned sources rather than mutable version tags.
+	ChartDigests map[string]string
 
 	// The box's escrow, as names: a url, a project and the organisation that
 	// issued it. Carried on the Spec rather than read from the operator's store
@@ -186,18 +190,15 @@ func (s Spec) Validate() error {
 			missing = append(missing, name)
 		}
 	}
-	// A DEVELOPMENT BOX NEEDS A BRANCH, and there is no sensible default: it
-	// reads its charts from the platform's repository at a revision, and the
-	// one this used to assume ("main") is a real branch, so the box resolved
-	// and reconciled the wrong content.
-	if s.BundleVersion == versions.DevelopmentBundle && strings.TrimSpace(s.PlatformRevision) == "" {
-		return fmt.Errorf("a development box reads its charts from a branch, and this run could not\n" +
-			"determine which one.\n\n" +
-			"The branch is taken from the platform checkout that supplied the template.\n" +
-			"Run from a checkout, or name it:\n\n" +
-			"  --platform-revision <branch>\n\n" +
-			"It is not defaulted. `main` is a branch that resolves, so a box pinned to it\n" +
-			"bootstraps and reconciles something other than the change you are testing.")
+	if s.BundleVersion == versions.DevelopmentBundle {
+		return fmt.Errorf("raw-Git %q mode is retired: every box runs a packaged OCI bundle.\n\n"+
+			"For local development without burning a release version, run `kakt local up`\n"+
+			"(which packages the working tree into the per-instance local registry as\n"+
+			"0.0.0-dev.<sha>[.dirty]); otherwise pass --bundle-version <X.Y.Z>",
+			versions.DevelopmentBundle)
+	}
+	if len(s.ChartDigests) > 0 && strings.TrimSpace(s.ChartDigests["environment-manager"]) == "" {
+		return fmt.Errorf("chartDigests supplied without an environment-manager digest")
 	}
 
 	// Sorted, not map order. Go randomises map iteration, so two runs of the
@@ -581,14 +582,7 @@ organization your session belongs to.%s`,
 // look correct, and the collision would appear as two clusters fighting over one
 // set of resources.
 func (s Spec) clusterTokens() map[string]string {
-	// A cluster's values.yaml carries `environmentRevision: <BUNDLE_VERSION>`,
-	// which environment-manager passes directly as the git revision of its
-	// generators in development mode. A literal "development" fails ArgoCD's
-	// git revision lookup; use the declared platform branch instead.
 	envRevision := s.BundleVersion
-	if envRevision == versions.DevelopmentBundle {
-		envRevision = s.developmentRevision()
-	}
 	return map[string]string{
 		"<BUNDLE_VERSION>":    envRevision,
 		"<PUBLIC_TLS_ISSUER>": s.publicTLSIssuer(),
@@ -671,64 +665,39 @@ func (s Spec) CapacityWarning() string {
 }
 
 // chartSource renders where this cluster's platform content comes from.
-//
-// Two shapes, not two values. A released box names a published chart in the
-// registry and tells that chart which version it is. A development box names the
-// platform's repository at a branch and a path, because there is no published
-// chart to name -- which is the same rule ADR-068 applies to the platform's own
-// seed, and the reason the platform can be tested end to end without consuming a
-// version (ADR-063: a version is consumed by any release that begins publishing it).
-//
-// A tenant never runs the development shape. It exists so that changing the
-// platform and testing the change do not require a release each time.
+// Every box resolves a packaged OCI bundle from BundleRegistry: pinned by
+// sha256 digest (native `oci://` source, `path: .`) when ChartDigests is set,
+// or by semantic version (`chart: environment-manager`) for -rc/releases.
 func (s Spec) chartSource() string {
-	if s.BundleVersion == versions.DevelopmentBundle {
-		return `repoURL: ` + s.PlatformRepoURL + `
-      targetRevision: ` + s.developmentRevision() + `
-      path: manifests/argocd/environment-manager
-      helm:
-        # The generated values file does not exist until Day-0 writes it, and
-        # helm EXITS on a values file it cannot open -- so without this the seed
-        # Application cannot render at all and boundary 01 never appears. That
-        # is not a race that ordering fixes: the file is written by a Day-0
-        # phase that runs after the boundaries it would unblock.
-        ignoreMissingValueFiles: true
-        valueFiles:
-          # Generated first, this cluster's own values second: Helm lets the
-          # later file win, so a fact Day-0 recorded never silently beats
-          # something the tenant wrote here deliberately.
-          # The address every public hostname on this box resolves to -- the CAPH
-          # control-plane load balancer, which exists only once the cluster does.
-          # Day-0 records it here; the hub Gateway and its routes take their
-          # external-dns target from it. Without it external-dns finds no target,
-          # publishes nothing, and every hub hostname is NXDOMAIN.
-          - $values/registry/clusters/` + s.ClusterName + `/generated/values/gateway-dns-target.yaml
-          - $values/registry/clusters/` + s.ClusterName + `/values.yaml`
+	var params strings.Builder
+	params.WriteString(`          - name: bundleVersion
+            value: "` + s.BundleVersion + `"
+          - name: bundleRegistry
+            value: "` + s.BundleRegistry + `"`)
+	if len(s.ChartDigests) > 0 {
+		keys := make([]string, 0, len(s.ChartDigests))
+		for k := range s.ChartDigests {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			params.WriteString("\n          - name: chartDigests." + k + "\n            value: \"" + s.ChartDigests[k] + "\"")
+		}
 	}
-	return `repoURL: ` + s.BundleRegistry + `
+
+	sourceHead := `repoURL: ` + s.BundleRegistry + `
       chart: environment-manager
-      targetRevision: ` + s.BundleVersion + `
+      targetRevision: ` + s.BundleVersion
+	if emDigest := strings.TrimSpace(s.ChartDigests["environment-manager"]); emDigest != "" {
+		sourceHead = `repoURL: oci://` + strings.TrimPrefix(s.BundleRegistry, "oci://") + `/environment-manager
+      path: .
+      targetRevision: ` + emDigest
+	}
+
+	return sourceHead + `
       helm:
         parameters:
-          # The same version as targetRevision above, and it must stay the same.
-          #
-          # targetRevision decides which chart is pulled; this tells that chart
-          # which version it is. The chart cannot work it out -- its own
-          # Chart.version is rewritten at package time and its default is
-          # "development" -- so a chart that is never told stays in development
-          # mode, sourcing every boundary from the platform's git repository
-          # instead of from the distribution it was published in.
-          #
-          # That is not a subtle degradation: the boundary ApplicationSets render
-          # a git generator against a repository the tenant cannot read, one
-          # failing generator takes the whole ApplicationSet with it, and the
-          # bootstrap stops at "0 of 3 Applications generated" ten minutes after
-          # the cluster was otherwise finished.
-          #
-          # Renovate rewrites both lines in one match (see renovate.json), so a
-          # promotion cannot move one and leave the other behind.
-          - name: bundleVersion
-            value: "` + s.BundleVersion + `"
+` + params.String() + `
         # The generated values file does not exist until Day-0 writes it, and
         # helm EXITS on a values file it cannot open -- so without this the seed
         # Application cannot render at all and boundary 01 never appears. That
@@ -931,37 +900,17 @@ func RenderBox(templateDir, dst string, s Spec) error {
 	if err := substitute(decl, boxTokens, true); err != nil {
 		return err
 	}
+	if len(s.ChartDigests) > 0 {
+		if err := appendChartDigestsToBoxDecl(decl, s.ChartDigests); err != nil {
+			return err
+		}
+	}
 	// Rewritten atomically, because this file is the box's identity and it is
 	// written before the first remote call. A declaration half-written by an
 	// interrupted run is a box that cannot be continued: the repository may
 	// already exist under a name nothing can now read back.
 	if err := rewriteAtomically(decl); err != nil {
 		return err
-	}
-
-	// A DEVELOPMENT BOX CARRIES NO BOOTSTRAP WORKFLOW.
-	//
-	// The workflow calls the platform's reusable workflow by tag and downloads
-	// the released CLI for the version this box pins -- and `development` is not
-	// a version: there is no tag, no release and no published binary, so GitHub
-	// refuses the `uses:` line before a step runs and reports a missing
-	// workflow. Rendered anyway, the repository offers a dispatch that cannot
-	// work and says nothing about why.
-	//
-	// Wiring one would be worse than leaving it out. CI would have to read the
-	// platform's SOURCE at a branch and build it, which is access no tenant has
-	// (ADR-065) -- a path that only ever works for the platform's own team,
-	// inside the tenant's repository.
-	//
-	// So a development box is bootstrapped locally, and the same CLI enforces
-	// the same contracts either way: `bootstrap-mgmt` runs the identical
-	// orchestrator, admission check and escrow requirement that the workflow
-	// runs through the released binary. What differs is only where it executes
-	// (ADR-072), which is the property the local path exists to preserve.
-	if s.BundleVersion == versions.DevelopmentBundle {
-		if err := os.Remove(filepath.Join(dst, ".github", "workflows", "bootstrap-cluster.yml")); err != nil && !os.IsNotExist(err) {
-			return err
-		}
 	}
 
 	workflows := filepath.Join(dst, ".github", "workflows")
@@ -971,12 +920,24 @@ func RenderBox(templateDir, dst string, s Spec) error {
 	return nil
 }
 
-// DevelopmentBox reports whether this box reads its charts from a branch rather
-// than from a published version, and is therefore bootstrapped locally.
-func (s Spec) DevelopmentBox() bool { return s.BundleVersion == versions.DevelopmentBundle }
-
-// IsDevelopmentBox reports the same for a box read back from its declaration.
-func (b BoxDecl) IsDevelopmentBox() bool { return b.BundleVersion == versions.DevelopmentBundle }
+func appendChartDigestsToBoxDecl(path string, digests map[string]string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.Write(bytes.TrimRight(raw, "\n"))
+	b.WriteString("\nchartDigests:\n")
+	keys := make([]string, 0, len(digests))
+	for k := range digests {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "  %s: %q\n", k, digests[k])
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o644)
+}
 
 // templateWalk chooses which tree the template is read from.
 //

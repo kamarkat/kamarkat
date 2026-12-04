@@ -113,6 +113,7 @@ type boxInit struct {
 	out             string
 	template        string
 	localS3Endpoint string
+	chartDigests    []string
 }
 
 func (b *boxInit) bind(cmd *cobra.Command) {
@@ -170,6 +171,8 @@ func (b *boxInit) bind(cmd *cobra.Command) {
 		"the platform branch a development box reads its chart from (default: the branch you are on). Ignored by a released box")
 	f.StringVar(&b.spec.BundleRegistry, "bundle-registry", "ghcr.io/kamarkat/charts",
 		"registry published bundles are pulled from (no scheme)")
+	f.StringArrayVar(&b.chartDigests, "chart-digest", nil,
+		"pin a chart by OCI digest (chart=sha256:...)")
 	f.BoolVar(&b.spec.Private, "private", true, "create the repository private")
 
 	// The tenant's own credentials. Flags so automation can supply them;
@@ -199,7 +202,7 @@ func (b *boxInit) bind(cmd *cobra.Command) {
 			"the box mints for itself. Must be empty or absent")
 	f.BoolVar(&b.dryRun, "dry-run", false, "render only; create and push nothing")
 	f.StringVar(&b.template, "template", "manifests/tenants/gitops-template", "template to render")
-	for _, hidden := range []string{"platform-repo", "bundle-registry", "template"} {
+	for _, hidden := range []string{"platform-repo", "bundle-registry", "chart-digest", "template"} {
 		_ = f.MarkHidden(hidden)
 	}
 }
@@ -346,6 +349,9 @@ none yet: %w`, err)
 
 	if b.spec.Provider == constants.ProviderLocal && b.spec.Region == "hel1" {
 		b.spec.Region = "local"
+	}
+	if err := b.parseChartDigests(); err != nil {
+		return err
 	}
 	if !tenant.IsSupportedBoxProvider(b.spec.Provider) {
 		return fmt.Errorf("invalid provider %q: must be hetzner, hybrid, or local", b.spec.Provider)
@@ -993,16 +999,8 @@ func boxCreatedVerdict(spec tenant.Spec, dir string) error {
 	fmt.Printf("\nregistry/box.yaml records all three. Next, declare the management cluster:\n\n")
 	fmt.Printf("  cd %s\n", dir)
 	fmt.Printf("  kakt tenant add-management\n\n")
-	if spec.DevelopmentBox() {
-		// A development box is not dispatched, and carries no workflow to
-		// dispatch. `kakt tenant add-management` prints the local sequence.
-		fmt.Printf("This box pins `development`, so it reads its charts from a branch and is\n")
-		fmt.Printf("bootstrapped LOCALLY -- it carries no bootstrap workflow. The declare step\n")
-		fmt.Printf("above prints the commands.\n\n")
-	} else {
-		fmt.Printf("Then commit and push it, and dispatch the repository's bootstrap-cluster\n")
-		fmt.Printf("workflow with that cluster name. Day-0 builds it from there.\n\n")
-	}
+	fmt.Printf("Then commit and push it, and dispatch the repository's bootstrap-cluster\n")
+	fmt.Printf("workflow with that cluster name. Day-0 builds it from there.\n\n")
 	fmt.Printf("If this run stops before it finishes, continue it with:\n\n")
 	fmt.Printf("  kakt box init --resume %s\n", dir)
 	return nil
@@ -1072,5 +1070,22 @@ func boxInitVerdict(ctx context.Context, skipped []string) error {
 	}
 	fmt.Printf("\nRe-run `kakt box init` when you have them; what is set is not asked for\n")
 	fmt.Printf("again, and the box is created once the set is complete.\n")
+	return nil
+}
+
+func (b *boxInit) parseChartDigests() error {
+	if len(b.chartDigests) == 0 {
+		return nil
+	}
+	digests := make(map[string]string, len(b.chartDigests))
+	for _, entry := range b.chartDigests {
+		k, v, ok := strings.Cut(entry, "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !ok || k == "" || !strings.HasPrefix(v, "sha256:") {
+			return fmt.Errorf("invalid --chart-digest %q: expected <chart>=sha256:<hex>", entry)
+		}
+		digests[k] = v
+	}
+	b.spec.ChartDigests = digests
 	return nil
 }

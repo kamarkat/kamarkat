@@ -58,42 +58,48 @@ def run(cmd, what):
     return r.stdout
 
 
-# ── 1. the ExternalSecrets the spoke actually receives ───────────────────────
+# ── 1. package & render the spoke-catalog charts with templated-fields ───────
 secrets = {}
-rendered = []
-for root in CATALOG_ROOTS:
-    rendered.extend(d for d in yaml.safe_load_all(
-        run(["kubectl", "kustomize", root], f"spoke-catalog does not build at {root}")) if d)
-for doc in rendered:
-    if not doc or doc.get("kind") != "ExternalSecret":
-        continue
-    name = doc["metadata"]["name"]
-    store = (doc["spec"].get("secretStoreRef") or {}).get("name", "")
-    # A generator-only ExternalSecret reads no store.
-    if (doc["spec"].get("data") or []) and store not in STORES and name not in secrets:
-        print(f"BAD\t{name}\treads store {store!r}, not the cluster's own OpenBao store")
-    for df in (doc["spec"].get("dataFrom") or []):
-        if not (df.get("sourceRef") or {}).get("generatorRef"):
-            # dataFrom without a generator has no /spec/data/N index for a JSON6902 patch to target,
-            # so it cannot be re-scoped per cell at all.
-            print(f"BAD\t{name}\tuses dataFrom — no index for a per-cell patch to target")
-    # An entry sourced from a GENERATOR reads nothing from the secret store, so the
-    # cell prefix does not apply to it: ADR-031 constrains what a spoke's SecretStore
-    # is authorised to read, and a generatorRef never consults the store. Its
-    # remoteRef.key names a field of the generated secret (the Password generator's
-    # `password`), not an Infisical path -- reported as a root-path consumer, it would
-    # push the manifest back to `dataFrom`, which has no index for a per-cell patch
-    # and is the shape this check exists to forbid.
-    secrets[name] = [d.get("remoteRef", {}).get("key", "")
-                     for d in (doc["spec"].get("data") or [])
-                     if not (d.get("sourceRef") or {}).get("generatorRef")]
+with tempfile.TemporaryDirectory() as pkg_dir:
+    run(["bash", "scripts/package/tenant-and-catalog-charts.sh", "0.0.0-test", pkg_dir],
+        "tenant-and-catalog-charts.sh failed")
+    catalog_charts = sorted(
+        d for d in Path(pkg_dir).iterdir()
+        if d.is_dir() and d.name.startswith("platform-spoke-catalog-")
+    )
+    if not catalog_charts:
+        die("no platform-spoke-catalog-* chart produced by tenant-and-catalog-charts.sh")
+
+    for chart_dir in catalog_charts:
+        prov = chart_dir.name.removeprefix("platform-spoke-catalog-")
+        out = run(["helm", "template", "test-catalog", str(chart_dir),
+                   "--set", f"spokeName={CELL}",
+                   "--set", f"global.provider={prov}",
+                   "--set", "global.environmentSlug=dev",
+                   "--set", "global.hubDomain=example.test",
+                   "--set", "global.previewDomain=example-preview.test",
+                   "--set", "global.boxId=example-box",
+                   "--set", "global.region=hel1"],
+                  f"helm template failed for {chart_dir.name}")
+        for doc in yaml.safe_load_all(out):
+            if not doc or doc.get("kind") != "ExternalSecret":
+                continue
+            name = doc["metadata"]["name"]
+            store = (doc["spec"].get("secretStoreRef") or {}).get("name", "")
+            if (doc["spec"].get("data") or []) and store not in STORES and name not in secrets:
+                print(f"BAD\t{name}\treads store {store!r}, not the cluster's own OpenBao store")
+            for df in (doc["spec"].get("dataFrom") or []):
+                if not (df.get("sourceRef") or {}).get("generatorRef"):
+                    print(f"BAD\t{name}\tuses dataFrom — no index for a per-cell scope")
+            secrets[name] = [d.get("remoteRef", {}).get("key", "")
+                             for d in (doc["spec"].get("data") or [])
+                             if not (d.get("sourceRef") or {}).get("generatorRef")]
 
 if not secrets:
     print("NONE")
     sys.exit(0)
 
-# The declaration a box is created with, rendered by the one fixture every gate
-# shares (scripts/validate/management-declaration-fixture.sh).
+# ── 2. verify staged environment-manager wires spokeName onto platform-spoke-catalog ──
 _decl = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
 _r = subprocess.run(["scripts/validate/management-declaration-fixture.sh"],
                     capture_output=True, text=True)
@@ -103,43 +109,20 @@ _decl.write(_r.stdout)
 _decl.close()
 DECL_FIXTURE = _decl.name
 
-# ── 2. apply the ApplicationSet patches the way ArgoCD does ──────────────────
-rendered = run(["helm", "template", CHART,
-                "--set", "environmentSlug=dev",
-                "--set", "provider=hybrid",
-                "--set", "environmentRevision=main",
-                # ADR-111 keys the escrow on it and the chart refuses to assume one.
-                "--set", "boxId=example-box",
-                # ADR-055: every boundary renders now, so boundary 06's issuer
-                # guard applies here too. ADR-051 gives it no default on purpose.
-                "--set", "publicTlsIssuer=letsencrypt-prod",
-                # A placeholder, but a required one. The tenant-workloads
-                # AppProject asks for this and the chart refuses to guess it
-                # (ADR-062: it names the repository holding the box's own
-                # declarations, and a wrong value grants a box trust over
-                # someone else's repository). Without it the render failed on a
-                # missing value and this check reported that instead of what it
-                # tests -- so the spoke ExternalSecret prefixes it exists to
-                # assert were never actually checked.
-                #
-                # The value only has to parse as https://host/org/repo; nothing
-                # here resolves it.
-                "--set", "instanceRepoURL=https://github.com/example-org/example-gitops",
-                # Same reasoning: the chart refuses to default this, because a
-                # box falling back to the platform's own domain would publish
-                # the platform's hostnames (ADR-051, ADR-065).
-                "--set", "hubDomain=example.test",
-                "--set", "global.hubDomain=example.test",
-                "--set", "global.previewDomain=example-preview.test",
-                # AND THE DECLARATION A BOX IS CREATED WITH, from the fixture
-                # every render gate shares. The list above used to carry
-                # previewDomain and alerting.emailTo of its own and was still
-                # missing management.infisicalEnvironmentSlug, so this check
-                # reported the chart broken instead of checking the spoke
-                # ExternalSecret prefixes it exists for -- which is the same way
-                # it was already failing for the value above it.
-                "-f", DECL_FIXTURE],
-               "environment-manager chart does not render")
+with tempfile.TemporaryDirectory() as em_stage:
+    run(["bash", "scripts/package/bundle-chart.sh", "0.0.0-test", em_stage],
+        "bundle-chart.sh failed")
+    rendered = run(["helm", "template", f"{em_stage}/platform-bundle",
+                    "--set", "environmentSlug=dev",
+                    "--set", "provider=hybrid",
+                    "--set", "boxId=example-box",
+                    "--set", "publicTlsIssuer=letsencrypt-prod",
+                    "--set", "instanceRepoURL=https://github.com/example-org/example-gitops",
+                    "--set", "hubDomain=example.test",
+                    "--set", "global.hubDomain=example.test",
+                    "--set", "global.previewDomain=example-preview.test",
+                    "-f", DECL_FIXTURE],
+                   "environment-manager chart does not render")
 
 appset = next((d for d in yaml.safe_load_all(rendered)
                if d and d.get("kind") == "ApplicationSet"
@@ -148,37 +131,9 @@ if appset is None:
     die(f"ApplicationSet {APPSET} not found in the rendered chart")
 
 source = ((appset["spec"].get("template") or {}).get("spec") or {}).get("source") or {}
-patches = (source.get("kustomize") or {}).get("patches") or []
-
-for p in patches:
-    target = p.get("target") or {}
-    if target.get("kind") != "ExternalSecret":
-        continue
-    name = target.get("name")
-    if name not in secrets:
-        print(f"BAD\t{name}\tApplicationSet patches an ExternalSecret the spoke-catalog does not render")
-        continue
-    try:
-        ops = yaml.safe_load(p.get("patch") or "") or []
-    except yaml.YAMLError as exc:
-        print(f"BAD\t{name}\tpatch is not parseable YAML: {exc}")
-        continue
-    for op in ops:
-        if not isinstance(op, dict) or op.get("op") != "replace":
-            continue
-        path = str(op.get("path", ""))
-        if not (path.startswith("/spec/data/") and path.endswith("/remoteRef/key")):
-            continue
-        try:
-            idx = int(path.split("/")[3])
-        except (IndexError, ValueError):
-            print(f"BAD\t{name}\tunparseable patch path {path!r}")
-            continue
-        if idx >= len(secrets[name]):
-            print(f"BAD\t{name}\tpatch targets /spec/data/{idx} but the manifest has "
-                  f"{len(secrets[name])} entr(ies) — index drift")
-            continue
-        secrets[name][idx] = str(op.get("value", "")).replace("{{.name}}", CELL)
+helm_vals = yaml.safe_load((source.get("helm") or {}).get("values") or "") or {}
+if (helm_vals.get("platform-spoke-catalog") or {}).get("spokeName") != "{{.name}}":
+    die("platform-spoke-catalog does not forward spokeName: '{{.name}}' to the packaged chart")
 
 # ── 3. every resolved key must land inside the cell prefix ───────────────────
 clean = True
