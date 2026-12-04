@@ -24,6 +24,6 @@ resources:
 # CI-MAINTAINED, and written twice already (bef7af02, 4316f4c3). Do not
 # hand-edit; if the digest is wrong, the workflow is wrong.
 images:
-- digest: sha256:3e26edd40f641f9af8495a3a099d29a554faf2f909272b519f1b4489b7d49108
+- digest: sha256:64b4493159c104278f77542baf7616d78664cba4b8b51c1289f14c40c51113bb
   name: ephemeral-vm-provisioner
   newName: ghcr.io/kamarkat/kamarkat/ephemeral-vm-provisioner
