@@ -176,10 +176,16 @@ def main() -> int:
     # Application enabled a component the distribution does not carry, rendered
     # nothing, and reported healthy. platform-redis is built for hetzner only.
     provider_charts = {}
+    name_set = set(names)
     for name in names:
         for provider in ("hetzner", "hybrid", "local"):
             if name.endswith("-" + provider):
-                provider_charts[name] = (name[: -(len(provider) + 1)], provider)
+                base = name[: -(len(provider) + 1)]
+                # Only treat `<component>-<provider>` as a provider variant when there is
+                # no standalone `<component>` (e.g. ingress-config vs ingress-config-local
+                # are distinct components selected by distinct appNames).
+                if base not in name_set:
+                    provider_charts[name] = (base, provider)
 
     chart = os.path.join(out, "platform")
     shutil.rmtree(chart, ignore_errors=True)

@@ -98,6 +98,9 @@ package_path() {
 # supplies it, and one that does not is refused upstream by the hubDomain helper.
 global:
   hubDomain: ""
+  dns:
+    ownerId: "probe"
+    provider: "hetzner"
 VALS
         fi
     fi
