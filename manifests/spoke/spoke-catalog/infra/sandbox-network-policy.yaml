@@ -159,8 +159,6 @@ spec:
     - toEndpoints:
         - matchLabels:
             k8s:app: sdk
-        - matchLabels:
-            k8s:app: waypoint-sdk
       toPorts:
         - ports:
             - port: "3000"

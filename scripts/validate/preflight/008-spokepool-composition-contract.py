@@ -43,6 +43,7 @@ TEMPLATES = Path("manifests/tenants/gitops-template/templates/workload-cluster/i
 REGISTRY = Path("operators/hub-operator/config/manager/provider-registry.yaml")
 CHART_VALUES = Path("manifests/argocd/environment-manager/values.yaml")
 RULE_SOURCE = Path("internal/kakt-cli/tenant/render_box.go")
+CONSTANTS_SOURCE = Path("internal/kakt-cli/constants/providers.go")
 OPERATOR_MAIN = Path("operators/hub-operator/cmd/main.go")
 OPERATOR_CONFIG = Path("operators/hub-operator/config/default")
 PROVIDER_CELL = "manifests/providers"
@@ -300,7 +301,31 @@ def main():
         bad(f"could not read developmentOnlyProviders from {RULE_SOURCE}, so which "
             f"provider a box may declare cannot be established here")
         return
-    premises_bound = set(re.findall(r'"([^"]+)":\s*true', m.group(1)))
+    const_map = dict(re.findall(r'(\w+)\s*=\s*"([^"]+)"', CONSTANTS_SOURCE.read_text()))
+    premises_bound = set()
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    for entry in body.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        k, _, v = entry.partition(":")
+        k, v = k.strip(), v.strip()
+        if v != "true":
+            continue
+        lit = re.fullmatch(r'"([^"]+)"', k)
+        ref = re.fullmatch(r'constants\.(\w+)', k)
+        if lit:
+            premises_bound.add(lit.group(1))
+        elif ref and ref.group(1) in const_map:
+            premises_bound.add(const_map[ref.group(1)])
+        else:
+            bad(f"could not resolve provider key {k!r} in developmentOnlyProviders "
+                f"in {RULE_SOURCE} against {CONSTANTS_SOURCE}")
+            return
+    if not premises_bound:
+        bad(f"developmentOnlyProviders in {RULE_SOURCE} resolved to an empty set, "
+            f"so premises-bound providers cannot be checked")
+        return
 
     for box in sorted(supported):
         if box not in cells:
