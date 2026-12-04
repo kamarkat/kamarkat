@@ -1216,6 +1216,10 @@ func (o *Orchestrator) checkPlacementCapacityRequested() error {
 	if wr, ok := o.Provider.(interface{ PlannedWorkerReplicas() int }); ok && wr.PlannedWorkerReplicas() > 0 {
 		return nil
 	}
+	// Single-node local parity untaints its control plane and labels it as a worker.
+	if sc, ok := o.Provider.(interface{ SingleNodeSchedulable() bool }); ok && sc.SingleNodeSchedulable() {
+		return nil
+	}
 	return fmt.Errorf(
 		"this box would have no worker capacity: %s provisions no cloud\n"+
 			"workers, and on-prem nodes were not requested.\n\n"+

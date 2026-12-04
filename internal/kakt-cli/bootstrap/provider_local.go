@@ -54,6 +54,10 @@ func NewLocalProvider(clusterName string, debug bool) *LocalProvider {
 
 func (p *LocalProvider) Name() string { return constants.ProviderLocal }
 
+// SingleNodeSchedulable reports that local parity untaints its single kind node
+// and labels it with worker capacity so platform workloads schedule directly on it.
+func (p *LocalProvider) SingleNodeSchedulable() bool { return true }
+
 func (p *LocalProvider) Capabilities() CapabilityContract {
 	return CapabilityContract{
 		Version:      "local",

@@ -208,6 +208,11 @@ func TestBootstrapRefusesABoxWithNoWorkerCapacity(t *testing.T) {
 				&HybridDriver{Driver: &HetznerDriver{}}, "c", false),
 			wantErr: true,
 		},
+		{
+			name:     "local single-node parity untaints control plane as worker capacity",
+			provider: NewLocalProvider("c", false),
+			wantErr:  false,
+		},
 	}
 
 	for _, tc := range cases {

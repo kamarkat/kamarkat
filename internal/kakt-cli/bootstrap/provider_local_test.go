@@ -16,6 +16,9 @@ func TestLocalProviderContract(t *testing.T) {
 	if p.Name() != "local" {
 		t.Fatalf("Name() = %q, want local", p.Name())
 	}
+	if !p.SingleNodeSchedulable() {
+		t.Fatal("expected SingleNodeSchedulable() = true")
+	}
 	if len(p.CAPIProviders()) != 0 {
 		t.Fatalf("expected 0 CAPI providers in Phase 1, got %v", p.CAPIProviders())
 	}

@@ -231,14 +231,14 @@ func ApplyConntrackTimeout(ctx context.Context, clusterName string) error {
 	return nil
 }
 
-// PrepareLocalNode labels the single kind node with workload-location=on-prem and
-// sandbox.kamarkat.io/runtime=sandboxed, removes the control-plane NoSchedule taint
-// so workloads schedule alongside hostNetwork ingress, and clears the default
-// StorageClass annotation from kind's built-in `standard` class so `local-path`
-// owns the default cleanly.
+// PrepareLocalNode labels the single kind node with workload-location=on-prem,
+// node-role.kubernetes.io/worker="", and sandbox.kamarkat.io/runtime=sandboxed,
+// removes the control-plane NoSchedule taint so workloads schedule alongside
+// hostNetwork ingress, and clears the default StorageClass annotation from
+// kind's built-in `standard` class so `local-path` owns the default cleanly.
 func PrepareLocalNode(ctx context.Context, kubeconfigPath string) error {
 	for _, args := range [][]string{
-		{"label", "nodes", "--all", "workload-location=on-prem", "sandbox.kamarkat.io/runtime=sandboxed", "--overwrite"},
+		{"label", "nodes", "--all", "workload-location=on-prem", "node-role.kubernetes.io/worker=", "sandbox.kamarkat.io/runtime=sandboxed", "--overwrite"},
 		{"taint", "nodes", "--all", "node-role.kubernetes.io/control-plane:NoSchedule-"},
 	} {
 		cmd := exec.CommandContext(ctx, "kubectl", append([]string{"--kubeconfig", kubeconfigPath}, args...)...)
