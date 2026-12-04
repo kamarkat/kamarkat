@@ -7,8 +7,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/state"
 )
+
+func hasInfraProvider(providers []capi.CAPIProvider) bool {
+	for _, p := range providers {
+		if p.Kind == "InfrastructureProvider" {
+			return true
+		}
+	}
+	return false
+}
 
 // recordInfrastructureName writes the management cluster's HetznerCluster name
 // into the box's own record (.state/<cluster>.json, metadata.infrastructureName).
@@ -23,8 +33,8 @@ func (o *Orchestrator) recordInfrastructureName(ctx context.Context, stateMgr *s
 	if bs.Metadata[state.MetadataInfrastructureName] != "" {
 		return nil
 	}
-	if o.Provider != nil && len(o.Provider.CAPIProviders()) == 0 {
-		return nil // no CAPI infrastructure installed (e.g. local parity mode)
+	if o.Provider != nil && !hasInfraProvider(o.Provider.CAPIProviders()) {
+		return nil // no CAPI infrastructure installed (e.g. local parity core-only CAPI)
 	}
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

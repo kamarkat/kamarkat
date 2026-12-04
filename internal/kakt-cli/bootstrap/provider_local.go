@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/preflight"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
 	"github.com/kamarkat/kamarkat/internal/platform"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
@@ -137,7 +139,7 @@ func BuildLocalCiliumManifest(apiHost, apiPort string) (string, error) {
 		return "", fmt.Errorf("read local Cilium addon template: %w", err)
 	}
 	// Single-node kind cluster cannot schedule two cilium-operator hostPort pods.
-	scaledCilium := cluster.ScaleCiliumOperator(string(ciliumRaw), 1)
+	scaledCilium := useRecreateStrategyForCiliumOperator(cluster.ScaleCiliumOperator(string(ciliumRaw), 1))
 
 	cfgRaw, err := platform.ReadFile(localCiliumConfigPath)
 	if err != nil {
@@ -161,6 +163,40 @@ func BuildLocalCiliumManifest(apiHost, apiPort string) (string, error) {
 
 	combined := string(gatewayCRDs) + "\n---\n" + scaledCilium + "\n---\n" + string(cfgOut)
 	return cluster.InjectAPIServerEndpoint(combined, apiHost, apiPort)
+}
+
+var ciliumOperatorStrategyRe = regexp.MustCompile(`(?m)^([ \t]*)strategy:\n[ \t]*rollingUpdate:\n(?:[ \t]*max(?:Surge|Unavailable):[^\n]*\n)+[ \t]*type:\s*RollingUpdate\n`)
+
+// useRecreateStrategyForCiliumOperator switches the single-replica
+// cilium-operator Deployment from RollingUpdate to Recreate on local kind
+// clusters. Without Recreate, `kubectl rollout restart deployment/cilium-operator`
+// hangs forever on 1 node because hostPort 9963 prevents scheduling a surge pod
+// while the running pod holds the port.
+func useRecreateStrategyForCiliumOperator(manifest string) string {
+	idx := strings.Index(manifest, "name: cilium-operator")
+	for idx >= 0 {
+		lookback := idx - 512
+		if lookback < 0 {
+			lookback = 0
+		}
+		if strings.Contains(manifest[lookback:idx], "kind: Deployment") {
+			break
+		}
+		next := strings.Index(manifest[idx+1:], "name: cilium-operator")
+		if next < 0 {
+			return manifest
+		}
+		idx = idx + 1 + next
+	}
+	if idx < 0 {
+		return manifest
+	}
+	end := idx + 3000
+	if end > len(manifest) {
+		end = len(manifest)
+	}
+	window := ciliumOperatorStrategyRe.ReplaceAllString(manifest[idx:end], "${1}strategy:\n${1}  type: Recreate\n")
+	return manifest[:idx] + window + manifest[end:]
 }
 
 // ResolveLocalAPIServerEndpoint determines the internal IP and port of the kind
@@ -209,8 +245,16 @@ func (p *LocalProvider) applyLocalStorageAndRuntime(ctx context.Context, kubecon
 	return nil
 }
 
-// CAPIProviders returns nil in Phase 1 (no CAPI controllers on the local hub).
-func (p *LocalProvider) CAPIProviders() []capi.CAPIProvider { return nil }
+// CAPIProviders returns the core CAPI, kubeadm bootstrap, and kubeadm
+// control-plane providers with the same pinned versions as cloud hubs
+// (no infrastructure provider until Phase 3 adds CAPD).
+func (p *LocalProvider) CAPIProviders() []capi.CAPIProvider {
+	return []capi.CAPIProvider{
+		{Kind: "CoreProvider", Name: "cluster-api", Version: versions.CAPIVersion, Manifest: "core/capi-operator/providers/core-provider.yaml"},
+		{Kind: "BootstrapProvider", Name: "kubeadm", Version: versions.KubeadmBootstrapProviderVersion, Manifest: "core/capi-operator/providers/bootstrap-provider-kubeadm.yaml"},
+		{Kind: "ControlPlaneProvider", Name: "kubeadm", Version: versions.KubeadmControlPlaneProviderVersion, Manifest: "core/capi-operator/providers/controlplane-provider-kubeadm.yaml"},
+	}
+}
 
 func (p *LocalProvider) OnCAPIInit(_ context.Context, _, _, _ string) error { return nil }
 

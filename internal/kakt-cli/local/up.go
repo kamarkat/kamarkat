@@ -6,12 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/binaries"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
 	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 )
 
@@ -20,10 +22,17 @@ type UpOptions struct {
 	Name          string
 	Profile       string
 	GitopsDir     string
+	PlatformDir   string
 	BundleVersion string
 	PrepareDay0   func(ctx context.Context, clusterName, kubeconfigPath string) error
 	RunBootstrap  func(ctx context.Context, st *InstanceState, env []string) error
 	SelfBinary    string
+}
+
+// LocalBundleRegistry returns the cluster-local Service OCI registry address
+// (no scheme) where the local instance's packaged bundle charts are stored.
+func LocalBundleRegistry(instanceName string) string {
+	return fmt.Sprintf("%s:%d/charts", LocalRegistryServiceHost(), LocalRegistryServicePort)
 }
 
 // LogicalEscrowURL returns the host-independent logical escrow URL for instance name.
@@ -122,8 +131,22 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		return nil, err
 	}
 	bundleVer := strings.TrimSpace(opts.BundleVersion)
+	if bundleVer == versions.DevelopmentBundle {
+		return nil, fmt.Errorf("raw-Git %q mode is retired; omit --bundle-version to package the working tree into the local OCI registry", versions.DevelopmentBundle)
+	}
+	platformDir := ""
+	needsLocalPackage := false
 	if bundleVer == "" {
-		bundleVer = "development"
+		var rerr error
+		platformDir, rerr = resolvePlatformDir(opts.PlatformDir)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bundleVer, rerr = ComputeDevBundleVersion(ctx, platformDir)
+		if rerr != nil {
+			return nil, rerr
+		}
+		needsLocalPackage = true
 	}
 	desired := ConfigInput{
 		BundleVersion:  bundleVer,
@@ -192,9 +215,30 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		return nil, err
 	}
 
-	fmt.Printf("[local] Ensuring local registry on localhost:%d...\n", st.Ports.Registry)
-	if err := EnsureRegistry(ctx, tools.Kind, st.ClusterName, st.Name, st.Ports.Registry, st.KubeconfigPath); err != nil {
+	fmt.Printf("[local] Ensuring local TLS registry on localhost:%d...\n", st.Ports.Registry)
+	tlsFiles, err := EnsureRegistry(ctx, tools.Kind, st.ClusterName, instanceDir, st.Name, st.Ports.Registry, st.KubeconfigPath)
+	if err != nil {
 		return nil, err
+	}
+	if needsLocalPackage {
+		fmt.Printf("[local] Packaging working tree as %s and pushing to localhost:%d...\n", bundleVer, st.Ports.Registry)
+		digests, perr := PackageAndPushLocalBundle(ctx, platformDir, bundleVer, st.Ports.Registry, tlsFiles.CACertPath)
+		if perr != nil {
+			return nil, perr
+		}
+		st.BundleRegistry = LocalBundleRegistry(st.Name)
+		st.ChartDigests = digests
+		if err := SaveState(instanceDir, st); err != nil {
+			return nil, err
+		}
+	} else if st.BundleRegistry == "" {
+		st.BundleRegistry = "ghcr.io/kamarkat/charts"
+	}
+	if err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", st.KubeconfigPath,
+		"-n", "platform-ops", "get", "deployment", "argocd-server").Run(); err == nil {
+		if err := EnsureArgoCDRegistryTrust(ctx, st.KubeconfigPath, LocalRegistryServiceHost(), tlsFiles.CACertPEM); err != nil {
+			return nil, err
+		}
 	}
 
 	fmt.Printf("[local] Ensuring Gitea repository host on 127.0.0.1:%d...\n", st.Ports.Gitea)
@@ -209,6 +253,11 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	st.GiteaToken = giteaEp.APIToken
 	st.S3Endpoint = fmt.Sprintf("http://127.0.0.1:%d", st.Ports.SeaweedS3NodePort)
 	if err := SaveState(instanceDir, st); err != nil {
+		return nil, err
+	}
+
+	fmt.Println("[local] Reconciling selectorless Services & EndpointSlices for registry and Gitea...")
+	if err := ReconcileLocalExternalServices(ctx, st.KubeconfigPath, st.Name); err != nil {
 		return nil, err
 	}
 
@@ -244,6 +293,9 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		}
 	}
 	if err := syncBoxMetadataToState(instanceDir, st); err != nil {
+		return nil, err
+	}
+	if err := EnsureLocalCustody(ctx, st.EscrowDir, st.Name, st.KubeconfigPath); err != nil {
 		return nil, err
 	}
 	env = BuildInstanceEnv(st)
@@ -282,6 +334,19 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 			"--out", st.GitopsDir,
 			"--no-prompt",
 			"--no-browser",
+		}
+		if st.BundleRegistry != "" {
+			args = append(args, "--bundle-registry", st.BundleRegistry)
+		}
+		if len(st.ChartDigests) > 0 {
+			keys := make([]string, 0, len(st.ChartDigests))
+			for k := range st.ChartDigests {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				args = append(args, "--chart-digest", fmt.Sprintf("%s=%s", k, st.ChartDigests[k]))
+			}
 		}
 		if err := runKaktSubcommand(ctx, kaktBin, "", env, args...); err != nil {
 			return fmt.Errorf("box init: %w", err)
@@ -386,6 +451,10 @@ func BuildInstanceEnv(st *InstanceState) []string {
 		"GRAFANA_IRM_ALERTMANAGER_URL": "http://127.0.0.1:0/alertmanager",
 		"GRAFANA_IRM_HEARTBEAT_URL":    "http://127.0.0.1:0/heartbeat",
 		"IDENTITY_PROVIDER_SMTP_URL":   "smtp://127.0.0.1:25",
+	}
+	if dir, err := InstanceDir(st.Name); err == nil {
+		overrides["KAKT_LOCAL_REGISTRY_CA"] = filepath.Join(RegistryCADir(dir), "ca.crt")
+		overrides["KAKT_LOCAL_REGISTRY_HOST"] = LocalRegistryServiceHost()
 	}
 	var env []string
 	for _, entry := range os.Environ() {

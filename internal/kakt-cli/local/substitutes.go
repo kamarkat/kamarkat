@@ -44,13 +44,29 @@ func GiteaContainerName(instanceName string) string {
 	return "kakt-local-gitea-" + instanceName
 }
 
-// EnsureRegistry starts or reuses the per-instance Docker registry on the `kind` network
-// and configures containerd inside the kind nodes to pull from it.
-func EnsureRegistry(ctx context.Context, kindBin, clusterName, instanceName string, hostPort int, kubeconfigPath string) error {
+// EnsureRegistry starts or reuses the per-instance TLS Docker registry on the
+// `kind` network and configures containerd inside the kind nodes to trust its CA.
+func EnsureRegistry(ctx context.Context, kindBin, clusterName, instanceDir, instanceName string, hostPort int, kubeconfigPath string) (*RegistryTLS, error) {
+	tlsFiles, err := EnsureRegistryTLS(instanceDir, instanceName)
+	if err != nil {
+		return nil, err
+	}
 	name := RegistryContainerName(instanceName)
 	running, exists, err := inspectDockerContainer(ctx, name)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if exists && !registryContainerUsesTLS(ctx, name, tlsFiles.Dir) {
+		if out, rerr := exec.CommandContext(ctx, "docker", "rm", "-f", name).CombinedOutput(); rerr != nil {
+			return nil, fmt.Errorf("remove non-TLS registry container %s: %w\n%s", name, rerr, strings.TrimSpace(string(out)))
+		}
+		exists = false
+		running = false
+	} else if exists && running {
+		// Reload leaf cert in case EnsureRegistryTLS rotated or expanded SANs.
+		if out, rerr := exec.CommandContext(ctx, "docker", "restart", name).CombinedOutput(); rerr != nil {
+			return nil, fmt.Errorf("restart local registry %s: %w\n%s", name, rerr, strings.TrimSpace(string(out)))
+		}
 	}
 	if !exists {
 		args := []string{
@@ -58,20 +74,40 @@ func EnsureRegistry(ctx context.Context, kindBin, clusterName, instanceName stri
 			"--name", name,
 			"--network", "kind",
 			"-p", fmt.Sprintf("127.0.0.1:%d:5000", hostPort),
+			"-v", fmt.Sprintf("%s:/certs:ro", tlsFiles.Dir),
+			"-e", "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/server.crt",
+			"-e", "REGISTRY_HTTP_TLS_KEY=/certs/server.key",
 			PinnedRegistryImage,
 		}
 		if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("start local registry %s: %w\n%s", name, err, strings.TrimSpace(string(out)))
+			return nil, fmt.Errorf("start local registry %s: %w\n%s", name, err, strings.TrimSpace(string(out)))
 		}
 	} else if !running {
 		if out, err := exec.CommandContext(ctx, "docker", "start", name).CombinedOutput(); err != nil {
-			return fmt.Errorf("restart local registry %s: %w\n%s", name, err, strings.TrimSpace(string(out)))
+			return nil, fmt.Errorf("restart local registry %s: %w\n%s", name, err, strings.TrimSpace(string(out)))
 		}
 	}
 	if err := ensureConnectedToKindNetwork(ctx, name); err != nil {
-		return err
+		return nil, err
 	}
-	return ConfigureRegistryOnNodes(ctx, kindBin, clusterName, kubeconfigPath, name, hostPort)
+	if err := waitHTTPSReady(ctx, fmt.Sprintf("https://127.0.0.1:%d/v2/", hostPort), tlsFiles.CACertPath, 30*time.Second); err != nil {
+		return nil, fmt.Errorf("wait for local registry TLS readiness: %w", err)
+	}
+	if err := ConfigureRegistryOnNodes(ctx, kindBin, clusterName, kubeconfigPath, name, hostPort, tlsFiles.CACertPEM); err != nil {
+		return nil, err
+	}
+	return tlsFiles, nil
+}
+
+func registryContainerUsesTLS(ctx context.Context, name, caDir string) bool {
+	out, err := exec.CommandContext(ctx, "docker", "inspect", name, "-f", "{{json .Config.Env}}|{{json .Mounts}}").Output()
+	if err != nil {
+		return false
+	}
+	s := string(out)
+	return strings.Contains(s, "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/server.crt") &&
+		strings.Contains(s, "REGISTRY_HTTP_TLS_KEY=/certs/server.key") &&
+		strings.Contains(s, filepath.Clean(caDir))
 }
 
 // GiteaEndpoint holds the host and in-cluster URLs and credentials for an instance Gitea server.
@@ -96,7 +132,7 @@ func EnsureGitea(ctx context.Context, instanceName, dataDir string, hostPort int
 	}
 	name := GiteaContainerName(instanceName)
 	hostURL := fmt.Sprintf("http://127.0.0.1:%d", hostPort)
-	clusterURL := fmt.Sprintf("http://%s:3000", name)
+	clusterURL := LocalGiteaClusterURL()
 
 	giteaData := filepath.Join(dataDir, "gitea")
 	if err := os.MkdirAll(giteaData, 0o700); err != nil {
@@ -542,14 +578,28 @@ func waitHTTPReady(ctx context.Context, url string, timeout time.Duration) error
 }
 
 func waitHTTPReachable(ctx context.Context, url string, timeout time.Duration) error {
+	return waitURLStatus(ctx, &http.Client{Timeout: 3 * time.Second}, url, timeout, false)
+}
+
+func waitHTTPSReady(ctx context.Context, url, caCertPath string, timeout time.Duration) error {
+	client, err := RegistryHTTPClient(caCertPath)
+	if err != nil {
+		return err
+	}
+	return waitURLStatus(ctx, client, url, timeout, true)
+}
+
+func waitURLStatus(ctx context.Context, client *http.Client, url string, timeout time.Duration, requireOK bool) error {
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 3 * time.Second}
 	for time.Now().Before(deadline) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err == nil {
 			if resp, rerr := client.Do(req); rerr == nil {
 				resp.Body.Close()
-				if resp.StatusCode < 500 {
+				if requireOK && resp.StatusCode >= 200 && resp.StatusCode < 400 {
+					return nil
+				}
+				if !requireOK && resp.StatusCode < 500 {
 					return nil
 				}
 			}

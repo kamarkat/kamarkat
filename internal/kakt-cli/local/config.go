@@ -111,6 +111,8 @@ func RenderKindConfig(p ClusterConfigParams) (string, error) {
 	fmt.Fprintf(&b, "      service-node-port-range: %s\n", p.NodePortRange())
 	b.WriteString("- |\n")
 	b.WriteString("  kind: KubeletConfiguration\n")
+	b.WriteString("  serializeImagePulls: false\n")
+	b.WriteString("  maxParallelImagePulls: 2\n")
 	b.WriteString("  evictionHard:\n")
 	b.WriteString("    imagefs.available: \"5%\"\n")
 	b.WriteString("    nodefs.available: \"5%\"\n")

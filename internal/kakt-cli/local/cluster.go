@@ -255,22 +255,41 @@ func PrepareLocalNode(ctx context.Context, kubeconfigPath string) error {
 	return nil
 }
 
-// ConfigureRegistryOnNodes writes containerd certs.d hosts.toml on every kind
-// node and publishes the `local-registry-hosting` ConfigMap in `kube-public`.
-func ConfigureRegistryOnNodes(ctx context.Context, kindBin, clusterName, kubeconfigPath, registryContainer string, registryHostPort int) error {
+// ConfigureRegistryOnNodes writes containerd certs.d hosts.toml and the CA
+// certificate on every kind node, and publishes the `local-registry-hosting`
+// ConfigMap in `kube-public`.
+func ConfigureRegistryOnNodes(ctx context.Context, kindBin, clusterName, kubeconfigPath, registryContainer string, registryHostPort int, caCertPEM []byte) error {
 	out, err := exec.CommandContext(ctx, kindBin, "get", "nodes", "--name", clusterName).Output()
 	if err != nil {
 		return fmt.Errorf("kind get nodes %s: %w", clusterName, err)
 	}
-	hostsTOML := fmt.Sprintf("[host.\"http://%s:5000\"]\n", registryContainer)
-	dirPath := fmt.Sprintf("/etc/containerd/certs.d/localhost:%d", registryHostPort)
+	if len(caCertPEM) == 0 {
+		return fmt.Errorf("configure containerd registry: CA certificate PEM is empty")
+	}
+
+	caPathOnNode := fmt.Sprintf("/etc/containerd/certs.d/%s:5000/ca.crt", registryContainer)
+	localhostDir := fmt.Sprintf("/etc/containerd/certs.d/localhost:%d", registryHostPort)
+	clusterDir := fmt.Sprintf("/etc/containerd/certs.d/%s:5000", registryContainer)
+	localhostHosts := fmt.Sprintf("server = \"https://localhost:%d\"\n\n[host.\"https://%s:5000\"]\n  ca = %q\n", registryHostPort, registryContainer, caPathOnNode)
+	clusterHosts := fmt.Sprintf("[host.\"https://%s:5000\"]\n  ca = %q\n", registryContainer, caPathOnNode)
 
 	for _, node := range strings.Fields(string(out)) {
-		script := fmt.Sprintf("mkdir -p %s && cat > %s/hosts.toml", dirPath, dirPath)
-		cmd := exec.CommandContext(ctx, "docker", "exec", "-i", node, "sh", "-c", script)
-		cmd.Stdin = strings.NewReader(hostsTOML)
-		if cmdOut, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("configure containerd registry on %s: %w\n%s", node, err, strings.TrimSpace(string(cmdOut)))
+		writes := []struct {
+			dir     string
+			file    string
+			content []byte
+		}{
+			{clusterDir, "ca.crt", caCertPEM},
+			{clusterDir, "hosts.toml", []byte(clusterHosts)},
+			{localhostDir, "hosts.toml", []byte(localhostHosts)},
+		}
+		for _, w := range writes {
+			script := fmt.Sprintf("mkdir -p %s && cat > %s/%s", w.dir, w.dir, w.file)
+			cmd := exec.CommandContext(ctx, "docker", "exec", "-i", node, "sh", "-c", script)
+			cmd.Stdin = bytes.NewReader(w.content)
+			if cmdOut, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("configure containerd registry (%s/%s) on %s: %w\n%s", w.dir, w.file, node, err, strings.TrimSpace(string(cmdOut)))
+			}
 		}
 	}
 

@@ -3,6 +3,11 @@ package local
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +44,8 @@ func TestRenderKindConfig(t *testing.T) {
 		"/var/lib/kamarkat/escrow",
 		"hostPath: /tmp/kamarkat-local-dev1/escrow",
 		"service-node-port-range: 30000-30009",
+		"serializeImagePulls: false",
+		"maxParallelImagePulls: 2",
 		`config_path = "/etc/containerd/certs.d"`,
 		"containerPort: 80",
 		"hostPort: 18080",
@@ -169,16 +176,23 @@ func TestHubOperatorLocalOverlayOnlyOnLocal(t *testing.T) {
 		}
 	}
 
-	// Verify boundary-03 ApplicationSet picks config/local ONLY for provider=local.
+	// Verify boundary-03 ApplicationSet enables hub-operator from the staged bundle
+	// and sets global.provider cleanly across hetzner, hybrid, and local.
 	if _, err := exec.LookPath("helm"); err == nil {
-		chart := filepath.Join(repoRoot, "manifests/argocd/environment-manager")
+		stagedDir := t.TempDir()
+		bundleScript := filepath.Join(repoRoot, "scripts", "package", "bundle-chart.sh")
+		bundleCmd := exec.Command("bash", bundleScript, "0.0.0-test", stagedDir)
+		bundleCmd.Dir = repoRoot
+		if out, err := bundleCmd.CombinedOutput(); err != nil {
+			t.Fatalf("bundle-chart.sh: %v\n%s", err, out)
+		}
+		chart := filepath.Join(stagedDir, "platform-bundle")
 		for _, tc := range []struct {
 			provider string
-			wantPath string
 		}{
-			{"hetzner", "operators/hub-operator/config/default"},
-			{"hybrid", "operators/hub-operator/config/default"},
-			{"local", "operators/hub-operator/config/local"},
+			{"hetzner"},
+			{"hybrid"},
+			{"local"},
 		} {
 			out, err := exec.Command("helm", "template", "test", chart,
 				"--set", "provider="+tc.provider,
@@ -187,13 +201,18 @@ func TestHubOperatorLocalOverlayOnlyOnLocal(t *testing.T) {
 				"--set", "instanceRepoURL=https://github.com/acme/repo",
 				"--set", "domain=localtest.me",
 				"--set", "publicTlsIssuer=mkcert-ca",
+				"--set", "bundleVersion=0.0.0-test",
 				"--show-only", "templates/03-platform-services-appset.yaml",
 			).CombinedOutput()
 			if err != nil {
 				t.Fatalf("helm template (%s): %v\n%s", tc.provider, err, out)
 			}
-			if !strings.Contains(string(out), tc.wantPath) {
-				t.Errorf("provider=%s missing path %q in 03-platform-services-appset", tc.provider, tc.wantPath)
+			s := string(out)
+			if !strings.Contains(s, "hub-operator:") {
+				t.Errorf("provider=%s: expected hub-operator enabled in 03-platform-services-appset:\n%s", tc.provider, s)
+			}
+			if !strings.Contains(s, "provider: \""+tc.provider+"\"") {
+				t.Errorf("provider=%s: expected global.provider=%q in 03-platform-services-appset:\n%s", tc.provider, tc.provider, s)
 			}
 		}
 	}
@@ -245,5 +264,214 @@ func TestEnsureRegistryClustersPushed(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "registry/clusters/c1/values.yaml") {
 		t.Fatalf("expected cluster file in remote main, got:\n%s", out)
+	}
+}
+
+func TestEnsureRegistryTLS(t *testing.T) {
+	dir := t.TempDir()
+	res, err := EnsureRegistryTLS(dir, "default")
+	if err != nil {
+		t.Fatalf("EnsureRegistryTLS: %v", err)
+	}
+	// Second call must reuse the same CA and cert untouched.
+	res2, err := EnsureRegistryTLS(dir, "default")
+	if err != nil {
+		t.Fatalf("second EnsureRegistryTLS: %v", err)
+	}
+	if string(res.CACertPEM) != string(res2.CACertPEM) {
+		t.Fatalf("expected CA cert to be reused on second EnsureRegistryTLS call")
+	}
+
+	srvPEM, err := os.ReadFile(res.ServerCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(srvPEM)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(res.CACertPEM) {
+		t.Fatal("failed to parse CA cert")
+	}
+	for _, host := range []string{
+		"kakt-local-registry-default",
+		LocalRegistryServiceHost(),
+		LocalRegistryServiceShortHost(),
+		LocalRegistryServiceName,
+		"localhost",
+		"127.0.0.1",
+	} {
+		if _, err := cert.Verify(x509.VerifyOptions{Roots: pool, DNSName: host}); err != nil {
+			t.Errorf("server cert did not verify for %q: %v", host, err)
+		}
+	}
+
+	pair, err := tls.LoadX509KeyPair(res.ServerCertPath, res.ServerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Unconfigured client must reject the self-signed per-instance CA.
+	if _, err := http.Get(srv.URL); err == nil {
+		t.Fatal("expected default HTTP client to reject untrusted CA")
+	}
+
+	client, err := RegistryHTTPClient(res.CACertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("RegistryHTTPClient GET failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestComputeDevBundleVersion(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init")
+	if err := os.MkdirAll(filepath.Join(dir, "manifests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifests", "a.yaml"), []byte("x: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "manifests/a.yaml")
+	run("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+	cleanVer, err := ComputeDevBundleVersion(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ComputeDevBundleVersion clean: %v", err)
+	}
+	if !strings.HasPrefix(cleanVer, "0.0.0-dev.") || strings.HasSuffix(cleanVer, ".dirty") {
+		t.Fatalf("unexpected clean version %q", cleanVer)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "manifests", "a.yaml"), []byte("x: 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyVer1, err := ComputeDevBundleVersion(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ComputeDevBundleVersion dirty1: %v", err)
+	}
+	wantPrefix := cleanVer + ".dirty."
+	if !strings.HasPrefix(dirtyVer1, wantPrefix) || len(dirtyVer1) != len(wantPrefix)+8 {
+		t.Fatalf("dirty1 version = %q, want prefix %q + 8 hex chars", dirtyVer1, wantPrefix)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "manifests", "a.yaml"), []byte("x: 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyVer2, err := ComputeDevBundleVersion(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ComputeDevBundleVersion dirty2: %v", err)
+	}
+	if dirtyVer2 == dirtyVer1 {
+		t.Fatalf("distinct dirty contents produced identical version %q", dirtyVer2)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "manifests", "new.yaml"), []byte("y: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyVer3, err := ComputeDevBundleVersion(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ComputeDevBundleVersion dirty3: %v", err)
+	}
+	if dirtyVer3 == dirtyVer2 {
+		t.Fatalf("adding untracked file did not change dirty version %q", dirtyVer3)
+	}
+}
+
+func TestBuildExternalServiceBridgeManifests(t *testing.T) {
+	if _, err := BuildExternalServiceBridgeManifests("", "172.18.0.6"); err == nil {
+		t.Fatal("expected error for empty registry IP")
+	}
+	if _, err := BuildExternalServiceBridgeManifests("172.18.0.5", ""); err == nil {
+		t.Fatal("expected error for empty gitea IP")
+	}
+
+	yml, err := BuildExternalServiceBridgeManifests("172.18.0.5", "172.18.0.6")
+	if err != nil {
+		t.Fatalf("BuildExternalServiceBridgeManifests: %v", err)
+	}
+	for _, want := range []string{
+		"name: kakt-local-registry",
+		"name: kakt-local-gitea",
+		"namespace: platform-local-infra",
+		"kind: EndpointSlice",
+		"kubernetes.io/service-name: kakt-local-registry",
+		"kubernetes.io/service-name: kakt-local-gitea",
+		"172.18.0.5",
+		"172.18.0.6",
+		"port: 5000",
+		"port: 3000",
+	} {
+		if !strings.Contains(yml, want) {
+			t.Errorf("service bridge manifests missing %q\n%s", want, yml)
+		}
+	}
+	if strings.Contains(yml, "selector:") {
+		t.Errorf("selectorless Services must not emit selector:\n%s", yml)
+	}
+}
+
+func TestEnsureLocalCustody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/nodes" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"cp"},"spec":{"providerID":"kind://docker/test/cp"}}]}`))
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	kc := filepath.Join(tmp, "kubeconfig")
+	cfg := "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: " + srv.URL +
+		"\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\ncurrent-context: test\nusers:\n- name: test\n  user:\n    token: dummy\n"
+	if err := os.WriteFile(kc, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	escrowDir := filepath.Join(tmp, "escrow")
+	ctx := context.Background()
+	if err := EnsureLocalCustody(ctx, escrowDir, "default", kc); err != nil {
+		t.Fatalf("EnsureLocalCustody first run: %v", err)
+	}
+	// Idempotent second run must reuse custody artifacts cleanly.
+	if err := EnsureLocalCustody(ctx, escrowDir, "default", kc); err != nil {
+		t.Fatalf("EnsureLocalCustody second run: %v", err)
+	}
+
+	for _, rel := range []string{
+		filepath.Join("custody", "openbao", "pki-root"),
+		filepath.Join("custody", "openbao", "openbao-recovery-pgp-private"),
+		filepath.Join("default", "openbao", "pki-root-certificate"),
+		filepath.Join("default", "openbao", "openbao-recovery-pgp-public"),
+		filepath.Join("default", "openbao", "custody-project-id"),
+	} {
+		data, err := os.ReadFile(filepath.Join(escrowDir, rel))
+		if err != nil || len(bytes.TrimSpace(data)) == 0 {
+			t.Errorf("expected non-empty custody artifact %s (err=%v)", rel, err)
+		}
 	}
 }

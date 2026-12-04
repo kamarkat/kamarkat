@@ -56,11 +56,13 @@ func (c ConfigInput) CanonicalHash() string {
 // InstanceState persists per-instance paths, allocated ports, and substitute
 // coordinates under `~/.kamarkat/local/<name>/state.json`.
 type InstanceState struct {
-	Name            string        `json:"name"`
-	ClusterName     string        `json:"clusterName"`
-	Profile         string        `json:"profile"`
-	BundleVersion   string        `json:"bundleVersion"`
-	ConfigHash      string        `json:"configHash"`
+	Name            string            `json:"name"`
+	ClusterName     string            `json:"clusterName"`
+	Profile         string            `json:"profile"`
+	BundleVersion   string            `json:"bundleVersion"`
+	BundleRegistry  string            `json:"bundleRegistry,omitempty"`
+	ChartDigests    map[string]string `json:"chartDigests,omitempty"`
+	ConfigHash      string            `json:"configHash"`
 	BoxID           string        `json:"boxId,omitempty"`
 	MgmtClusterName string        `json:"mgmtClusterName,omitempty"`
 	GitopsDir       string        `json:"gitopsDir"`

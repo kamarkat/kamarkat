@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -39,6 +38,7 @@ func newLocalUpCmd() *cobra.Command {
 		name          string
 		profile       string
 		gitopsDir     string
+		platformDir   string
 		bundleVersion string
 		infraOnly     bool
 	)
@@ -50,13 +50,11 @@ func newLocalUpCmd() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			self, _ := os.Executable()
-			if strings.TrimSpace(bundleVersion) == "" {
-				bundleVersion = defaultBundleVersion()
-			}
 			opts := local.UpOptions{
 				Name:          name,
 				Profile:       profile,
 				GitopsDir:     gitopsDir,
+				PlatformDir:   platformDir,
 				BundleVersion: bundleVersion,
 				SelfBinary:    self,
 				PrepareDay0: func(ctx context.Context, clusterName, kubeconfigPath string) error {
@@ -89,7 +87,8 @@ func newLocalUpCmd() *cobra.Command {
 	f.StringVar(&name, "name", "default", "local instance name (isolates cluster, ports, state, escrow)")
 	f.StringVar(&profile, "profile", local.ProfileMinimal, "component profile: minimal or full")
 	f.StringVar(&gitopsDir, "gitops-dir", "", "reuse an existing local provider box GitOps checkout")
-	f.StringVar(&bundleVersion, "bundle-version", "", "platform bundle version (defaults to CLI build version)")
+	f.StringVar(&platformDir, "platform-dir", "", "platform checkout to package (defaults to working directory ancestor)")
+	f.StringVar(&bundleVersion, "bundle-version", "", "platform bundle version (default packages the working tree as 0.0.0-dev.<sha>[.dirty])")
 	f.BoolVar(&infraOnly, "infra-only", false, "provision kind, Cilium, Gitea, registry, SeaweedFS and box repo without running bootstrap")
 	return cmd
 }

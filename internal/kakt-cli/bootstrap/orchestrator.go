@@ -20,6 +20,7 @@ import (
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/components"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/health"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/openbao"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/preflight"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/state"
@@ -599,6 +600,11 @@ func (o *Orchestrator) runFresh(ctx context.Context, stateMgr *state.StateManage
 	if err := o.runPhase(ctx, stateMgr, bs, state.PhasePKISigned, "pki-signed",
 		"Waiting for the administrator to sign the issuing intermediate...",
 		func() error {
+			if o.providerName() == constants.ProviderLocal {
+				if err := local.SignLocalIntermediateForCluster(ctx, mgmtKubeconfig, o.ClusterName); err != nil {
+					return fmt.Errorf("sign local issuing intermediate: %w", err)
+				}
+			}
 			ci := &components.Installer{Kubeconfig: mgmtKubeconfig, OverlayDir: HubOverlayDir, GitopsDir: o.GitopsDir, ClusterName: o.ClusterName}
 			if err := ci.WaitIntermediateSigned(ctx, signingWait()); err != nil {
 				return err
@@ -1589,12 +1595,6 @@ func (o *Orchestrator) installCAPI(ctx context.Context, kubeconfig, contextName 
 		Providers:  o.Provider.CAPIProviders(),
 		Debug:      o.Debug,
 	}
-	if o.providerName() == constants.ProviderLocal {
-		if err := capiInstaller.EnsureCertManager(ctx); err != nil {
-			return fmt.Errorf("failed to ensure cert-manager: %w", err)
-		}
-		return o.Provider.OnCAPIInit(ctx, kubeconfig, contextName, constants.NamespaceCAPI)
-	}
 	if err := capiInstaller.Install(ctx); err != nil {
 		return fmt.Errorf("failed to install CAPI operator: %w", err)
 	}
@@ -1634,6 +1634,16 @@ func (o *Orchestrator) installArgoCDAndSeed(ctx context.Context, kubeconfig stri
 		return fmt.Errorf("failed to install ArgoCD: %w", err)
 	}
 	fmt.Println("[argocd-install] ✓ ArgoCD installed on hub")
+
+	if o.providerName() == constants.ProviderLocal {
+		if err := local.ReconcileExternalServicesForCluster(ctx, kubeconfig, o.ClusterName); err != nil {
+			return fmt.Errorf("reconcile local registry/Gitea service endpoints: %w", err)
+		}
+		if err := local.TrustLocalRegistryForCluster(ctx, kubeconfig, o.ClusterName); err != nil {
+			return fmt.Errorf("configure ArgoCD local registry TLS trust: %w", err)
+		}
+		fmt.Println("[argocd-install] ✓ ArgoCD trusts local OCI registry CA via cluster Service")
+	}
 
 	// ADR-055: establish the seed (boundary AppProjects + the Application that
 	// owns all boundary content) and open boundary 01. In sequenced mode the
@@ -2307,6 +2317,9 @@ func (o *Orchestrator) publicTlsIssuerFor() (string, error) {
 // CAPI labels every infrastructure object with the cluster it belongs to, so the
 // question has an exact answer and there is no reason to guess at one.
 func (o *Orchestrator) hubIngressAddress(ctx context.Context, kubeconfig string) string {
+	if o.providerName() == constants.ProviderLocal {
+		return "127.0.0.1"
+	}
 	out, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig,
 		"get", "hetznercluster", "-n", constants.NamespaceCAPI,
 		"-l", "cluster.x-k8s.io/cluster-name="+o.ClusterName,
