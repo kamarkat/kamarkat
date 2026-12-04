@@ -856,8 +856,12 @@ step1_bootstrap_hub() {
     # it ran -- on the released path only, because that is the only path that
     # reaches this line without a developer watching.
     local gating_flag="--gating=${GATING}"
+    local effective_gitops="${GITOPS_DIR:-}"
+    if [[ -z "$effective_gitops" && "$ZERO_OPS_DIR" != "$PLATFORM_DIR" ]]; then
+        effective_gitops="$ZERO_OPS_DIR"
+    fi
     local gitops_flag=""
-    [[ -n "$GITOPS_DIR" ]] && gitops_flag="--gitops-dir=${GITOPS_DIR}"
+    [[ -n "$effective_gitops" ]] && gitops_flag="--gitops-dir=${effective_gitops}"
     local topo_flag=""
     # Hybrid passes an explicit empty topology so the Go CLI default of "single"
     # is not sent. Nothing branches on the value any more -- it modified the
@@ -884,7 +888,7 @@ step1_bootstrap_hub() {
             hybrid_flags="$hybrid_flags --tailnet-name=$TAILNET_NAME"
         fi
         log "Running: $KAKT_BINARY bootstrap-mgmt --name=${CLUSTER_NAME} --provider=hybrid --region=${REGION} $topo_flag $gating_flag $hybrid_flags --debug"
-        (cd "$ZERO_OPS_DIR" && "$KAKT_BINARY" bootstrap-mgmt \
+        (cd "$PLATFORM_DIR" && "$KAKT_BINARY" bootstrap-mgmt \
             --name="${CLUSTER_NAME}" \
             --provider=hybrid \
             --region="${REGION}" \
@@ -894,7 +898,7 @@ step1_bootstrap_hub() {
             --debug 2>&1 | tee "$LOG_DIR/bootstrap-hub.log")
     else
         log "Running: $KAKT_BINARY bootstrap-mgmt --name=${CLUSTER_NAME} --provider=${PROVIDER} --region=${REGION} $gating_flag --debug"
-        (cd "$ZERO_OPS_DIR" && "$KAKT_BINARY" bootstrap-mgmt \
+        (cd "$PLATFORM_DIR" && "$KAKT_BINARY" bootstrap-mgmt \
             --name="${CLUSTER_NAME}" \
             --provider="${PROVIDER}" \
             --region="${REGION}" \
