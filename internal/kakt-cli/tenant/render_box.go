@@ -581,8 +581,16 @@ organization your session belongs to.%s`,
 // look correct, and the collision would appear as two clusters fighting over one
 // set of resources.
 func (s Spec) clusterTokens() map[string]string {
+	// A cluster's values.yaml carries `environmentRevision: <BUNDLE_VERSION>`,
+	// which environment-manager passes directly as the git revision of its
+	// generators in development mode. A literal "development" fails ArgoCD's
+	// git revision lookup; use the declared platform branch instead.
+	envRevision := s.BundleVersion
+	if envRevision == versions.DevelopmentBundle {
+		envRevision = s.developmentRevision()
+	}
 	return map[string]string{
-		"<BUNDLE_VERSION>":    s.BundleVersion,
+		"<BUNDLE_VERSION>":    envRevision,
 		"<PUBLIC_TLS_ISSUER>": s.publicTLSIssuer(),
 		"<HUB_DOMAIN>":        hubDomain(s.Subdomain, s.Domain),
 		// The parts as well as the join: the chart composes from these, and a

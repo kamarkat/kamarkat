@@ -256,4 +256,17 @@ func TestDevelopmentBoxRefusesAnUnknownBranch(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Errorf("a development box that names its branch is exactly what this permits: %v", err)
 	}
+
+	// Render the cluster's values.yaml and verify environmentRevision tracks
+	// PlatformRevision rather than the literal "development" string (which does
+	// not resolve as a git revision in ArgoCD's ApplicationSet git generators).
+	dst := render(t, s)
+	boxDecl := read(t, dst, "registry", "box.yaml")
+	if !strings.Contains(boxDecl, "bundleVersion: development") {
+		t.Errorf("registry/box.yaml lost bundleVersion: development:\n%s", boxDecl)
+	}
+	vals := read(t, dst, "registry", "clusters", s.ClusterName, "values.yaml")
+	if !strings.Contains(vals, "environmentRevision: wip") {
+		t.Errorf("cluster values.yaml should pin environmentRevision to PlatformRevision 'wip', got:\n%s", vals)
+	}
 }
