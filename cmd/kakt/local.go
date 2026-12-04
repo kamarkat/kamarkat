@@ -65,16 +65,8 @@ func newLocalUpCmd() *cobra.Command {
 			}
 			if !infraOnly {
 				opts.RunBootstrap = func(ctx context.Context, st *local.InstanceState, env []string) error {
-					env = append(env, "BOOTSTRAP_CONTEXT=kind-"+st.ClusterName)
 					fmt.Printf("[local] Bootstrapping cluster %s (%s)...\n", st.MgmtClusterName, st.GitopsDir)
-					c := exec.CommandContext(ctx, self, "bootstrap",
-						"--gitops-dir", st.GitopsDir,
-						"--cluster", st.MgmtClusterName,
-					)
-					c.Dir = st.GitopsDir
-					c.Env = env
-					c.Stdout = os.Stdout
-					c.Stderr = os.Stderr
+					c := localBootstrapCmd(ctx, self, st, env)
 					return c.Run()
 				}
 			}
@@ -221,4 +213,18 @@ func newLocalRunCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&name, "name", "default", "local instance name")
 	return cmd
+}
+
+// localBootstrapCmd constructs the `kakt bootstrap` child process without
+// overriding Dir: development builds resolve Day-0 scripts from the caller's
+// kamarkat checkout working directory, while --gitops-dir selects the box repo.
+func localBootstrapCmd(ctx context.Context, self string, st *local.InstanceState, env []string) *exec.Cmd {
+	c := exec.CommandContext(ctx, self, "bootstrap",
+		"--gitops-dir", st.GitopsDir,
+		"--cluster", st.MgmtClusterName,
+	)
+	c.Env = append(append([]string(nil), env...), "BOOTSTRAP_CONTEXT=kind-"+st.ClusterName)
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	return c
 }
