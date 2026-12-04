@@ -357,3 +357,44 @@ func TestHoldsCertFindsARootIndentedInYAML(t *testing.T) {
 		t.Fatal("another certificate was taken for the root")
 	}
 }
+
+func TestIssuerForSkipsKeylessRootIssuer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/")
+		reply := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": v}) }
+		list := r.Method == "LIST" || r.URL.Query().Get("list") == "true"
+		switch {
+		case p == "pki_int/keys" && list:
+			reply(map[string]any{
+				"keys": []string{"key-1"},
+				"key_info": map[string]any{
+					"key-1": map[string]any{"key_name": IntermediateKeyName},
+				},
+			})
+		case p == "pki_int/issuers" && list:
+			reply(map[string]any{"keys": []string{"int-issuer", "root-issuer"}})
+		case p == "pki_int/issuer/int-issuer":
+			reply(map[string]any{"key_id": "key-1"})
+		case p == "pki_int/issuer/root-issuer":
+			reply(map[string]any{"key_id": ""})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{addr: srv.URL, http: srv.Client(), token: "t"}
+	for _, order := range [][]string{
+		{"int-issuer", "root-issuer"},
+		{"root-issuer", "int-issuer"},
+		nil,
+	} {
+		got, err := issuerFor(context.Background(), c, IntermediateKeyName, order)
+		if err != nil {
+			t.Fatalf("issuerFor(%v): %v", order, err)
+		}
+		if got != "int-issuer" {
+			t.Fatalf("issuerFor(%v) = %q, want int-issuer", order, got)
+		}
+	}
+}

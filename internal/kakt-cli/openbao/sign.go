@@ -60,7 +60,7 @@ func SignIntermediateOnBox(ctx context.Context, cs kubernetes.Interface, opt Sig
 	if err != nil {
 		return err
 	}
-	if current != nil {
+	if current != nil && current.Subject.CommonName == IntermediateCommonName {
 		if current.CheckSignatureFrom(rootCert) != nil {
 			return errors.New("this box's default issuer does not chain to the custody root; the trust " +
 				"hierarchy is not the expected one (refusing to sign). If a compromise rollover was " +
@@ -112,7 +112,7 @@ func installIntermediate(ctx context.Context, c *Client, keyName string, root Ro
 	if err := c.Write(ctx, "pki_int/intermediate/set-signed", map[string]any{"certificate": string(chain)}, &set); err != nil {
 		return "", fmt.Errorf("install the signed chain: %w", err)
 	}
-	issuerID, err := issuerFor(ctx, c, set.Data.ImportedIssuers)
+	issuerID, err := issuerFor(ctx, c, keyName, set.Data.ImportedIssuers)
 	if err != nil {
 		return "", err
 	}
@@ -198,24 +198,75 @@ func keyIndex(name string) int {
 	return n
 }
 
-func issuerFor(ctx context.Context, c *Client, imported []string) (string, error) {
+func issuerFor(ctx context.Context, c *Client, keyName string, imported []string) (string, error) {
 	if len(imported) == 1 {
 		return imported[0], nil
 	}
-	// set-signed reports only NEWLY imported issuers; an empty list means this exact
-	// chain was imported before (a re-run). Find it among the issuers instead.
-	var issuers struct {
+	// set-signed with a [intermediate, root] chain imports BOTH certificates as
+	// issuers (len(imported) == 2), or returns empty on re-import. Never pick an
+	// imported offline root issuer (which has key_id == ""); select the issuer
+	// backed by keyName's in-OpenBao key, or fallback to any keyed issuer.
+	candidates := imported
+	if len(candidates) == 0 {
+		var issuers struct {
+			Data struct {
+				Keys []string `json:"keys"`
+			} `json:"data"`
+		}
+		if err := c.List(ctx, "pki_int/issuers", &issuers); err != nil {
+			return "", fmt.Errorf("list issuers: %w", err)
+		}
+		if len(issuers.Data.Keys) == 0 {
+			return "", errors.New("OpenBao imported no issuer from the signed chain")
+		}
+		candidates = issuers.Data.Keys
+	}
+
+	targetKeyID := keyIDByName(ctx, c, keyName)
+	var firstKeyed string
+	for _, id := range candidates {
+		var info struct {
+			Data struct {
+				KeyID string `json:"key_id"`
+			} `json:"data"`
+		}
+		if err := c.Read(ctx, "pki_int/issuer/"+id, &info); err != nil {
+			continue
+		}
+		kid := strings.TrimSpace(info.Data.KeyID)
+		if kid == "" {
+			continue
+		}
+		if targetKeyID != "" && kid == targetKeyID {
+			return id, nil
+		}
+		if firstKeyed == "" {
+			firstKeyed = id
+		}
+	}
+	if firstKeyed != "" {
+		return firstKeyed, nil
+	}
+	return candidates[len(candidates)-1], nil
+}
+
+func keyIDByName(ctx context.Context, c *Client, keyName string) string {
+	var keys struct {
 		Data struct {
-			Keys []string `json:"keys"`
+			KeyInfo map[string]struct {
+				KeyName string `json:"key_name"`
+			} `json:"key_info"`
 		} `json:"data"`
 	}
-	if err := c.List(ctx, "pki_int/issuers", &issuers); err != nil {
-		return "", fmt.Errorf("list issuers: %w", err)
+	if err := c.List(ctx, "pki_int/keys", &keys); err != nil {
+		return ""
 	}
-	if len(issuers.Data.Keys) == 0 {
-		return "", errors.New("OpenBao imported no issuer from the signed chain")
+	for id, k := range keys.Data.KeyInfo {
+		if k.KeyName == keyName {
+			return id
+		}
 	}
-	return issuers.Data.Keys[len(issuers.Data.Keys)-1], nil
+	return ""
 }
 
 // rawPEM reads an unauthenticated PEM endpoint.
