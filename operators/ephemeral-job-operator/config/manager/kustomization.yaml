@@ -12,6 +12,6 @@ resources:
 # `kustomize edit set image`, or nothing rewrites it and the running image
 # drifts from what Git records.
 images:
-- digest: sha256:9f957ab03134501f0b88639fff52861b07c948505d7584816e54f31f751a79fd
+- digest: sha256:632c98596f8a4699317fbd8b143963ce5ab3e03b45bd7d153d176c9d3e0be321
   name: ephemeral-job-operator
   newName: ghcr.io/kamarkat/kamarkat/ephemeral-job-operator
