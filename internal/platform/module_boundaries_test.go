@@ -69,9 +69,11 @@ func runGoJSONStream[T any](t *testing.T, dir string, args ...string) []T {
 	t.Helper()
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go %s (in %s) failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+		t.Fatalf("go %s (in %s) failed: %v\n%s\n%s", strings.Join(args, " "), dir, err, stderr.String(), string(out))
 	}
 	var items []T
 	dec := json.NewDecoder(bytes.NewReader(out))
