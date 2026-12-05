@@ -105,6 +105,5 @@ spec:
           jsonPointers:
             - /metadata/finalizers
             - /status
-      {{"{{-"}} end {{"}}"}}
     {{"{{-"}} end {{"}}"}}
 ---
