@@ -68,10 +68,13 @@ func TestLocalProviderEnsureTopologyRecorded(t *testing.T) {
 		t.Fatalf("read %s: %v", target, err)
 	}
 	content := string(raw)
-	for _, want := range []string{"provider: local", "replicas: 1", "replicas: 0", "schedulable: true"} {
+	for _, want := range []string{"kind: ConfigMap", "namespace: platform-ops", "provider: local", "replicas: 1", "replicas: 0", "schedulable: true"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("topology file missing %q\n%s", want, content)
 		}
+	}
+	if strings.Contains(content, "LocalClusterTopology") {
+		t.Errorf("local topology must not reference non-existent LocalClusterTopology CRD:\n%s", content)
 	}
 	if strings.Contains(content, "cluster-class") || strings.Contains(content, "hetzner-") {
 		t.Errorf("local topology must not reference ClusterClass or hetzner:\n%s", content)

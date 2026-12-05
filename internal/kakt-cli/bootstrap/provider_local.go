@@ -386,19 +386,25 @@ func (p *LocalProvider) EnsureTopologyRecorded(gitopsDir string) error {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	content := fmt.Sprintf(`# Local parity node layout written by Day-0 (C7).
-# No CAPI ClusterClass resources exist in Phase 1.
-apiVersion: infrastructure.kamarkat.io/v1alpha1
-kind: LocalClusterTopology
+# No CAPI ClusterClass resources exist in Phase 1; recorded as a core ConfigMap
+# so the ADR-045 <cluster>-generated Application reconciles without custom CRDs.
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: %s
-spec:
-  provider: local
-  controlPlane:
-    replicas: 1
-    schedulable: true
-  workers:
-    replicas: 0
-`, p.clusterName)
+  name: %s-local-topology
+  namespace: platform-ops
+  labels:
+    kamarkat.io/provider: local
+    kamarkat.io/cluster: %s
+data:
+  topology: |
+    provider: local
+    controlPlane:
+      replicas: 1
+      schedulable: true
+    workers:
+      replicas: 0
+`, p.clusterName, p.clusterName)
 	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", target, err)
 	}
