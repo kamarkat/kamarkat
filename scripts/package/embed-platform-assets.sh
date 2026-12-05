@@ -116,6 +116,24 @@ done
 # published this hub's Infisical project IDs in 0.1.2.
 find "$DEST" -type d -name generated -not -path "*/manifests/generated" -exec rm -rf {} + 2>/dev/null || true
 
+# ADR-119 / ADR-118: Extract only the CNPG 1.30.1 Publication and Subscription CRDs
+# at build time from the pinned spoke-catalog CRD bundle rather than copying them
+# by hand or embedding the entire ~4.5 MB CNPG CRD bundle.
+CNPG_CRD_SRC="manifests/spoke/spoke-catalog/infra/cloudnative-pg/crd.yaml"
+if [[ -f "$CNPG_CRD_SRC" ]]; then
+    mkdir -p "$DEST/manifests/spoke/spoke-catalog/infra/cloudnative-pg"
+    python3 - "$CNPG_CRD_SRC" "$DEST/manifests/spoke/spoke-catalog/infra/cloudnative-pg/replication-crds.yaml" <<'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+raw = open(src, "r", encoding="utf-8").read()
+want = ("name: publications.postgresql.cnpg.io", "name: subscriptions.postgresql.cnpg.io")
+docs = [d.strip() for d in raw.split("\n---") if any(w in d for w in want)]
+assert len(docs) == 2, f"expected 2 CNPG replication CRDs, found {len(docs)}"
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write("\n---\n".join(docs) + "\n")
+PYEOF
+fi
+
 cat > "$DEST/embed.go" <<'GOEOF'
 // Package embedded carries the platform content a released CLI needs at Day-0.
 //

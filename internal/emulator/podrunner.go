@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,14 +53,15 @@ type PodRunner struct {
 }
 
 type runningProc struct {
-	cmd       *exec.Cmd
-	pgid      int
-	proxy     *PodProxy
-	workspace string
-	port      int
-	ejName    string
-	labels    map[string]string
-	cancel    context.CancelFunc
+	cmd        *exec.Cmd
+	pgid       int
+	proxy      *PodProxy
+	workspace  string
+	port       int
+	localPorts []int
+	ejName     string
+	labels     map[string]string
+	cancel     context.CancelFunc
 }
 
 type nodePortForward struct {
@@ -239,9 +241,10 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	}
 	if r.Clientset != nil {
 		exp := int64(3600)
+		aud := extractProjectedTokenAudience(pod)
 		tr, err := r.Clientset.CoreV1().ServiceAccounts(pod.Namespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
 			Spec: authenticationv1.TokenRequestSpec{
-				Audiences:         []string{"waypoint-sdk"},
+				Audiences:         []string{aud},
 				ExpirationSeconds: &exp,
 				BoundObjectRef: &authenticationv1.BoundObjectReference{
 					Kind:       "Pod",
@@ -259,10 +262,12 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		}
 	}
 
+	childPort, allocEnvPorts, proxyLocalPorts := r.allocatePodLocalPorts(pod, workload, target)
+
 	var proxy *PodProxy
 	if r.NetGuard != nil {
 		var err error
-		proxy, err = r.NetGuard.StartPodProxy(pod.Namespace, pod.Name)
+		proxy, err = r.NetGuard.StartPodProxy(pod.Namespace, pod.Name, proxyLocalPorts...)
 		if err != nil {
 			return err
 		}
@@ -300,15 +305,12 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	if proxy != nil {
 		env = append(env, "HTTP_PROXY="+proxy.Addr, "HTTPS_PROXY="+proxy.Addr, "ALL_PROXY="+proxy.Addr)
 	}
-	childPort := 0
-	if len(workload.Ports) > 0 || pod.Labels["compute.nutgraf.in/ephemeraljob-name"] != "" {
-		if p, pErr := allocFreePort(); pErr == nil {
-			childPort = p
-		}
-	}
 	for _, ev := range workload.Env {
 		if ev.Value != "" {
 			if childPort > 0 && ev.Name == "PORT" {
+				continue
+			}
+			if _, overridden := allocEnvPorts[ev.Name]; overridden {
 				continue
 			}
 			val := r.rewriteClusterLocal(ev.Value)
@@ -316,11 +318,27 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		}
 	}
 	for k, v := range target.Env {
+		if childPort > 0 && k == "PORT" {
+			continue
+		}
+		if _, overridden := allocEnvPorts[k]; overridden {
+			continue
+		}
 		env = append(env, k+"="+v)
 	}
 	if childPort > 0 {
 		// Force allocated host PORT last so NodePort forwarding always reaches childPort.
 		env = append(env, "PORT="+strconv.Itoa(childPort))
+	}
+	if len(allocEnvPorts) > 0 {
+		keys := make([]string, 0, len(allocEnvPorts))
+		for k := range allocEnvPorts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+strconv.Itoa(allocEnvPorts[k]))
+		}
 	}
 	cmd.Env = env
 
@@ -338,7 +356,7 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 
 	r.mu.Lock()
 	podLabels := copyMap(pod.Labels)
-	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, ejName: ejName, labels: podLabels, cancel: pcancel}
+	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, localPorts: proxyLocalPorts, ejName: ejName, labels: podLabels, cancel: pcancel}
 	r.logs[key] = buf
 	r.mu.Unlock()
 
@@ -516,6 +534,16 @@ func (r *PodRunner) Logs(ns, pod string) string {
 	return ""
 }
 
+// AllocatedPort returns the primary host loopback PORT assigned to ns/pod, or 0.
+func (r *PodRunner) AllocatedPort(ns, pod string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rp := r.procs[ns+"/"+pod]; rp != nil {
+		return rp.port
+	}
+	return 0
+}
+
 func (r *PodRunner) resolveImage(image string) (ImageTarget, bool) {
 	if t, ok := r.ImageMap[image]; ok && len(t.Command) > 0 {
 		return t, true
@@ -673,6 +701,93 @@ func (r *PodRunner) stopForward(skey string) {
 	}
 }
 
+func (r *PodRunner) allocatePodLocalPorts(pod *corev1.Pod, workload *corev1.Container, target ImageTarget) (int, map[string]int, []int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	used := map[int]bool{3000: true}
+	for _, rp := range r.procs {
+		if rp.port > 0 {
+			used[rp.port] = true
+		}
+		for _, p := range rp.localPorts {
+			if p > 0 {
+				used[p] = true
+			}
+		}
+	}
+	allocUnique := func() int {
+		for i := 0; i < 32; i++ {
+			p, err := allocFreePort()
+			if err != nil {
+				return 0
+			}
+			if !used[p] {
+				used[p] = true
+				return p
+			}
+		}
+		return 0
+	}
+
+	var proxyLocal []int
+	seenLocal := map[int]bool{}
+	addProxyPort := func(p int) {
+		if p > 0 && p != 3000 && !seenLocal[p] {
+			seenLocal[p] = true
+			proxyLocal = append(proxyLocal, p)
+		}
+	}
+
+	childPort := 0
+	if len(workload.Ports) > 0 || pod.Labels["compute.nutgraf.in/ephemeraljob-name"] != "" {
+		childPort = allocUnique()
+		addProxyPort(childPort)
+	}
+
+	envValues := map[string]string{}
+	for _, ev := range workload.Env {
+		envValues[ev.Name] = ev.Value
+	}
+	for k, v := range target.Env {
+		envValues[k] = v
+	}
+	cmdJoined := strings.Join(target.Command, " ")
+
+	seenEnv := map[string]bool{"PORT": true}
+	var envNames []string
+	addEnvName := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seenEnv[name] {
+			return
+		}
+		seenEnv[name] = true
+		envNames = append(envNames, name)
+	}
+
+	for _, name := range target.LocalPortEnvs {
+		addEnvName(name)
+	}
+	if envValues["AGENT_SDK_COMPUTER"] == "1" || envValues["AGENT_SDK_COMPUTER_DIR"] != "" || envValues["COMPUTER_APP_PORT"] != "" || strings.Contains(cmdJoined, "AGENT_SDK_COMPUTER_DIR") {
+		addEnvName("COMPUTER_APP_PORT")
+	}
+	if _, hasAppPort := envValues["APP_SERVER_PORT"]; hasAppPort || strings.Contains(cmdJoined, "APP_SERVER_PORT") {
+		addEnvName("APP_SERVER_PORT")
+	}
+
+	allocEnvPorts := make(map[string]int, len(envNames))
+	for _, name := range envNames {
+		if p := allocUnique(); p > 0 {
+			allocEnvPorts[name] = p
+			addProxyPort(p)
+		}
+	}
+	for _, p := range target.LocalPorts {
+		addProxyPort(p)
+	}
+	return childPort, allocEnvPorts, proxyLocal
+}
+
 func allocFreePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -709,9 +824,23 @@ func waitChildReady(ctx context.Context, port int, probePath string, timeout tim
 	}
 }
 
+func extractProjectedTokenAudience(pod *corev1.Pod) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Projected == nil {
+			continue
+		}
+		for _, src := range v.Projected.Sources {
+			if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience != "" {
+				return src.ServiceAccountToken.Audience
+			}
+		}
+	}
+	return "sandbox-sdk"
+}
+
 func (r *PodRunner) rewriteClusterLocal(v string) string {
 	v = strings.ReplaceAll(v, "host.docker.internal", "127.0.0.1")
-	if strings.Contains(v, "waypoint-sdk-sandbox.") && strings.Contains(v, ".svc.cluster.local") {
+	if strings.Contains(v, "-sdk-sandbox.") && strings.Contains(v, ".svc.cluster.local") {
 		return "http://127.0.0.1:3009"
 	}
 	if r.AgentServeURL != "" && strings.Contains(v, ".svc.cluster.local:") {

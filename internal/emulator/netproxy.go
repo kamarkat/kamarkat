@@ -38,9 +38,10 @@ type NetworkPolicyGuard struct {
 
 // PodProxy represents a dedicated HTTP/CONNECT proxy bound to 127.0.0.1:0 for one sandbox pod.
 type PodProxy struct {
-	Addr   string
-	server *http.Server
-	ln     net.Listener
+	Addr       string
+	localPorts map[int]bool
+	server     *http.Server
+	ln         net.Listener
 }
 
 // Close shuts down the per-pod proxy listener.
@@ -53,11 +54,20 @@ func (p *PodProxy) Close() error {
 	return p.server.Shutdown(ctx)
 }
 
-// StartPodProxy binds an isolated proxy for namespace/podName.
-func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string) (*PodProxy, error) {
+// StartPodProxy binds an isolated proxy for namespace/podName. Optional localPorts
+// list loopback ports allocated exclusively to this pod's own in-pod sidecars or
+// child processes (e.g. PORT, COMPUTER_APP_PORT, APP_SERVER_PORT); traffic to
+// any other loopback port remains blocked under ADR-106.
+func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string, localPorts ...int) (*PodProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("binding pod egress proxy: %w", err)
+	}
+	allowedLocal := make(map[int]bool, len(localPorts))
+	for _, p := range localPorts {
+		if p > 0 && p != 3000 {
+			allowedLocal[p] = true
+		}
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHost, targetPort := extractHostPort(r)
@@ -67,6 +77,14 @@ func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string) (*PodProxy
 				forwardHTTPTo(w, r, target)
 				return
 			}
+		}
+		if (normHost == "127.0.0.1" || normHost == "localhost" || normHost == "::1") && targetPort != 3000 && allowedLocal[targetPort] {
+			if r.Method == http.MethodConnect {
+				tunnelConnect(w, net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort)))
+				return
+			}
+			forwardHTTP(w, r)
+			return
 		}
 		allowed, policy, reason := g.Evaluate(r.Context(), namespace, targetHost, targetPort)
 		if !allowed {
@@ -92,7 +110,7 @@ func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string) (*PodProxy
 	})
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
-	return &PodProxy{Addr: "http://" + ln.Addr().String(), server: srv, ln: ln}, nil
+	return &PodProxy{Addr: "http://" + ln.Addr().String(), localPorts: allowedLocal, server: srv, ln: ln}, nil
 }
 
 // Evaluate checks whether a sandbox pod in namespace may connect to host:port.
@@ -103,13 +121,13 @@ func (g *NetworkPolicyGuard) Evaluate(ctx context.Context, namespace, host strin
 	}
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 
-	// Explicit sandbox-deny-sdk-internal-port (Waypoint/Kamarkat ADR-106)
-	if (host == "127.0.0.1" || host == "localhost" || strings.HasPrefix(host, "waypoint-sdk")) && port == 3000 {
+	// Explicit sandbox-deny-sdk-internal-port (ADR-106)
+	if isLoopbackOrSDKHost(host) && port == 3000 {
 		return false, "sandbox-deny-sdk-internal-port", "sandboxes may not reach internal SDK port 3000 (use port 3009)"
 	}
 
 	// Explicit platform services allowed (e.g., SDK :3009, agent-vault, workspace-sync, gateway)
-	if g.AllowedAddrs[target] || port == 3009 && (host == "127.0.0.1" || host == "localhost" || strings.HasPrefix(host, "waypoint-sdk")) {
+	if g.AllowedAddrs[target] || (port == 3009 && isLoopbackOrSDKHost(host)) {
 		return true, "sandbox-allow-platform", "platform endpoint allowed"
 	}
 
@@ -269,4 +287,8 @@ func forwardHTTPTo(w http.ResponseWriter, r *http.Request, overrideHost string) 
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func isLoopbackOrSDKHost(host string) bool {
+	return host == "127.0.0.1" || host == "localhost" || strings.HasSuffix(host, "-sdk") || strings.Contains(host, "-sdk.")
 }

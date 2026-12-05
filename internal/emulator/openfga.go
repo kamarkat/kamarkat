@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,6 +19,14 @@ import (
 	serverErrors "github.com/openfga/openfga/pkg/server/errors"
 	"github.com/openfga/openfga/pkg/storage"
 	"github.com/openfga/openfga/pkg/storage/memory"
+	"github.com/openfga/openfga/pkg/storage/migrate"
+	fgapostgres "github.com/openfga/openfga/pkg/storage/postgres"
+	"github.com/openfga/openfga/pkg/storage/sqlcommon"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -42,13 +51,28 @@ type OpenFGAEngine struct {
 	ds       storage.OpenFGADatastore
 	svr      *fgaserver.Server
 	mux      http.Handler
+	grpcSrv  *grpc.Server
 	apiToken string
+	pgURI    string
 	events   *EventLog
 }
 
 // NewOpenFGAEngine constructs an in-process OpenFGA server protected by a
 // per-instance bearer token (generated automatically if apiToken is empty).
 func NewOpenFGAEngine(apiToken string, events *EventLog) (*OpenFGAEngine, error) {
+	return newOpenFGAEngine(apiToken, "", events)
+}
+
+// NewPostgresOpenFGAEngine constructs an in-process OpenFGA server backed by
+// its own PostgreSQL database (used for Lakekeeper's isolated OpenFGA store).
+func NewPostgresOpenFGAEngine(pgURI, apiToken string, events *EventLog) (*OpenFGAEngine, error) {
+	if strings.TrimSpace(pgURI) == "" {
+		return nil, fmt.Errorf("postgres URI is required for NewPostgresOpenFGAEngine")
+	}
+	return newOpenFGAEngine(apiToken, pgURI, events)
+}
+
+func newOpenFGAEngine(apiToken, pgURI string, events *EventLog) (*OpenFGAEngine, error) {
 	if apiToken == "" {
 		b := make([]byte, 12)
 		if _, err := rand.Read(b); err != nil {
@@ -58,6 +82,7 @@ func NewOpenFGAEngine(apiToken string, events *EventLog) (*OpenFGAEngine, error)
 	}
 	eng := &OpenFGAEngine{
 		apiToken: apiToken,
+		pgURI:    pgURI,
 		events:   events,
 	}
 	if err := eng.Reset(); err != nil {
@@ -71,9 +96,40 @@ func (e *OpenFGAEngine) Token() string {
 	return e.apiToken
 }
 
-// Reset replaces the in-memory datastore cleanly and closes any prior server.
+// Reset replaces the datastore cleanly (in-memory or Postgres-backed) and closes any prior server.
 func (e *OpenFGAEngine) Reset() error {
-	ds := memory.New(memory.WithMaxTuplesPerWrite(openfgaMaxTuplesPerWrite))
+	e.mu.Lock()
+	oldSvr := e.svr
+	oldDS := e.ds
+	e.svr = nil
+	e.ds = nil
+	e.mu.Unlock()
+	if oldSvr != nil {
+		oldSvr.Close()
+	}
+	if oldDS != nil {
+		oldDS.Close()
+	}
+
+	var ds storage.OpenFGADatastore
+	if e.pgURI != "" {
+		if err := migrate.RunMigrations(migrate.MigrationConfig{
+			Engine: "postgres",
+			URI:    e.pgURI,
+		}); err != nil {
+			return fmt.Errorf("migrating OpenFGA postgres database: %w", err)
+		}
+		cfg := sqlcommon.NewConfig()
+		cfg.MaxTuplesPerWriteField = openfgaMaxTuplesPerWrite
+		var err error
+		ds, err = fgapostgres.New(e.pgURI, cfg)
+		if err != nil {
+			return fmt.Errorf("opening OpenFGA postgres datastore: %w", err)
+		}
+	} else {
+		ds = memory.New(memory.WithMaxTuplesPerWrite(openfgaMaxTuplesPerWrite))
+	}
+
 	svr, err := fgaserver.NewServerWithOpts(
 		fgaserver.WithDatastore(ds),
 		fgaserver.WithLogger(fgalogger.NewNoopLogger()),
@@ -107,23 +163,191 @@ func (e *OpenFGAEngine) Reset() error {
 	}
 
 	e.mu.Lock()
-	oldSvr := e.svr
-	oldDS := e.ds
 	e.ds = ds
 	e.svr = svr
 	e.mux = mux
 	e.mu.Unlock()
-
-	if oldSvr != nil {
-		oldSvr.Close()
-	}
-	if oldDS != nil {
-		oldDS.Close()
-	}
 	return nil
 }
 
-// Close shuts down the OpenFGA server and underlying memory datastore.
+// StartGRPC starts a gRPC listener for OpenFGA (consumed by Lakekeeper's authz-openfga client)
+// protected by e.apiToken and returns its http://127.0.0.1:<port> URL.
+func (e *OpenFGAEngine) StartGRPC() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	authUnary := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if info != nil && strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
+		if e.apiToken != "" {
+			md, _ := metadata.FromIncomingContext(ctx)
+			authVals := md.Get("authorization")
+			ok := false
+			for _, v := range authVals {
+				const pfx = "Bearer "
+				if strings.HasPrefix(v, pfx) && subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(v, pfx)), []byte(e.apiToken)) == 1 {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return nil, status.Error(codes.Unauthenticated, "missing or invalid OpenFGA bearer token")
+			}
+		}
+		e.mu.RLock()
+		curSvr := e.svr
+		e.mu.RUnlock()
+		if curSvr == nil {
+			return nil, status.Error(codes.Unavailable, "openfga server restarting")
+		}
+		return handler(ctx, req)
+	}
+	gs := grpc.NewServer(grpc.UnaryInterceptor(authUnary))
+	// Register proxy OpenFGAServiceServer delegating dynamically to e.svr so Reset() works seamlessly.
+	openfgav1.RegisterOpenFGAServiceServer(gs, &dynamicOpenFGAServer{eng: e})
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(gs, hs)
+
+	e.mu.Lock()
+	if e.grpcSrv != nil {
+		e.grpcSrv.Stop()
+	}
+	e.grpcSrv = gs
+	e.mu.Unlock()
+
+	go func() { _ = gs.Serve(ln) }()
+	return "http://" + ln.Addr().String(), nil
+}
+
+type dynamicOpenFGAServer struct {
+	openfgav1.UnimplementedOpenFGAServiceServer
+	eng *OpenFGAEngine
+}
+
+func (d *dynamicOpenFGAServer) current() (*fgaserver.Server, error) {
+	d.eng.mu.RLock()
+	s := d.eng.svr
+	d.eng.mu.RUnlock()
+	if s == nil {
+		return nil, status.Error(codes.Unavailable, "openfga not initialized")
+	}
+	return s, nil
+}
+
+func (d *dynamicOpenFGAServer) Read(ctx context.Context, r *openfgav1.ReadRequest) (*openfgav1.ReadResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.Read(ctx, r)
+}
+func (d *dynamicOpenFGAServer) Write(ctx context.Context, r *openfgav1.WriteRequest) (*openfgav1.WriteResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.Write(ctx, r)
+}
+func (d *dynamicOpenFGAServer) Check(ctx context.Context, r *openfgav1.CheckRequest) (*openfgav1.CheckResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.Check(ctx, r)
+}
+func (d *dynamicOpenFGAServer) BatchCheck(ctx context.Context, r *openfgav1.BatchCheckRequest) (*openfgav1.BatchCheckResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.BatchCheck(ctx, r)
+}
+func (d *dynamicOpenFGAServer) Expand(ctx context.Context, r *openfgav1.ExpandRequest) (*openfgav1.ExpandResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.Expand(ctx, r)
+}
+func (d *dynamicOpenFGAServer) ListObjects(ctx context.Context, r *openfgav1.ListObjectsRequest) (*openfgav1.ListObjectsResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.ListObjects(ctx, r)
+}
+func (d *dynamicOpenFGAServer) ListUsers(ctx context.Context, r *openfgav1.ListUsersRequest) (*openfgav1.ListUsersResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.ListUsers(ctx, r)
+}
+func (d *dynamicOpenFGAServer) ReadAuthorizationModels(ctx context.Context, r *openfgav1.ReadAuthorizationModelsRequest) (*openfgav1.ReadAuthorizationModelsResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.ReadAuthorizationModels(ctx, r)
+}
+func (d *dynamicOpenFGAServer) ReadAuthorizationModel(ctx context.Context, r *openfgav1.ReadAuthorizationModelRequest) (*openfgav1.ReadAuthorizationModelResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.ReadAuthorizationModel(ctx, r)
+}
+func (d *dynamicOpenFGAServer) WriteAuthorizationModel(ctx context.Context, r *openfgav1.WriteAuthorizationModelRequest) (*openfgav1.WriteAuthorizationModelResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.WriteAuthorizationModel(ctx, r)
+}
+func (d *dynamicOpenFGAServer) CreateStore(ctx context.Context, r *openfgav1.CreateStoreRequest) (*openfgav1.CreateStoreResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.CreateStore(ctx, r)
+}
+func (d *dynamicOpenFGAServer) DeleteStore(ctx context.Context, r *openfgav1.DeleteStoreRequest) (*openfgav1.DeleteStoreResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.DeleteStore(ctx, r)
+}
+func (d *dynamicOpenFGAServer) GetStore(ctx context.Context, r *openfgav1.GetStoreRequest) (*openfgav1.GetStoreResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.GetStore(ctx, r)
+}
+func (d *dynamicOpenFGAServer) ListStores(ctx context.Context, r *openfgav1.ListStoresRequest) (*openfgav1.ListStoresResponse, error) {
+	s, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	return s.ListStores(ctx, r)
+}
+
+// CloseGRPC stops the optional OpenFGA gRPC server cleanly on shutdown.
+func (e *OpenFGAEngine) CloseGRPC() {
+	e.mu.Lock()
+	gs := e.grpcSrv
+	e.grpcSrv = nil
+	e.mu.Unlock()
+	if gs != nil {
+		gs.GracefulStop()
+	}
+}
+
+// Close shuts down the OpenFGA server and underlying datastore.
 func (e *OpenFGAEngine) Close() {
 	e.mu.Lock()
 	svr := e.svr

@@ -37,6 +37,7 @@ func newEmuCmd() *cobra.Command {
 		newEmuStatusCmd(),
 		newEmuEnvCmd(),
 		newEmuServeCmd(),
+		newEmuFetchCmd(),
 		newEmuCheckProjectCmd(),
 		newEmuInstallSkillCmd(),
 		newEmuFindPortCmd(),
@@ -284,8 +285,8 @@ func newEmuServeCmd() *cobra.Command {
 				return err
 			}
 			defer func() {
-				_ = emulator.RemoveDescriptor(emu.Descriptor.Name)
 				_ = emu.Stop()
+				_ = emulator.RemoveDescriptor(emu.Descriptor.Name)
 			}()
 
 			if err := emulator.SaveDescriptor(emu.Descriptor); err != nil {
@@ -305,17 +306,51 @@ func newEmuServeCmd() *cobra.Command {
 	return c
 }
 
+func newEmuFetchCmd() *cobra.Command {
+	var cfgPath, offlineDir string
+	var skipSystemJDK bool
+	c := &cobra.Command{
+		Use:   "fetch <capability>",
+		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (e.g. lakehouse)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.ToLower(strings.TrimSpace(args[0])) != "lakehouse" {
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse)", args[0])
+			}
+			cfg, err := emulator.LoadConfig(cfgPath)
+			if err != nil {
+				return err
+			}
+			if offlineDir != "" {
+				cfg.Lakehouse.OfflineCacheDir = offlineDir
+			}
+			res, err := emulator.FetchLakehouseArtifacts(cmd.Context(), cfg.Lakehouse, skipSystemJDK)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringVar(&offlineDir, "offline-dir", "", "Override shared lakehouse artifact cache directory")
+	c.Flags().BoolVar(&skipSystemJDK, "skip-system-jdk", true, "Skip downloading Temurin JDK 25/17 when already satisfied on host")
+	return c
+}
+
 func newEmuCheckProjectCmd() *cobra.Command {
-	return &cobra.Command{
+	var cfgPath string
+	c := &cobra.Command{
 		Use:   "check-project [dir]",
 		Short: "Check a consumer repository's compatibility with kakt emu",
 		Args:  cobra.MaximumNArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := "."
 			if len(args) == 1 {
 				dir = args[0]
 			}
-			findings, err := emulator.CheckProject(dir)
+			findings, err := emulator.CheckProjectWithConfig(cmd.Context(), dir, cfgPath)
 			if err != nil {
 				return err
 			}
@@ -324,6 +359,8 @@ func newEmuCheckProjectCmd() *cobra.Command {
 			return nil
 		},
 	}
+	c.Flags().StringVar(&cfgPath, "config", "", "Optional kamarkat-emu.yaml to run runtime prerequisite checks against")
+	return c
 }
 
 func newEmuInstallSkillCmd() *cobra.Command {
@@ -438,6 +475,11 @@ func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string)
 		name = cfg.Name
 	}
 	cfg.Name = name
+	if cfg.Capabilities.Lakehouse {
+		if rep := emulator.CheckLakehousePrerequisites(ctx, cfg); !rep.OK {
+			return emulator.InstanceDescriptor{}, false, rep.Error()
+		}
+	}
 	wantHash := cfg.CanonicalHash()
 
 	if existing, err := emulator.LoadDescriptor(name); err == nil {
@@ -489,7 +531,11 @@ func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string)
 	}
 	_ = child.Process.Release()
 
-	deadline := time.Now().Add(45 * time.Second)
+	timeout := 45 * time.Second
+	if cfg.Capabilities.Lakehouse {
+		timeout = 240 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if d, err := emulator.LoadDescriptor(name); err == nil && emulator.IsAlive(ctx, d) {
 			return d, false, nil

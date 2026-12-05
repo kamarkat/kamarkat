@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -76,6 +77,11 @@ func buildCRDs() ([]*apiextensionsv1.CustomResourceDefinition, error) {
 		return nil, fmt.Errorf("parsing CiliumNetworkPolicy CRD: %w", err)
 	}
 	out = append(out, &cnp)
+	cnpgCRDs, err := LoadCNPGReplicationCRDs()
+	if err != nil {
+		return nil, fmt.Errorf("loading CNPG replication CRDs: %w", err)
+	}
+	out = append(out, cnpgCRDs...)
 	return out, nil
 }
 
@@ -115,8 +121,10 @@ func StartEnvtest(assetsDir, kubeconfigPath string) (*envtest.Environment, *rest
 		return nil, nil, err
 	}
 	env := &envtest.Environment{
-		BinaryAssetsDirectory: assetsDir,
-		CRDs:                  crds,
+		BinaryAssetsDirectory:    assetsDir,
+		CRDs:                     crds,
+		ControlPlaneStartTimeout: 60 * time.Second,
+		ControlPlaneStopTimeout:  30 * time.Second,
 		WebhookInstallOptions: envtest.WebhookInstallOptions{
 			ValidatingWebhooks: []*admissionv1.ValidatingWebhookConfiguration{previewValidatingWebhook()},
 		},
@@ -292,7 +300,7 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 	if fleetID := strings.ToLower(strings.TrimSpace(cfg.AppID)); fleetID != "" {
 		cfgData := map[string]string{
 			"S3_ENDPOINT_URL":     ep.S3,
-			"S3_BUCKET_NAME":      "waypoint-s3-dev",
+			"S3_BUCKET_NAME":      fleetID + "-s3-dev",
 			"S3_FORCE_PATH_STYLE": "true",
 		}
 		if ep.OpenFGA != "" {

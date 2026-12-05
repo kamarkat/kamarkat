@@ -19,6 +19,8 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -44,6 +46,7 @@ type Emulator struct {
 	Gateway    *GatewayServer
 	OIDC       *OIDCServer
 	OpenFGA    *OpenFGAEngine
+	Lakehouse  *LakehouseSupervisor
 	PodRunner  *PodRunner
 	NetGuard   *NetworkPolicyGuard
 
@@ -56,9 +59,10 @@ type Emulator struct {
 }
 
 type snapshotState struct {
-	CreatedAt time.Time
-	S3Keys    map[string][]byte
-	OpenFGA   OpenFGASnapshot
+	CreatedAt        time.Time
+	S3Keys           map[string][]byte
+	OpenFGA          OpenFGASnapshot
+	LakehouseOpenFGA OpenFGASnapshot
 }
 
 // Start boots a complete isolated Kamarkat Emulator instance.
@@ -290,6 +294,25 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	emu.NetGuard = guard
 	emu.PodRunner = podRunner
 
+	if cfg.Capabilities.Lakehouse {
+		rep := CheckLakehousePrerequisites(runCtx, cfg)
+		if !rep.OK {
+			_ = emu.Stop()
+			return nil, rep.Error()
+		}
+		sup, lErr := NewLakehouseSupervisor(runCtx, cfg, rep.Resolved, pki, oidc, oidcURL, "", events, directClient, instanceID, stateDir)
+		if lErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("initializing lakehouse supervisor: %w", lErr)
+		}
+		if sErr := sup.SetupWithManager(mgr); sErr != nil {
+			_ = sup.Stop(context.Background())
+			_ = emu.Stop()
+			return nil, fmt.Errorf("setting up CNPG replication controllers: %w", sErr)
+		}
+		emu.Lakehouse = sup
+	}
+
 	// Control plane /__emu/* + MCP HTTP endpoint
 	ctrlURL, ctrlSrv, err := startHTTP(emu.controlHandler())
 	if err != nil {
@@ -297,6 +320,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		return nil, err
 	}
 	emu.servers = append(emu.servers, ctrlSrv)
+	if emu.Lakehouse != nil {
+		emu.Lakehouse.SetControlURL(ctrlURL)
+	}
 
 	ep := Endpoints{
 		K8sAPI:        restCfg.Host,
@@ -350,6 +376,26 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		return nil, fmt.Errorf("controller-runtime cache failed to sync")
 	}
 
+	if emu.Lakehouse != nil {
+		if err := emu.Lakehouse.Start(runCtx); err != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("starting lakehouse platform services: %w", err)
+		}
+		emu.Descriptor.Endpoints.Lakekeeper = emu.Lakehouse.LakekeeperURL
+		emu.Descriptor.Endpoints.LakekeeperCatalog = emu.Lakehouse.LakekeeperURL + "/catalog"
+		emu.Descriptor.Endpoints.Trino = emu.Lakehouse.TrinoURL
+		emu.Descriptor.Endpoints.OPA = emu.Lakehouse.OPAURL
+		emu.Descriptor.Endpoints.LakehouseOpenFGA = emu.Lakehouse.OpenFGAURL
+		emu.Descriptor.Endpoints.LakehouseS3 = emu.Lakehouse.S3URL
+		emu.Descriptor.Endpoints.QueryEventsCollector = ctrlURL + "/__emu/lakehouse/query-events"
+		emu.Descriptor.LakehouseOpenFGAToken = emu.Lakehouse.OpenFGAToken
+		emu.Descriptor.LakehouseCatalogs = emu.Lakehouse.Catalogs
+		emu.Descriptor.ReconcilerCredFile = emu.Lakehouse.ReconcilerCredFile
+		emu.Descriptor.ExecutorCredFile = emu.Lakehouse.ExecutorCredFile
+		emu.Descriptor.TrinoTruststorePath = emu.Lakehouse.trust.Path
+		emu.Descriptor.TrinoTruststorePassword = emu.Lakehouse.trust.Password
+	}
+
 	return emu, nil
 }
 
@@ -357,6 +403,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 func (e *Emulator) Stop() error {
 	if e.PodRunner != nil {
 		e.PodRunner.StopAll()
+	}
+	if e.Lakehouse != nil {
+		_ = e.Lakehouse.Stop(context.Background())
 	}
 	if e.cancel != nil {
 		e.cancel()
@@ -400,6 +449,33 @@ func (e *Emulator) controlHandler() http.Handler {
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{"reset": true})
 	})
+	if e.Lakehouse != nil && e.Lakehouse.QueryEvents != nil {
+		e.Lakehouse.QueryEvents.RegisterRoutes(mux)
+		mux.HandleFunc("GET /__emu/lakehouse/status", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSONResp(w, http.StatusOK, e.Lakehouse.Status())
+		})
+		mux.HandleFunc("POST /__emu/lakehouse/reconcile", func(w http.ResponseWriter, r *http.Request) {
+			if e.Lakehouse.Reconciler == nil {
+				http.Error(w, "reconciler not active", http.StatusServiceUnavailable)
+				return
+			}
+			holder := r.URL.Query().Get("holder")
+			res, rErr := e.Lakehouse.Reconciler.Reconcile(r.Context(), holder)
+			if rErr != nil {
+				http.Error(w, rErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			writeJSONResp(w, http.StatusOK, res)
+		})
+		mux.HandleFunc("POST /__emu/lakehouse/restart-trino", func(w http.ResponseWriter, r *http.Request) {
+			if rErr := e.Lakehouse.RestartTrino(r.Context()); rErr != nil {
+				http.Error(w, rErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			e.Descriptor.Endpoints.Trino = e.Lakehouse.TrinoURL
+			writeJSONResp(w, http.StatusOK, map[string]any{"restarted": true, "trinoUrl": e.Lakehouse.TrinoURL})
+		})
+	}
 	mux.HandleFunc("POST /__emu/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		name := r.URL.Query().Get("name")
 		if name == "" {
@@ -420,6 +496,14 @@ func (e *Emulator) controlHandler() http.Handler {
 				return
 			}
 			snap.OpenFGA = fgaSnap
+		}
+		if e.Lakehouse != nil && e.Lakehouse.OpenFGA != nil {
+			lgaSnap, lErr := e.Lakehouse.OpenFGA.Snapshot(r.Context())
+			if lErr != nil {
+				http.Error(w, lErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			snap.LakehouseOpenFGA = lgaSnap
 		}
 		e.snapMu.Lock()
 		e.snapshots[name] = snap
@@ -445,6 +529,12 @@ func (e *Emulator) controlHandler() http.Handler {
 			if e.OpenFGA != nil {
 				if fErr := e.OpenFGA.Restore(r.Context(), snap.OpenFGA); fErr != nil {
 					http.Error(w, fErr.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if e.Lakehouse != nil && e.Lakehouse.OpenFGA != nil {
+				if lErr := e.Lakehouse.OpenFGA.Restore(r.Context(), snap.LakehouseOpenFGA); lErr != nil {
+					http.Error(w, lErr.Error(), http.StatusInternalServerError)
 					return
 				}
 			}
@@ -565,6 +655,26 @@ func (e *Emulator) resetState(ctx context.Context) error {
 		if err := e.OpenFGA.Reset(); err != nil {
 			return err
 		}
+	}
+	if e.Lakehouse != nil {
+		for _, gvk := range []schema.GroupVersionKind{cnpgSubscriptionGVK, cnpgPublicationGVK} {
+			var list unstructured.UnstructuredList
+			list.SetGroupVersionKind(gvk)
+			if err := e.Client.List(ctx, &list, client.InNamespace(e.Config.Namespace)); err == nil {
+				for i := range list.Items {
+					_ = e.Client.Delete(ctx, &list.Items[i])
+				}
+			}
+		}
+		if err := e.Lakehouse.Reset(ctx); err != nil {
+			return err
+		}
+		e.Descriptor.Endpoints.LakehouseS3 = e.Lakehouse.S3URL
+		e.Descriptor.Endpoints.Lakekeeper = e.Lakehouse.LakekeeperURL
+		e.Descriptor.Endpoints.LakekeeperCatalog = e.Lakehouse.LakekeeperURL + "/catalog"
+		e.Descriptor.Endpoints.LakehouseOpenFGA = e.Lakehouse.OpenFGAURL
+		e.Descriptor.Endpoints.OPA = e.Lakehouse.OPAURL
+		e.Descriptor.Endpoints.Trino = e.Lakehouse.TrinoURL
 	}
 	e.Events.Reset()
 	return nil

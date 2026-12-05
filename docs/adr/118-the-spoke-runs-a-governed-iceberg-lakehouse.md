@@ -1,14 +1,15 @@
 # ADR-118: The Spoke Runs a Governed Iceberg Lakehouse
 
 **Date:** 2026-11-30
-**Status:** Proposed (revision 3, amended to match Waypoint ADR-070 revision 6. The amendments add:
+**Status:** Accepted (2026-12-04). Revision 3 agrees with every requirement Waypoint ADR-070 (revision 8, Accepted 2026-12-04) places on it (ADR-070 *Impact*); a later change to ADR-070 that changes those requirements amends this ADR. Revision 3 was amended to match ADR-070 revision 6. The amendments add:
 - the `tenants` root namespace;
 - two application principals, with no grant management on the root, and baseline grants only at platform-owned ancestors;
 - Lakekeeper Managed Access disabled for the application's hierarchy;
 - the executor operation policy;
 - durable Trino query-event records carrying the client trace token;
 - maintenance identity and snapshot-retention minimum.)
-**Exception requested:** §3 (the lakehouse reconciliation is a bounded exception to the preference for continuously reconciling controllers over jobs)
+**Exception granted (2026-12-04):** §3 (the lakehouse reconciliation is a bounded exception to the preference for continuously reconciling controllers over jobs), withdrawn when a production-ready Lakekeeper controller exists
+**Amended:** 2026-12-04 on acceptance: §11 is proven on `kakt local`, because the persistent RE test box was deleted (2026-12-03); object-storage specifics are proven on the first cloud spoke before data is enabled there. Local development uses ADR-119's `capabilities.lakehouse`.
 **Relates to:** ADR-014 (platform-owned stateful infrastructure), ADR-039 (ownership model), ADR-043 (authority model), ADR-115 (cluster acceptance), ADR-117 (OpenBao); Waypoint ADR-070 (the business ontology defines governed data products)
 
 ## Architecture at a glance
@@ -376,7 +377,7 @@ Other lifecycle rules:
 
 ### 11. Acceptance
 
-Acceptance is proven on the persistent RE test box, against Hetzner Object Storage, at the pinned versions:
+Acceptance is proven on a `kakt local` cluster at the pinned versions, against an S3-compatible object store. Before data is enabled on the first cloud spoke, items 1, 4, 11 and 13 are proven again there against Hetzner Object Storage, together with the storage profile and its credential handling:
 
 1. A static catalog and its OPA mapping are created, survive a Trino restart, and are removed with active queries drained. Nested namespaces work through Lakekeeper.
 2. **The lakehouse reconciliation:**

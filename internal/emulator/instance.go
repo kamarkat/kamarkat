@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -30,6 +31,13 @@ type Endpoints struct {
 	OpenFGA       string `json:"openfgaUrl,omitempty"`
 	OTLP          string `json:"otlpUrl,omitempty"`
 	MCP           string `json:"mcpUrl,omitempty"`
+	Lakekeeper    string `json:"lakekeeperUrl,omitempty"`
+	LakekeeperCatalog string `json:"lakekeeperCatalogUrl,omitempty"`
+	Trino         string `json:"trinoUrl,omitempty"`
+	OPA           string `json:"opaUrl,omitempty"`
+	LakehouseOpenFGA string `json:"lakehouseOpenfgaUrl,omitempty"`
+	LakehouseS3   string `json:"lakehouseS3Url,omitempty"`
+	QueryEventsCollector string `json:"queryEventsCollectorUrl,omitempty"`
 }
 
 // InstanceDescriptor is persisted to instance.json so any AI agent or test
@@ -49,6 +57,12 @@ type InstanceDescriptor struct {
 	StartedAt      time.Time      `json:"startedAt"`
 	Endpoints      Endpoints      `json:"endpoints"`
 	OpenFGAToken   string         `json:"openfgaToken,omitempty"`
+	LakehouseOpenFGAToken string  `json:"lakehouseOpenfgaToken,omitempty"`
+	LakehouseCatalogs []string    `json:"lakehouseCatalogs,omitempty"`
+	ReconcilerCredFile string     `json:"reconcilerCredFile,omitempty"`
+	ExecutorCredFile string       `json:"executorCredFile,omitempty"`
+	TrinoTruststorePath string    `json:"trinoTruststorePath,omitempty"`
+	TrinoTruststorePassword string `json:"trinoTruststorePassword,omitempty"`
 	Ports          map[string]int `json:"ports,omitempty"`
 }
 
@@ -175,22 +189,31 @@ func IsAlive(ctx context.Context, desc InstanceDescriptor) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// StopProcess terminates an existing instance's process group cleanly.
+// StopProcess terminates an existing instance cleanly, waiting for graceful
+// emulator teardown (including lakehouse Postgres database cleanup) before
+// falling back to SIGKILL on the process group.
 func StopProcess(desc InstanceDescriptor) error {
 	if desc.PID <= 0 {
 		return RemoveDescriptor(desc.Name)
 	}
+	// Signal the emulator daemon process directly so its Stop() handler can tear
+	// down child services and drop per-instance databases in clean order.
+	_ = syscall.Kill(desc.PID, syscall.SIGTERM)
+	waitTimeout := 10 * time.Second
+	if desc.Endpoints.Trino != "" || desc.Endpoints.Lakekeeper != "" {
+		waitTimeout = 30 * time.Second
+	}
+	deadline := time.Now().Add(waitTimeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(desc.PID, 0); err != nil {
+			_ = RemoveDescriptor(desc.Name)
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	target := desc.PID
 	if desc.PGID > 0 {
 		target = -desc.PGID
-	}
-	_ = syscall.Kill(target, syscall.SIGTERM)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(desc.PID, 0); err != nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 	_ = syscall.Kill(target, syscall.SIGKILL)
 	_ = RemoveDescriptor(desc.Name)
@@ -205,6 +228,10 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 			sslCertFile = candidate
 		}
 	}
+	appPrefix := strings.ToLower(strings.TrimSpace(desc.AppID))
+	if appPrefix == "" {
+		appPrefix = "app"
+	}
 	env := map[string]string{
 		"WAYPOINT_ENV":                    "emulated",
 		"IN_CLUSTER":                      "false",
@@ -215,11 +242,11 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		"KAKT_EMU_INSTANCE":               desc.Name,
 		"OIDC_ISSUER_URL":                 desc.Endpoints.OIDCIssuer,
 		"OIDC_JWKS_URL":                   desc.Endpoints.JWKS,
-		"OIDC_SERVICE_CLIENT_ID":          "waypoint-sdk",
+		"OIDC_SERVICE_CLIENT_ID":          appPrefix + "-sdk",
 		"OIDC_SERVICE_CLIENT_SECRET":      "kakt-emu-service-secret",
 		"OIDC_BACKEND_PROJECT_ID_CREDITS": "credits",
 		"OIDC_BACKEND_PROJECT_ID_BILLING": "billing",
-		"WAYPOINT_ID_TOKEN_AUDIENCE":      "waypoint-bff",
+		"WAYPOINT_ID_TOKEN_AUDIENCE":      "local-bff",
 		"AGENT_GATEWAY_URL":               desc.Endpoints.Gateway,
 		"CALLBACK_PUBLIC_BASE_URL":        desc.Endpoints.Gateway,
 		"PREVIEW_ACCESS_URL":              desc.Endpoints.PreviewAppAPI,
@@ -234,7 +261,7 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		"SANDBOX_CPU_REQUEST":             "150m",
 		"SANDBOX_MEMORY_REQUEST":          "384Mi",
 		"SANDBOX_EPHEMERAL_STORAGE_REQUEST": "512Mi",
-		"AGENT_VAULT_SECRET_NAME":         "waypoint-agent-vault-secrets",
+		"AGENT_VAULT_SECRET_NAME":         appPrefix + "-agent-vault-secrets",
 		"K8S_AGENT_VAULT_IMAGE":           "infisical/agent-vault:0.38.0@sha256:fc6543c6eba800ba29365ed7813fc14ed9cf5bef5c4dba67aa63b761d4893c54",
 	}
 	if desc.Endpoints.Credits != "" {
@@ -250,6 +277,35 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		if desc.OpenFGAToken != "" {
 			env["OPENFGA_API_TOKEN"] = desc.OpenFGAToken
 			env["FGA_API_TOKEN"] = desc.OpenFGAToken
+		}
+	}
+	if desc.Endpoints.Trino != "" {
+		env["TRINO_URL"] = desc.Endpoints.Trino
+		env["TRINO_CA_BUNDLE"] = sslCertFile
+		if desc.TrinoTruststorePath != "" {
+			env["TRINO_TRUSTSTORE_PATH"] = desc.TrinoTruststorePath
+			env["TRINO_TRUSTSTORE_PASSWORD"] = desc.TrinoTruststorePassword
+		}
+		if desc.Endpoints.Lakekeeper != "" {
+			env["LAKEKEEPER_URL"] = desc.Endpoints.Lakekeeper
+		}
+		if desc.Endpoints.LakekeeperCatalog != "" {
+			env["LAKEKEEPER_CATALOG_URL"] = desc.Endpoints.LakekeeperCatalog
+		}
+		if desc.Endpoints.OPA != "" {
+			env["OPA_URL"] = desc.Endpoints.OPA
+		}
+		if desc.Endpoints.QueryEventsCollector != "" {
+			env["TRINO_QUERY_EVENTS_URL"] = desc.Endpoints.QueryEventsCollector
+		}
+		if desc.ReconcilerCredFile != "" {
+			env["RECONCILER_CREDENTIALS_FILE"] = desc.ReconcilerCredFile
+		}
+		if desc.ExecutorCredFile != "" {
+			env["EXECUTOR_CREDENTIALS_FILE"] = desc.ExecutorCredFile
+		}
+		if len(desc.LakehouseCatalogs) > 0 {
+			env["LAKEHOUSE_CATALOG"] = desc.LakehouseCatalogs[0]
 		}
 	}
 	for k, v := range desc.Ports {

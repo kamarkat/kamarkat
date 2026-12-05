@@ -53,7 +53,7 @@ func (o *OIDCServer) MintToken(req TokenRequest) (string, error) {
 		req.Subject = "emu-user-1"
 	}
 	if req.Azp == "" {
-		req.Azp = "waypoint-bff"
+		req.Azp = "local-bff"
 	}
 	if req.TenantID == "" {
 		req.TenantID = "local"
@@ -75,7 +75,7 @@ func (o *OIDCServer) MintToken(req TokenRequest) (string, error) {
 	if len(req.Audience) > 0 {
 		claims["aud"] = req.Audience
 	} else {
-		claims["aud"] = []string{"waypoint", req.Azp}
+		claims["aud"] = []string{"local-app", req.Azp}
 	}
 	if req.Email != "" {
 		claims["email"] = req.Email

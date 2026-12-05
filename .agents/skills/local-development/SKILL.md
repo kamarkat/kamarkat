@@ -1,0 +1,114 @@
+---
+name: local-development
+description: Design, build, debug, and enhance Cluster Parity Mode (`kakt local`) without breaking cloud providers (`hetzner`, `hybrid`) or breaching security and parity assumptions. Use whenever modifying `internal/kakt-cli/local/`, `LocalProvider` (`internal/kakt-cli/bootstrap/provider_local.go`), local bundle packaging, host-to-cluster bridges, single-node kind/Cilium behaviour, or any shared orchestrator/manifest path touched for local development.
+---
+
+# Local Development (`kakt local`)
+
+`kakt local` implements **Cluster Parity Mode**, not a lightweight mock. A local box runs the **same published bundle (or content-hashed dev bundle), controllers, admission policies, CNI policies, OpenBao PKI, CloudNativePG databases, and Argo CD boundaries** as a cloud box. Only external infrastructure that cannot exist on a laptop is substituted, and every substitution is explicit, isolated, and excluded from production claims.
+
+> **Scope check (`local` vs `emu` vs `release`):** This skill governs **`kakt local`** (kind + Cilium Cluster Parity Mode). If you are modifying **`kakt emu`** (Agent Sandbox Mode — `internal/emulator/`, `internal/platform/`, `cmd/kakt/emu.go`), read `.agents/skills/emu-development/SKILL.md` instead. If you are cutting/promoting an official platform bundle release, read `.agents/skills/release/SKILL.md`.
+
+Before editing code, read the architecture map (`references/architecture-and-boundaries.md`) and the failure catalogue (`references/traps.md`). Almost every subtle failure in local mode comes from "fixing" a symptom in a way that either breaks cloud parity or skips one of the packaging/embedding steps below.
+
+---
+
+## Core Principles (Non-Negotiable Ground Assumptions)
+
+### 1. Real controllers over hollow APIs
+Never stub a platform dependency just to pass a single check, and never weaken cloud operator error handling to tolerate missing components locally.
+- The management cluster runs real **Cluster API core (`cluster-api` + `kubeadm` bootstrap + `kubeadm` control-plane)** via `LocalProvider.CAPIProviders()`, installed through the shared `capi-init` and `OnCAPIInit` path — never bare CRDs alone.
+- Network policy (Cilium), Kyverno admission, External Secrets Operator, OpenBao PKI, and CNPG run as real components. Never pass `--network-policy=none` or weaken `hub-operator` (`NoMatchError` checks, etc.) to accommodate local mode.
+
+### 2. Cloud invariance is enforced in code and tests
+Cloud providers (`hetzner`, `hybrid`) must render and behave **identically** with local support present.
+- Put laptop lifecycle, containers, certificates, and substitutes under `internal/kakt-cli/local/` or `LocalProvider` (`internal/kakt-cli/bootstrap/provider_local.go`).
+- Any local branch unavoidable in shared code (`orchestrator.go`, `infraname.go`, `seed.go`) **must key on `provider == constants.ProviderLocal`** (or provider capability/provider list), **never on an environment variable**.
+- Every local-only branch in shared code requires a **unit test proving the cloud path renders unchanged** (e.g., `TestScaleCiliumOperatorPreservesCloudRollingUpdate`, `TestHubIngressAddressProviderGating`, `TestRecordInfrastructureNameSkipsWhenNoInfraProvider` in `internal/kakt-cli/bootstrap/provider_local_test.go`).
+
+### 3. Keep the laptop harness out of platform namespaces and the bundle
+The platform bundle (`manifests/`) must stay clean of developer-laptop plumbing.
+- Host containers (`kakt-local-registry-<name>`, `kakt-local-gitea-<name>`) and in-cluster developer substitutes (SeaweedFS S3, selectorless `ClusterIP` Services + `EndpointSlice` bridges `kakt-local-registry` and `kakt-local-gitea`) belong in **`platform-local-infra`**, never `platform-ops`, `platform-data`, or `kube-system`.
+- `manifests/providers/local` (`infrastructure-provider-local`) contains only platform configuration (Cilium values, `StorageClass`, runtime class) that passes the normal packaging gates. Host tools (`kind`, `cilium`, `mkcert`, Gitea, registry, SeaweedFS) are managed by `kakt local`.
+
+### 4. Do not mask image or platform defects locally
+Platform and service images run from **immutable CI-published digests**.
+- Never work around `amd64`-only OCI images on Apple Silicon with local `docker build`, `kind load`, `--platform=linux/amd64` hacks, or tag rewriting.
+- When an OCI index (`linux/amd64` only) fails with `ImagePullBackOff` on `linux/arm64`, fix the upstream multi-arch publishing workflow (`docker-bake.hcl` / `platforms:`) and report the exact list of `amd64`-only digests rather than shipping a laptop workaround.
+
+### 5. Own shared bugs honestly
+Local testing frequently surfaces real bugs on the cloud path (for example, `openbao.issuerFor` blindly picking `keys[len-1]` when `set-signed` imports a `[intermediate, root]` two-certificate chain).
+- When a fix touches shared cloud logic (`internal/kakt-cli/openbao/`, `bootstrap/`, `tenant/`), isolate it in its **own commit**, explain clearly how it changes cloud behaviour, and cover every arrival/execution order in tests.
+
+### 6. Fail closed on non-kind clusters and keep secrets out of Git
+- Every local substitute (`local` provider, local escrow, custody auto-signing, preview-access local mode) **must refuse to run** against any node whose `spec.providerID` does not start with `kind://`.
+- Instance state, local TLS CAs, root custody keys, escrow archives, Gitea repos, and kubeconfigs live exclusively under `~/.kamarkat/local/<name>/` — **never** inside the Kamarkat workspace or committed to the box GitOps repository.
+
+---
+
+## Development Workflow
+
+Follow this order before writing code or starting a cluster run:
+
+1. **Classify the change.** Decide whether it belongs in:
+   - **Laptop harness** (`internal/kakt-cli/local/`): container lifecycle, kind config, registry TLS, Service/EndpointSlice bridges, local custody, dev bundle push.
+   - **Local provider driver** (`internal/kakt-cli/bootstrap/provider_local.go`): Cilium single-node overrides, `CAPIProviders()`, `OnCAPIInit`, topology recording.
+   - **Shared orchestrator / OpenBao / packaging** (`bootstrap/orchestrator.go`, `bootstrap/infraname.go`, `openbao/`, `tenant/`): requires explicit provider gating + cloud-invariance test, or a separate shared-fix commit.
+   - **Platform bundle** (`manifests/providers/local/`, `manifests/argocd/environment-manager/`): must pass `inline-charts` / `bundle-chart.sh` parity for all providers.
+2. **Check provider parity and single-node physics first.**
+   - Does the pod use `hostNetwork: true`, `hostPort`, `podAntiAffinity`, or a PodDisruptionBudget that deadlocks a 1-node `RollingUpdate`?
+   - Does an in-cluster consumer (`argocd-repo-server`, `kubelet` containerd) talk to a host container via Service DNS (`kakt-local-registry.platform-local-infra.svc.cluster.local`) instead of host `localhost`? If so, do TLS leaf SANs, containerd `hosts.toml`, and `argocd-tls-certs-cm` all agree on that exact FQDN?
+3. **Run fast targeted Go tests before touching a cluster.**
+   ```bash
+   go test -count=1 ./internal/kakt-cli/local/... ./internal/kakt-cli/bootstrap/... ./internal/kakt-cli/openbao/... ./internal/kakt-cli/tenant/... ./cmd/kakt/...
+   ```
+   Do not run repo-wide preflight suites (`scripts/validate/run.sh preflight`) for routine local-provider iteration unless validating a packaging change.
+4. **Build cleanly and choose the right feedback loop (avoid stale binaries and 60m resets).**
+   - **`make build` is mandatory after editing `manifests/`, `scripts/`, or Go code.** `make build` runs `scripts/package/embed-platform-assets.sh` to bake 300+ files into `internal/platform/embedded/` before compiling `./bin/kakt`. Running an un-rebuilt `./bin/kakt` executes stale embedded scripts/manifests even if your working tree looks updated.
+   - **Chart/bundle edits require a new dev bundle digest.** `PackageAndPushLocalBundle` hashes your working tree into `0.0.0-dev.<sha>.dirty.<8hex>`. Re-running `./bin/kakt local up --bundle-version <old>` skips re-packaging; omit `--bundle-version` (or patch the live ApplicationSet/restart `up` cleanly) when testing chart template changes.
+   - **Match the check to the change:**
+
+| What you changed | Minimum verification | Needs `kakt local reset`? |
+| :--- | :--- | :--- |
+| Go logic in `local/` or `bootstrap/` only | `go test -count=1 ./internal/kakt-cli/local/... ./internal/kakt-cli/bootstrap/...` + `make build` | Only if testing fresh Day-0 or `kind` node config |
+| `environment-manager` Helm templates / descriptors | `bash scripts/validate-component-descriptors.sh` (or `helm template` from `bundle-chart.sh`) + `make build` | Resume/re-run `local up` (without `--bundle-version`) to push a new `dirty.<hash>` digest |
+| Post-`boundary-02` phase / `hub-operator` secret inputs | Fix inputs/state + `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **No** — `bootstrap-mgmt` resumes from the last incomplete phase in `gitops/.state/` |
+| CNI config, `kind-config.yaml`, or corrupted Docker restart (`Cilium deleteQueue`) | `./bin/kakt local reset --name <name>` then `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **Yes** — full ~45–60m cold bringup |
+
+   - **Pre-flight Docker VM hygiene before blaming Kubernetes:** A full `local up` pull+boot uses ~5.5–7.5 GiB RAM inside kind plus QEMU for any `amd64`-only single-manifest images (`postgres-partman:18`, `hub-operator`). Check `docker stats --no-stream` and `docker system df` first; prune unused images/build cache and shut down competing kind clusters on a ~16 GiB Docker VM so leader-election leases (`kube-controller-manager`, `cnpg`) do not starve.
+
+---
+
+## Release, Commits, and RE Handoff Contract
+
+Even a small `local` fix sits inside a strict multi-consumer release contract. Follow these rules so you do not break cloud boxes or concurrent contributors:
+
+1. **`SKIP_PREFLIGHT=1` + `0.0.0-dev.*.dirty.*` is dev-loop only:** Never report a `SKIP_PREFLIGHT=1` dirty-tag run as passing a Phase 1 exit gate. Final exit gates run against an immutable published bundle and CI-built multi-arch digests, with the Release Engineer (RE) running `scripts/validate/run.sh preflight`.
+2. **Split commits by ownership (`git commit --only`):**
+   - Put shared cloud-path fixes (e.g., `internal/kakt-cli/openbao/sign.go`) in their **own commit**, explaining the exact cloud impact and proving both/all code paths in tests.
+   - Put packaging/`environment-manager` fixes separately from `local/`-only commits.
+   - Check `git status -s` and `git diff --cached` before every commit: other active workstreams (such as `internal/emulator/*`, `go.mod`, `docs/`, `.agents/`) may have staged or untracked files on disk — **never** run `git commit -a` or include them.
+3. **Never push directly:** Leave clean, path-limited local commits on `main` for the RE to review and push.
+
+---
+
+## Anti-Patterns vs Required Patterns
+
+| Anti-Pattern | Required Pattern | Why |
+| :--- | :--- | :--- |
+| Gating shared behaviour on `KAKT_LOCAL=1` or `WAYPOINT_ENV=local` | Gate on `o.providerName() == constants.ProviderLocal` (or `Provider` method) + unit test for `hetzner`/`hybrid` | Env vars leak across runs and obscure cloud vs local contracts |
+| Installing bare CAPI CRDs without controllers | Return real `cluster-api` + `kubeadm` providers from `LocalProvider.CAPIProviders()` | Hollow APIs fake readiness instead of testing real `hub-operator` reconciliation |
+| Injecting Gitea/registry bridges into `platform-ops` | Put selectorless `Service` + `EndpointSlice` in `platform-local-infra` | Keeps laptop harness isolated from platform namespaces (WP5) |
+| Building images locally or `kind load` on ARM64 | Consume published OCI digests; list `amd64`-only digests and fix multi-arch CI | Parity mode tests the real released artifacts |
+| Fixed dirty tag (`0.0.0-dev.<sha>-dirty`) across edits | Hash tracked diffs + untracked contents (`0.0.0-dev.<sha>.dirty.<8hex>`) | Immutable OCI digests + Argo CD revision caches never go stale |
+| Widening a platform `NetworkPolicy` for local plumbing | Test real connectivity; if blocked, report the policy — never weaken isolation | Security boundaries must enforce identically locally and in prod |
+| Touching `cloud` custody/OpenBao code in a giant local-WIP commit | Split shared fixes (`sign.go`) into their own commit with dual-path tests | RE and cloud reviewers must audit shared behaviour changes separately |
+
+---
+
+## References
+
+| File | When to read |
+| :--- | :--- |
+| `references/architecture-and-boundaries.md` | Exact component map (`local/`, `provider_local.go`), `platform-local-infra` bridges, TLS SANs, dev bundle versioning, and provider invariants |
+| `references/traps.md` | Failure modes encountered building `kakt local` (single-node `RollingUpdate` deadlocks, two-cert OpenBao chains, VM resource starvation, Cilium `deleteQueue`, multi-arch OCI indexes) |

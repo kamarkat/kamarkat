@@ -11,7 +11,8 @@
 | `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, and resolved ports. |
 | `kakt emu down [-n name | --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
 | `kakt emu find-port [preferred]` | Finds an open TCP port starting from `preferred`, logging `"info port X is already in use. trying Y instead"` when busy. |
-| `kakt emu check-project [dir]` | Scans a repository and prints JSON compatibility findings (`supported` vs `partial`). |
+| `kakt emu fetch lakehouse [--offline-dir dir]` | Downloads, SHA-256 verifies, and builds from pinned source all lakehouse runtimes (`versitygw`, `Lakekeeper`, `Trino 484`, `OLake v1.2.2` + non-SNAPSHOT writer jar, JDKs, Go, Maven) into the shared cache outside instance `stateDir`. |
+| `kakt emu check-project [dir] [--config file]` | Scans a repository and prints JSON compatibility findings (`supported`, `partial`, or `unsupported` prerequisites). |
 | `kakt install-skill kakt-emulator [dir]` | Installs this `.agents/skills/kakt-emulator/` skill bundle into `dir` (defaults to current working directory). |
 | `kakt emu install-skill [dir]` | Alias for `kakt install-skill kakt-emulator [dir]`. |
 
@@ -21,10 +22,10 @@ All omitted fields fall back to `DefaultConfig()`:
 
 ```yaml
 name: default                          # instance name (state dir: ~/.kamarkat/emulator/<name> or KAKT_EMU_STATE_DIR)
-namespace: tenant-local-waypoint       # tenant workload namespace (auto-labeled with app-id=<appId>)
+namespace: tenant-local-app            # tenant workload namespace (auto-labeled with app-id=<appId>)
 platformNamespace: platform-ops        # platform control namespace
 tenantId: local
-appId: waypoint
+appId: app
 appOrigin: http://127.0.0.1:3002       # allowed CORS / origin for preview & gateway
 previewDomain: preview.localhost
 networkPolicy: cilium                  # userspace NetworkPolicyGuard mode
@@ -52,6 +53,19 @@ capabilities:
   openfga: false       # Set true to enable in-process OpenFGA 1.14.x API (`OPENFGA_API_URL`, `OPENFGA_API_TOKEN`)
   observability: true  # OTLP receiver endpoint
   platformMcp: true    # /__emu/mcp endpoint
+  lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
+
+# Optional ADR-118 lakehouse configuration when capabilities.lakehouse: true
+lakehouse:
+  sourcePostgresUrl: postgres://user:pass@127.0.0.1:5432/postgres    # PG >= 18, wal_level=logical, CREATEDB+REPLICATION
+  analyticsPostgresUrl: postgres://user:pass@127.0.0.1:5433/postgres # PG >= 18, CREATEDB+pg_create_subscription
+  offlineCacheDir: /path/to/cache                                    # Optional shared artifact cache override
+  javaHome25: /path/to/temurin-25                                    # Trino 484 JVM (separate from JDK 17)
+  javaHome17: /path/to/temurin-17                                    # OLake 1.2.2 JVM (never forced onto Java 25)
+  catalogs: [local_app]
+  resolutionWindowMinutes: 1440
+  artifactMirrors:
+    olake-source: file:///path/to/olake-4a8fd2432e89a13d743d08a4934ba3d9ddd8a59a.tar.gz # checked against embedded SHA-256 pin only
 
 # Maps @sha256:-pinned container images to local commands for EphemeralJob Process Workload Runner
 imageMap:
@@ -60,10 +74,15 @@ imageMap:
     workdir: /path/to/repo/agent
     env:
       MY_VAR: "value"
+    # Optional per-pod dynamic port allocations (overriding static ports across concurrent pods)
+    # Note: COMPUTER_APP_PORT (when AGENT_SDK_COMPUTER=1) and APP_SERVER_PORT (when set) are auto-allocated
+    localPortEnvs: ["MY_SIDECAR_PORT"]
+    # Optional static loopback port(s) allowlisted in this pod's PodProxy only (single-session images)
+    localPorts: [4100]
 
 # Secrets pre-populated in agent-vault / Kubernetes Secrets
 secrets:
-  waypoint-agent-vault-secrets:
+  app-agent-vault-secrets:
     OPENAI_API_KEY: "test-key"
 ```
 

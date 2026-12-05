@@ -10,7 +10,7 @@ description: >
   PreviewAccess, ValidatingAdmissionPolicy, 403/409/501 responses, or running a
   compatibility check ("will this repo work on kakt emu?").
   Do NOT use for full Kind/k3d cluster-parity VM setups or production hub/spoke deploys.
-version: 2
+version: 3
 ---
 
 # Kamarkat Emulator (`kakt emu`) — Agent Sandbox Mode
@@ -18,7 +18,10 @@ version: 2
 Pre-built local platform control plane and sandbox runtime running in a single
 host OS process with `envtest` (`kube-apiserver` + `etcd`), Kamarkat's real
 Go controllers/webhooks, OIDC/AgentGateway, Formance/Lago capability mocks,
-agent-vault, S3/workspace-sync, and the Process Workload Runner.
+in-process OpenFGA 1.14, optional ADR-118 Iceberg lakehouse platform services
+(`versitygw`, `Lakekeeper 0.15.1` + dedicated OpenFGA, `Trino 484` + OPA bridge,
+`OLake 1.2.2`, CNPG 1.30.1 two-PG18 logical replication), agent-vault,
+S3/workspace-sync, and the Process Workload Runner.
 
 ## Pre-flight checks
 
@@ -47,9 +50,11 @@ Read only the reference needed for the current task:
 
 - **Verify readiness and identity before running tests.** Confirm `GET $KAKT_EMU_URL/__emu/health` returns `200`, `kubectl get ns` succeeds with the instance `KUBECONFIG`, and OIDC token minting works before debugging downstream app errors.
 - **Scope environment per run.** Prefer `kakt emu run -- <cmd>`, `kakt emu ensure`, or a subshell `( eval "$(kakt emu env --name <name>)" && ... )` rather than mutating `~/.zshrc` or overwriting project `.env` files permanently.
-- **Never disable TLS verification.** Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, `verify=False`, or `curl -k`. Use `NODE_EXTRA_CA_CERTS` (`ca.crt`) and `SSL_CERT_FILE` (`ca-bundle.crt`).
+- **Never disable TLS verification.** Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, `verify=False`, or `curl -k`. Use `NODE_EXTRA_CA_CERTS` (`ca.crt`), `SSL_CERT_FILE` (`ca-bundle.crt`), and (for JVMs/lakehouse) `TRINO_TRUSTSTORE_PATH` (`cacerts.p12`).
+- **Pre-fetch pinned lakehouse runtimes when using `capabilities.lakehouse: true`.** Run `kakt emu fetch lakehouse` (cached outside instance `stateDir` and verified by SHA-256) and supply both Java 25 (Trino 484) and Java 17 (OLake 1.2.2) plus two PostgreSQL 18 servers.
 - **Keep `@sha256:` image digests intact.** Admission rejects unpinned `:latest` tags on `EphemeralJob`; map pinned images to host commands via `imageMap` in `kamarkat-emu.yaml`.
 - **Inspect control endpoints before guessing.** Query `GET $KAKT_EMU_URL/__emu/events` for admission/network denials, `GET $KAKT_EMU_URL/__emu/logs/<ns>/<pod>` for sandbox logs, and `GET $KAKT_EMU_URL/__emu/census` + `POST $KAKT_EMU_URL/__emu/reset` between test runs.
+- **No arbitrary `NO_PROXY` for loopback sidecars; bind per-pod ports and bypass proxy for pod-local calls.** `PodRunner` injects `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` with no `NO_PROXY` so shared host services on `127.0.0.1` (`:3000`, databases) remain guarded under ADR-106. For in-pod subprocesses/sidecars (such as a session computer or dev app server), pass `trust_env=False` / `proxy=None` on pod-local loopback HTTP/WebSocket clients AND honor per-pod allocated port env vars (`COMPUTER_APP_PORT`, `APP_SERVER_PORT`, or `imageMap.<ref>.localPortEnvs`) so concurrent pods do not collide on fixed ports like `:4100` (each pod's own `PodProxy` allowlists only that pod's allocated loopback ports).
 - **Treat `501 Not Implemented` accurately.** HTTP `501` on billing, credits, or gateway routes means a capability is disabled in `kamarkat-emu.yaml` or an operation (e.g. Gotenberg PDF rendering) is intentionally unimplemented — do not retry as a transient error or misdiagnose as auth failure.
 
 ## Security
@@ -62,5 +67,5 @@ Read only the reference needed for the current task:
 
 - **Ephemeral state:** `envtest` Kubernetes objects, S3 objects, workspace-sync snapshots, and Formance/Lago balances live in memory for the daemon lifetime (`snapshot`/`restore` work across `ensure --restore`, not across cold reboots after `/__emu/snapshot` state is removed).
 - **Host-process sandboxing (no gVisor/cgroups):** The Process Workload Runner executes `imageMap` commands as local OS child processes without `RuntimeClass: sandboxed` kernel isolation or Linux cgroup enforcement.
-- **HTTP-layer network policy only:** `CiliumNetworkPolicy` enforcement runs through `HTTP_PROXY`/`HTTPS_PROXY` (`NetworkPolicyGuard`). Direct non-HTTP L4 sockets bypass the proxy.
+- **HTTP-layer network policy only:** `CiliumNetworkPolicy` enforcement runs through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (`NetworkPolicyGuard`). Direct non-HTTP L4 sockets bypass the proxy, while env-aware clients targeting pod-local loopback ports traverse `PodProxy` (which blocks `127.0.0.1` except that pod's own allocated local ports) unless configured with `trust_env=False` / `proxy=None`.
 - **Subset of billing routes:** Gotenberg PDF rendering and unimplemented gateway/billing provider routes return `501` (OpenFGA is supported in-process via `capabilities.openfga: true`).

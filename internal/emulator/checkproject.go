@@ -1,6 +1,7 @@
 package emulator
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -19,6 +20,12 @@ type CompatibilityFinding struct {
 // CheckProject scans dir for Kamarkat CRDs, capability flags, and Helm/auth
 // usage and returns a structured compatibility report (modeled on aws-emulator check-project).
 func CheckProject(dir string) ([]CompatibilityFinding, error) {
+	return CheckProjectWithConfig(context.Background(), dir, "")
+}
+
+// CheckProjectWithConfig scans dir and optionally evaluates a specific kamarkat-emu.yaml
+// using the exact same shared prerequisite checker as `kakt emu up`.
+func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]CompatibilityFinding, error) {
 	findings := map[string]CompatibilityFinding{}
 	skipDirs := map[string]bool{".git": true, "node_modules": true, "dist": true, "bin": true, "vendor": true, "reference-projects": true}
 
@@ -38,8 +45,12 @@ func CheckProject(dir string) ([]CompatibilityFinding, error) {
 		{"openfga", "authorization: OpenFGA", "supported", "In-process OpenFGA 1.14 engine (capabilities.openfga: true) with memory store, preshared key & snapshot/restore"},
 		{"agent-vault", "secret-delivery: agent-vault", "supported", "agent-vault /v1/* endpoints & CA distribution supported"},
 		{"workspacePersistence", "storage: workspace-sync + S3", "supported", "In-memory S3 + workspace-sync HTTP endpoints (/checkpoint, /flush, /restore)"},
+		{"lakehouse", "capability: lakehouse (ADR-118)", "supported", "Supervised versitygw v1.11.0, Lakekeeper 0.15.1 + OpenFGA, Trino 484 + OPA bridge, OLake 1.2.2, CNPG 1.30.1 Publication/Subscription"},
+		{"publications.postgresql.cnpg.io", "postgresql.cnpg.io/Publication+Subscription", "supported", "Pinned CNPG 1.30.1 CRDs + real PostgreSQL 18 logical replication with column allowlists"},
+		{"trino-http-event-listener", "lakehouse/query-events (ADR-118 §8)", "supported", "Built-in Trino HTTP event listener writing traceToken records to <stateDir>/lakehouse/query-events.jsonl"},
 	}
 
+	lakehouseDetected := false
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -65,6 +76,9 @@ func CheckProject(dir string) ([]CompatibilityFinding, error) {
 			return nil
 		}
 		text := string(raw)
+		if strings.Contains(text, "lakehouse") || strings.Contains(text, "Lakekeeper") || strings.Contains(text, "publications.postgresql.cnpg.io") {
+			lakehouseDetected = true
+		}
 		for _, p := range patterns {
 			if _, exists := findings[p.feature]; exists {
 				continue
@@ -85,9 +99,55 @@ func CheckProject(dir string) ([]CompatibilityFinding, error) {
 		return nil, err
 	}
 
+	resolvedCfgPath := cfgPath
+	if resolvedCfgPath == "" {
+		candidate := filepath.Join(dir, "kamarkat-emu.yaml")
+		if _, sErr := os.Stat(candidate); sErr == nil {
+			resolvedCfgPath = candidate
+		}
+	}
+	if resolvedCfgPath != "" {
+		cfg, cErr := LoadConfig(resolvedCfgPath)
+		if cErr != nil {
+			findings["lakehouse/config"] = CompatibilityFinding{
+				Feature: "lakehouse/config",
+				Status:  "unsupported",
+				Note:    cErr.Error(),
+				File:    resolvedCfgPath,
+			}
+		} else if cfg.Capabilities.Lakehouse {
+			lakehouseDetected = true
+			for _, f := range lakehouseFidelityRows() {
+				findings[f.Feature] = f
+			}
+			rep := CheckLakehousePrerequisites(ctx, cfg)
+			for _, d := range rep.Diagnostics {
+				findings[d.Feature] = d
+			}
+		}
+	} else if lakehouseDetected {
+		for _, f := range lakehouseFidelityRows() {
+			findings[f.Feature] = f
+		}
+	}
+
 	out := make([]CompatibilityFinding, 0, len(findings))
 	for _, f := range findings {
 		out = append(out, f)
 	}
 	return out, nil
+}
+
+func lakehouseFidelityRows() []CompatibilityFinding {
+	return []CompatibilityFinding{
+		{Feature: "ADR-118 §1 Network privacy", Status: "partial", Note: "Loopback listeners and HTTP egress proxy enforced; PostgreSQL and S3 traffic bypass the proxy"},
+		{Feature: "ADR-118 §2 Fixed resources & namespace layout", Status: "supported", Note: "Project, Warehouse, _raw, tenants, static catalog, and OPA mapping seeded and reconciled"},
+		{Feature: "ADR-118 §3 Lakehouse reconciliation", Status: "supported", Note: "envtest coordination.k8s.io/v1 Lease-locked idempotent reconciler repairs drift and redacts credentials"},
+		{Feature: "ADR-118 §5 Projection & logical replication", Status: "supported", Note: "Real PG 18 Publication/Subscription with column allowlists, no TRUNCATE, and OLake slot"},
+		{Feature: "ADR-118 §6 Impersonation & OPA policies", Status: "supported", Note: "Real Trino oidc~<sub> impersonation rules, Lakekeeper OPA bridge v0.15.1, SECURITY INVOKER views, and executor operation policy"},
+		{Feature: "ADR-118 §7 Query limits & resource groups", Status: "supported", Note: "Real Trino resource groups disallowing caller session/group overrides"},
+		{Feature: "ADR-118 §8 OpenLineage & query events", Status: "partial", Note: "OpenLineage logged to supervisor console (Loki delivery partial); query events use built-in HTTP listener to query-events.jsonl"},
+		{Feature: "ADR-118 §9 Capacity", Status: "partial", Note: "JVM memory capped (-Xmx); production capacity not benchmarked"},
+		{Feature: "ADR-118 §11.13 CNPG backup/restore", Status: "unsupported", Note: "CNPG backup and restore is out of scope for emulator"},
+	}
 }

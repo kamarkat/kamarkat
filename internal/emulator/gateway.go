@@ -98,9 +98,9 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 		if r.Header.Get("Authorization") == "" {
 			if tok, err := g.OIDC.MintToken(TokenRequest{
 				Subject:  "emu-user-1",
-				Azp:      "waypoint-bff",
+				Azp:      "local-bff",
 				TenantID: g.TenantID,
-				Email:    "emu@waypoint.local",
+				Email:    "emu@local.dev",
 				Roles:    []string{"platform_admin"},
 			}); err == nil {
 				r.Header.Set("Authorization", "Bearer "+tok)
@@ -113,10 +113,10 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 			if r.Header.Get("Authorization") == "" && (!strings.HasPrefix(r.URL.Path, "/api/v1/auth/") || r.URL.Path == "/api/v1/auth/me") {
 				if tok, err := g.OIDC.MintToken(TokenRequest{
 					Subject:  "emu-user-1",
-					Azp:      "waypoint-bff",
-					Audience: []string{"waypoint-bff"},
+					Azp:      "local-bff",
+					Audience: []string{"local-bff"},
 					TenantID: g.TenantID,
-					Email:    "emu@waypoint.local",
+					Email:    "emu@local.dev",
 					Roles:    []string{"platform_admin"},
 				}); err == nil {
 					r.Header.Set("Authorization", "Bearer "+tok)

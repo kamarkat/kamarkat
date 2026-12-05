@@ -26,7 +26,7 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `WAYPOINT_ENV` / `IN_CLUSTER` | Set to `emulated` and `false` respectively. |
 | `KUBECONFIG` / `K8S_NAMESPACE` | Path to per-instance kubeconfig and tenant namespace. |
 | `KAKT_EMU_URL` / `KAKT_EMU_INSTANCE` | HTTP base URL for `/__emu/*` control routes and instance name. |
-| `OIDC_ISSUER_URL` / `OIDC_JWKS_URL` | Local RS256 OIDC issuer & JWKS endpoints (`OIDC_SERVICE_CLIENT_ID=waypoint-sdk`). |
+| `OIDC_ISSUER_URL` / `OIDC_JWKS_URL` | Local RS256 OIDC issuer & JWKS endpoints (`OIDC_SERVICE_CLIENT_ID=<appId>-sdk`). |
 | `AGENT_GATEWAY_URL` / `CALLBACK_PUBLIC_BASE_URL` | Local AgentGateway endpoint enforcing JWT/headers/CEL rules. |
 | `PREVIEW_ACCESS_URL` / `PREVIEW_HOST_URL` | PreviewAccess API and preview proxy host (`preview.localhost`). |
 | `S3_ENDPOINT` / `WORKSPACE_SYNC_URL` | In-memory S3 endpoint and `/checkpoint`, `/flush`, `/restore` sync service. |
@@ -34,6 +34,9 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` | TLS trust paths (see below). |
 | `CREDITS_URL` / `PROVIDER_BILLING_BASE_URL` | Present when `capabilities.credits` / `capabilities.billing` are enabled. |
 | `OPENFGA_API_URL` / `OPENFGA_API_TOKEN` (+ `FGA_API_*`) | Present when `capabilities.openfga` is enabled (`OPENFGA_MAX_TUPLES_PER_WRITE=100`); unreachable from sandboxes. |
+| `TRINO_URL` / `TRINO_CA_BUNDLE` / `TRINO_TRUSTSTORE_PATH` / `TRINO_TRUSTSTORE_PASSWORD` | Present when `capabilities.lakehouse` is enabled; points JVMs/Python at the instance PKCS12 truststore + Trino coordinator (`NetworkPolicyGuard` blocks sandbox egress to lakehouse ports). |
+| `LAKEKEEPER_URL` / `LAKEKEEPER_CATALOG_URL` / `OPA_URL` / `TRINO_QUERY_EVENTS_URL` / `LAKEHOUSE_CATALOG` | Lakehouse catalog, OPA bridge (`trino.allow` + `trino_platform.allow`), and file-backed query-event collector (`query-events.jsonl`). |
+| `RECONCILER_CREDENTIALS_FILE` / `EXECUTOR_CREDENTIALS_FILE` | Mode-`0600` JSON credential files for trusted application reconciler/executor workloads (never S3 root or PG replication secrets). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `KAMARKAT_MCP_URL` | OTLP receiver and `/__emu/mcp` endpoint. |
 
 ## 3. Trusting TLS certificates cleanly
@@ -62,7 +65,7 @@ kubectl get ns "$K8S_NAMESPACE" --show-labels
 # 3. Mint an RS256 OIDC JWT and test AgentGateway
 TOKEN=$(curl -fsS -X POST "$KAKT_EMU_URL/__emu/auth/token" \
   -H 'Content-Type: application/json' \
-  -d '{"subject":"user-1","azp":"waypoint-bff","tenantId":"local"}' | jq -r '.token // .access_token')
+  -d '{"subject":"user-1","azp":"local-bff","tenantId":"local"}' | jq -r '.token // .access_token')
 curl -fsS -H "Authorization: Bearer $TOKEN" "$AGENT_GATEWAY_URL/api/test"
 ```
 
