@@ -9,7 +9,19 @@ description: Build, debug, and enhance `kakt emu` (Agent Sandbox Mode) — `inte
 
 It is **not** a hollow HTTP mock, and it is **not** a fork of production platform logic. Every shortcut taken "just to make the emulator green" hides bugs until production deploy or fractures ownership between `internal/emulator/` and `internal/platform/`.
 
-Before editing code, read `references/architecture-and-boundaries.md` and `references/traps.md`.
+Before editing code, read `references/architecture-and-boundaries.md`, `references/resource-requirements.md`, and `references/traps.md`.
+
+---
+
+## Skill Boundaries (Do Not Conflate or Mirror)
+
+Kamarkat carries separate skills for **platform contributors** vs **product/app teams**. They serve distinct purposes — **never treat them as mirrors or try to keep them in sync**:
+
+| Skill | Audience & Purpose | Rule |
+| :--- | :--- | :--- |
+| `.agents/skills/emu-development/` *(this skill)* | **Platform team** building, debugging, and releasing `kakt emu` (`internal/emulator/`, `internal/platform/`, `cmd/kakt/`) | Platform architecture, reconciler ownership, build/embed/release mechanics, test tiers, and emulator contributor traps. |
+| `internal/emulator/skilldata/kakt-emulator/` | **Product / app teams** consuming `kakt emu` in consumer repos (embedded into `kakt` for `kakt emu install-skill`) | Only app-facing configuration (`kamarkat-emu.yaml`), `KUBECONFIG`/TLS/proxy wiring, sandbox sizing, and troubleshooting. **Never** put `kamarkat` repo build, test, or release internals here; update only when a consumer-facing contract changes. |
+| `.agents/skills/local-development/` | **Platform team** building `kakt local` (Cluster Parity Mode: Kind + CAPI + Argo CD) | Kind/Docker VM development; separate runtime model from host-process `kakt emu`. |
 
 ---
 
@@ -50,7 +62,7 @@ Reconciliation, idempotence checks, schema/namespace setup, lease locking, and d
 - `module_boundaries_test.go` (`internal/platform/module_boundaries_test.go`) enforces that `internal/emulator` and root packages import **only** `operators/<op>/api/...` or `operators/<op>/pkg/...` (never internal operator reconcilers) and `go.mod` files contain no local `replace` or intra-repo module `require`.
 - Never hand-copy upstream CRDs (`cnpg_crds.go`): derive or embed them from the exact pinned upstream chart/version.
 - Never place tenant or product names (such as consumer app names) inside `internal/`, `cmd/`, or `manifests/` (ADR-047); preflight `99-tenant-identifiers.sh` rejects them.
-- Keep `internal/emulator/skilldata/kakt-emulator/` synchronized whenever flags, endpoints, or prerequisites change.
+- Keep consumer-facing docs in `internal/emulator/skilldata/kakt-emulator/` scoped purely to product/app usage; update them only when an actual consumer contract (flags, config schema, endpoints, prerequisites, or sandbox runtime behaviour) changes — never mirror platform internals from this skill into `skilldata/`.
 
 ---
 
@@ -69,18 +81,22 @@ Follow this sequence for any emulator enhancement or bugfix:
    - A JVM/HTTP server binding its port or returning `200 /v1/info` does not mean internal workers, informers, or catalogs are ready to serve requests. Probe a real functional endpoint before returning from `Start()`.
 4. **Verify on BOTH `darwin/arm64` and `linux/arm64` (containers):**
    - Subtle differences in `/usr/libexec/java_home`, loopback interface routing (`node.internal-address=127.0.0.1`), `cp -a` overlay speed, container CPU contention during `envtest` startup, and plugin initialization timing only surface when running both platforms against real dependencies.
-5. **Run the verification gates after your final edit:**
+5. **Generate embeds and run the appropriate verification tier (CI `pr-validate.yaml` does NOT run `./internal/emulator/...`):**
+   - `internal/platform/embedded/{manifests,scripts,_operators}` is git-ignored build output. Raw `go build` / `go test` fails on a fresh checkout — or silently compiles stale embedded assets — unless `./scripts/package/embed-platform-assets.sh` (`make embed` / `make build`) runs first.
    ```bash
-   # 1. Boundaries, CLI, and embedded assets
+   # Tier 1: Fast gate (~15-35s, no PG 18 required) — embeds, CLI, module boundaries, non-lakehouse emulator tests
    make build
    go test -count=1 ./internal/platform/... ./cmd/kakt/...
-
-   # 2. Emulator unit + live integration suite (with two PG 18 servers when lakehouse touched)
-   go test -timeout 20m -count=1 -v ./internal/emulator/...
-
-   # 3. Repo preflight guard (zero tenant identifiers)
+   go test -count=1 ./internal/emulator -run '^(TestEmulatorEndToEndAgentSandboxMode|TestInstallSkillNamedBundle|TestPodProxyAllowsOwnLocalPortsAndBlocksOthers|TestPodRunnerConcurrentPodLocalSidecarPortsAndProxy|TestCNPGReplicationCRDsLoadedAndRegistered|TestEmulatorOpenFGAIntegration|TestFindAvailablePortStepsPastBusyPort|TestResolveNamedPortsDisjointAcrossConcurrentRequests|TestDetectWorktreeName|TestResolveEnvtestAssetsKubebuilderOverride)$'
    ./scripts/validate/preflight/99-tenant-identifiers.sh
+
+   # Tier 2: Full lakehouse + cross-OS gate (required when touching lakehouse, PG, Trino, OLake, OpenFGA, or CNPG)
+   # Run against two PostgreSQL >= 18 servers (wal_level=logical) on BOTH darwin/arm64 and linux/arm64
+   go test -timeout 20m -count=1 -v ./internal/emulator/...
    ```
+6. **Know how `kakt emu` binaries actually ship locally vs to users:**
+   - **Local workstation:** `make build` writes `./bin/kakt`. Note that `Makefile`'s `install` target currently references unset `$(BINARY_NAME)` (while defining `KAKT_BINARY=kakt`), so test `./bin/kakt` directly or copy `bin/kakt` to `/usr/local/bin/kakt` (or pass `make install BINARY_NAME=kakt`).
+   - **Customer / Homebrew CLI binaries (`release` skill):** `kakt release publish` (`-rc.N`) publishes OCI charts **only** and uploads **no CLI binaries**. Updated `kakt emu` binaries only ship via a **stable** release (`kakt release publish --stable --version X.Y.Z` on clean committed `main` → `.github/workflows/publish-platform-charts.yml` → `scripts/package/build-cli.sh`). If `skilldata/kakt-emulator/` changed for a consumer contract update, consumers pick it up after running `kakt emu install-skill` with the updated `kakt`.
 
 ---
 
@@ -105,6 +121,7 @@ Follow this sequence for any emulator enhancement or bugfix:
 | File | When to read |
 | :--- | :--- |
 | `references/architecture-and-boundaries.md` | Package ownership map, supervisor start/stop order, cache vs instance layout, cross-platform Linux + macOS PG 18 verification setup |
+| `references/resource-requirements.md` | Machine CPU/RAM/disk budgets, measured RSS/cache numbers, and contributor build/test headroom |
 | `references/traps.md` | Concrete failure catalogue from building `kakt emu` (Trino `SERVER_STARTING_UP`, plugin bloat, `StopProcess` `SIGKILL` DB leaks, Lakekeeper `returnUuids`/warehouse refs, CNPG status schema, `envtest` informer races) |
 
 ---
@@ -114,4 +131,4 @@ Follow this sequence for any emulator enhancement or bugfix:
 - Never invent mocks for subsystems governed by real controllers or upstream releases.
 - Never claim cross-platform compatibility without live runs on both macOS and Linux containers (and verify `0` leaked DBs/processes after `down`).
 - Keep secrets in `0600` files, never env vars, CLI output, or error strings (`RedactSecrets`).
-- Never leave stale `references/` or `skilldata/kakt-emulator/` docs behind code changes.
+- Keep `emu-development/` (`platform` audience) and `skilldata/kakt-emulator/` (`product/app` audience) strictly separated by purpose; never leave stale platform notes in `references/` or leak platform internals into `skilldata/`.

@@ -111,4 +111,5 @@ Even a small `local` fix sits inside a strict multi-consumer release contract. F
 | File | When to read |
 | :--- | :--- |
 | `references/architecture-and-boundaries.md` | Exact component map (`local/`, `provider_local.go`), `platform-local-infra` bridges, TLS SANs, dev bundle versioning, and provider invariants |
+| `references/resource-requirements.md` | Measured Docker VM RAM, CPU, disk, and CAPI overhead for `minimal` profile plus pre-flight VM hygiene commands |
 | `references/traps.md` | Failure modes encountered building `kakt local` (single-node `RollingUpdate` deadlocks, two-cert OpenBao chains, VM resource starvation, Cilium `deleteQueue`, multi-arch OCI indexes) |

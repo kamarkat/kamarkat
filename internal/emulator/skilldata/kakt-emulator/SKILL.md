@@ -39,6 +39,7 @@ Read only the reference needed for the current task:
 |---|---|
 | Run throwaway per-change envs (`kakt emu run`), isolate parallel git worktrees (`--worktree`), or reserve conflict-free open ports | [references/ephemeral-and-worktree-isolation.md](references/ephemeral-and-worktree-isolation.md) |
 | Install, start, stop, snapshot/restore, configure `kamarkat-emu.yaml` or `imageMap` | [references/lifecycle-and-config.md](references/lifecycle-and-config.md) |
+| Check host CPU, RAM, disk, cache, and JVM sizing for agent sandboxes | [references/resource-requirements.md](references/resource-requirements.md) |
 | Connect app/tests, set `KUBECONFIG`, OIDC tokens, TLS (`ca.crt` vs `ca-bundle.crt`), isolated runs | [references/connect.md](references/connect.md) |
 | Answer "will this repo/workflow work with `kakt emu`?" via `check-project` & rubric | [references/compatibility-check.md](references/compatibility-check.md) |
 | Debug `ValidatingAdmissionPolicy`, `403`, `409`, `501`, TLS errors, sidecar sync, `/__emu/*` events/logs/faults | [references/troubleshooting.md](references/troubleshooting.md) |

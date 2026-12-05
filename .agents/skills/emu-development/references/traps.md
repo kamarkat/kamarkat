@@ -14,6 +14,7 @@ Every entry below was encountered and debugged live while building and certifyin
 - [Guessing CNPG 1.30.1 status fields on generated CRDs](#guessing-cnpg-1301-status-fields-on-generated-crds)
 - [Letting Trino bind container eth0 IP instead of `127.0.0.1`](#letting-trino-bind-container-eth0-ip-instead-of-127001)
 - [Default 20s `envtest` start timeout & webhook informer races in containers](#default-20s-envtest-start-timeout--webhook-informer-races-in-containers)
+- [`EphemeralJob` `ModeJob` vs `ModeService` in `PodRunner` tests](#ephemeraljob-modejob-vs-modeservice-in-podrunner-tests)
 - [`cp -a` on multi-GB caches & wrong YAML URL casing in CLI tests](#cp--a-on-multi-gb-caches--wrong-yaml-url-casing-in-cli-tests)
 
 ---
@@ -121,6 +122,16 @@ Every entry below was encountered and debugged live while building and certifyin
 **Why it fails:** `envtest.Environment` defaults `ControlPlaneStartTimeout` to `20s`, which cold-start I/O in containers can exceed; similarly, `Client.Create(pa1)` returns before controller-runtime's informer cache has indexed `p1` for `ValidatingWebhook` overlap checks.
 
 **Instead:** Set `ControlPlaneStartTimeout: 60 * time.Second` and `ControlPlaneStopTimeout: 30 * time.Second` in `StartEnvtest` (`apiserver.go`), and poll manager cache `Get` for `p1` before testing duplicate creation in `emulator_test.go`.
+
+---
+
+## `EphemeralJob` `ModeJob` vs `ModeService` in `PodRunner` tests
+
+**Looks like:** Creating an `EphemeralJob` in `emulator_test.go` with `Mode: ModeJob` to test long-running sandbox HTTP/sidecar servers causes pods to exit immediately with missing `PORT` or fail label lookups on `compute.nutgraf.in/ephemeraljob-name`.
+
+**Why it fails:** `ephemeraljob_controller.go` only carries `compute.nutgraf.in/ephemeraljob-name` and `spec.ports` onto the created `Pod` in `ModeService` (which also requires `IdleTimeoutSeconds > 0`), whereas `ModeJob` creates a `batch/v1` `Job` whose pod template omits both (`Ports` are documented as ignored in `Job` mode).
+
+**Instead:** Use `Mode: ModeService`, `IdleTimeoutSeconds > 0`, and non-empty `Ports` for long-running sandbox/sidecar fixtures, and attach `emu.PodRunner.Logs(ns, p.Name)` in test timeout helpers so child tracebacks surface immediately.
 
 ---
 
