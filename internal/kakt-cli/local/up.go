@@ -450,7 +450,7 @@ func BuildInstanceEnv(st *InstanceState) []string {
 		"S3_SECRET_ACCESS_KEY":         st.S3SecretKey,
 		"GRAFANA_IRM_ALERTMANAGER_URL": "http://127.0.0.1:0/alertmanager",
 		"GRAFANA_IRM_HEARTBEAT_URL":    "http://127.0.0.1:0/heartbeat",
-		"IDENTITY_PROVIDER_SMTP_URL":   "smtp://127.0.0.1:25",
+		"IDENTITY_PROVIDER_SMTP_URL":   "smtp://local:local@127.0.0.1:25",
 	}
 	if dir, err := InstanceDir(st.Name); err == nil {
 		overrides["KAKT_LOCAL_REGISTRY_CA"] = filepath.Join(RegistryCADir(dir), "ca.crt")

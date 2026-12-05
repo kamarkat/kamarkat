@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -473,5 +474,33 @@ func TestEnsureLocalCustody(t *testing.T) {
 		if err != nil || len(bytes.TrimSpace(data)) == 0 {
 			t.Errorf("expected non-empty custody artifact %s (err=%v)", rel, err)
 		}
+	}
+}
+
+func TestBuildInstanceEnvSMTPURLHasCredentials(t *testing.T) {
+	env := BuildInstanceEnv(&InstanceState{
+		Name:           "default",
+		KubeconfigPath: "/tmp/kubeconfig",
+		EscrowDir:      "/tmp/escrow",
+		GiteaToken:     "tok",
+		S3AccessKey:    "k",
+		S3SecretKey:    "s",
+	})
+	var raw string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "IDENTITY_PROVIDER_SMTP_URL="); ok {
+			raw = v
+			break
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse IDENTITY_PROVIDER_SMTP_URL %q: %v", raw, err)
+	}
+	if u.User == nil || u.User.Username() == "" {
+		t.Fatalf("IDENTITY_PROVIDER_SMTP_URL %q missing user credentials", raw)
+	}
+	if _, ok := u.User.Password(); !ok {
+		t.Fatalf("IDENTITY_PROVIDER_SMTP_URL %q missing password credentials", raw)
 	}
 }
