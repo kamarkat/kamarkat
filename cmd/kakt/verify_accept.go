@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
@@ -139,6 +140,7 @@ func runAcceptance(ctx context.Context, o acceptOptions) error {
 	if versions.IsReleaseBuild() {
 		env = append(env, embedded.ReleasedScriptsEnv+"=1")
 	}
+	env = append(env, localGatewayEnv(o.Kubeconfig, o.GitopsDir)...)
 
 	c := exec.CommandContext(ctx, "bash", args...)
 	c.Env = env
@@ -146,6 +148,42 @@ func runAcceptance(ctx context.Context, o acceptOptions) error {
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("%w", err)
+	}
+	return nil
+}
+
+// localGatewayEnv returns the forwarded localhost Gateway ports and mkcert root
+// CA path for a `kakt local` instance when state.json sits beside Kubeconfig or
+// GitopsDir, so 35-public-api-endpoints.sh probes real TLS and routes on kind.
+func localGatewayEnv(kubeconfig, gitopsDir string) []string {
+	var candidates []string
+	if kubeconfig != "" {
+		candidates = append(candidates, filepath.Dir(kubeconfig))
+	}
+	if gitopsDir != "" {
+		candidates = append(candidates, filepath.Dir(gitopsDir))
+	}
+	for _, dir := range candidates {
+		statePath := filepath.Join(dir, "state.json")
+		if _, err := os.Stat(statePath); err != nil {
+			continue
+		}
+		st, err := local.LoadState(dir)
+		if err != nil || st == nil {
+			continue
+		}
+		var out []string
+		if st.Ports.HTTPS > 0 {
+			out = append(out, "LOCAL_GATEWAY_HTTPS_PORT="+strconv.Itoa(st.Ports.HTTPS))
+		}
+		if st.Ports.HTTP > 0 {
+			out = append(out, "LOCAL_GATEWAY_HTTP_PORT="+strconv.Itoa(st.Ports.HTTP))
+		}
+		caPath := filepath.Join(dir, "ca", "rootCA.pem")
+		if _, err := os.Stat(caPath); err == nil {
+			out = append(out, "LOCAL_GATEWAY_CA="+caPath)
+		}
+		return out
 	}
 	return nil
 }

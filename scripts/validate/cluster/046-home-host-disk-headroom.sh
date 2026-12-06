@@ -38,11 +38,15 @@ validate_home_host_disk_headroom() {
     section "Home-lab Windows host disk headroom (ADR-046)"
 
     # On a pure-Hetzner hub the worker MachineDeployment provides nodes and no
-    # on-prem home worker exists — nothing to assert, so skip cleanly.
-    local labelled
-    labelled=$(kc get nodes -l 'workload-location=on-prem' -o name 2>/dev/null | grep -c . || true)
-    if [[ "${labelled:-0}" -eq 0 ]]; then
-        pass "no workload-location=on-prem nodes — not a hybrid hub, no home-lab hosts to check"
+    # on-prem home worker exists — nothing to assert, so skip cleanly. Local
+    # kind parity nodes also carry workload-location=on-prem for scheduling
+    # parity and have no Hyper-V hosts behind them.
+    local onprem_non_kind
+    onprem_non_kind=$(kc get nodes -l 'workload-location=on-prem' \
+        -o jsonpath='{range .items[*]}{.spec.providerID}{"\n"}{end}' 2>/dev/null \
+        | grep -v '^kind://' | grep -c . || true)
+    if [[ "${onprem_non_kind:-0}" -eq 0 ]]; then
+        pass "no non-kind workload-location=on-prem nodes — no Hyper-V home-lab hosts to check"
         return 0
     fi
 

@@ -36,8 +36,8 @@ PUBLIC_ENDPOINTS=(
 # --resolve is deliberately NOT used, and neither is -k: resolving the name
 # through public DNS and validating the certificate chain are both part of what
 # is being checked.
-_probe() { local u="$1"; shift; curl -s -m 15 "$@" -o /dev/stdout -w '\n%{http_code}' "$u" 2>/dev/null; }
-_probe_final() { local u="$1"; shift; curl -s -L -m 20 "$@" -o /dev/null -w '%{http_code} %{url_effective}' "$u" 2>/dev/null; }
+_probe() { local u="$1"; shift; curl -s -m 15 ${_PROBE_LOCAL_ARGS[@]+"${_PROBE_LOCAL_ARGS[@]}"} "$@" -o /dev/stdout -w '\n%{http_code}' "$u" 2>/dev/null; }
+_probe_final() { local u="$1"; shift; curl -s -L -m 20 ${_PROBE_LOCAL_ARGS[@]+"${_PROBE_LOCAL_ARGS[@]}"} "$@" -o /dev/null -w '%{http_code} %{url_effective}' "$u" 2>/dev/null; }
 _code() { tail -1 <<< "$1"; }
 _body() { sed '$d' <<< "$1"; }
 _json_field() { python3 -c "import json,sys; print(json.load(sys.stdin).get('$1',''))" 2>/dev/null; }
@@ -85,9 +85,38 @@ validate_public_api_endpoints() {
     # to check against, and the platform's own zone is not a substitute.
     require_zone || return 0
 
-    local AUTH_NS
-    AUTH_NS="$(_authoritative_ns "$ENV_ZONE")"
-    AUTH_NS="${AUTH_NS%.}"
+    local AUTH_NS=""
+    local local_https_port="${LOCAL_GATEWAY_HTTPS_PORT:-}"
+    local local_http_port="${LOCAL_GATEWAY_HTTP_PORT:-}"
+    local local_ca="${LOCAL_GATEWAY_CA:-}"
+
+    # Fallback discovery for standalone `run.sh cluster` runs against a `kakt local`
+    # kind cluster: read ports + mkcert rootCA next to KUBECONFIG when on kind://.
+    if [[ -z "$local_https_port" ]] && kc get nodes -o jsonpath='{.items[*].spec.providerID}' 2>/dev/null | grep -q 'kind://'; then
+        local kc_dir="${HUB_KUBECONFIG:-${KUBECONFIG:-}}"
+        [[ -n "$kc_dir" ]] && kc_dir="$(dirname "$kc_dir")"
+        if [[ -n "$kc_dir" && -f "${kc_dir}/state.json" ]]; then
+            local_https_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ports",{}).get("https",""))' "${kc_dir}/state.json" 2>/dev/null || true)
+            local_http_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ports",{}).get("http",""))' "${kc_dir}/state.json" 2>/dev/null || true)
+            [[ -z "$local_ca" && -f "${kc_dir}/ca/rootCA.pem" ]] && local_ca="${kc_dir}/ca/rootCA.pem"
+        fi
+    fi
+
+    _PROBE_LOCAL_ARGS=()
+    local tls_port="443"
+    local -a ca_s_client=()
+    if [[ -n "$local_https_port" ]]; then
+        tls_port="$local_https_port"
+        _PROBE_LOCAL_ARGS+=(--connect-to ":443:127.0.0.1:${local_https_port}")
+        [[ -n "$local_http_port" ]] && _PROBE_LOCAL_ARGS+=(--connect-to ":80:127.0.0.1:${local_http_port}")
+        if [[ -n "$local_ca" && -f "$local_ca" ]]; then
+            _PROBE_LOCAL_ARGS+=(--cacert "$local_ca")
+            ca_s_client=(-CAfile "$local_ca")
+        fi
+    else
+        AUTH_NS="$(_authoritative_ns "$ENV_ZONE")"
+        AUTH_NS="${AUTH_NS%.}"
+    fi
 
     local zone="$ENV_ZONE"
     local apex="${zone#*.}"
@@ -168,9 +197,12 @@ validate_public_api_endpoints() {
                 fi
             fi
 
-            tls_out="$(echo | timeout 15 openssl s_client -servername "$host" -connect "${connect}:443" -verify_return_error 2>&1)"
+            if [[ -n "$local_https_port" ]]; then
+                connect="127.0.0.1"
+            fi
+            tls_out="$(echo | timeout 15 openssl s_client -servername "$host" -connect "${connect}:${tls_port}" ${ca_s_client[@]+"${ca_s_client[@]}"} -verify_return_error 2>&1)"
             if ! grep -q 'CONNECTED(' <<< "$tls_out"; then
-                hard_fail "$label: $host resolves to $resolved but nothing accepts TLS on :443 there — the published record points where this box is not"
+                hard_fail "$label: $host resolves to $resolved but nothing accepts TLS on :${tls_port} there — the published record points where this box is not"
                 continue
             fi
 
