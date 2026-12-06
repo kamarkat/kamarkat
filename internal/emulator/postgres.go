@@ -1,0 +1,377 @@
+package emulator
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/ulikunitz/xz"
+)
+
+const pinnedPostgresVersion = "18.7.0"
+
+// PostgresArtifact describes the pinned native PostgreSQL binary bundle for the
+// current host OS/architecture (zero Docker).
+type PostgresArtifact struct {
+	Version   string `json:"version"`
+	AssetName string `json:"assetName"`
+	URL       string `json:"url"`
+	SHA256    string `json:"sha256"`
+}
+
+// PostgresSupervisor manages either an external consumer-provided Postgres endpoint
+// (validated hard on startup) or an emulator-supervised native PostgreSQL process.
+type PostgresSupervisor struct {
+	URL        string
+	Managed    bool
+	DataDir    string
+	Port       int
+	cmd        *exec.Cmd
+	pgid       int
+	logs       *bytes.Buffer
+	credential *syscall.Credential
+}
+
+// PinnedPostgresArtifact returns the Maven Central embedded-postgres binary bundle
+// and SHA-256 pin matching goos/goarch.
+func PinnedPostgresArtifact(goos, goarch string) (PostgresArtifact, error) {
+	var platform string
+	switch goos + "/" + goarch {
+	case "darwin/arm64":
+		platform = "darwin-arm64v8"
+	case "darwin/amd64":
+		platform = "darwin-amd64"
+	case "linux/arm64":
+		platform = "linux-arm64v8"
+	case "linux/amd64":
+		platform = "linux-amd64"
+	default:
+		return PostgresArtifact{}, fmt.Errorf("unsupported host platform %s/%s for supervised postgres", goos, goarch)
+	}
+	pins := map[string]string{
+		"darwin-arm64v8": "42b3812af4fd991ba3b06378590069b082a5912c77ee35b54b25800fcfc52af1",
+		"darwin-amd64":   "b30057b89dcf6d9c45b22d1f9acddd1a0c8999193d00e7fad8058b6863c6620b",
+		"linux-arm64v8":  "762b7e43792918748e1e19c027f3ea2b294e8574c58a110faeef0e239affac0f",
+		"linux-amd64":    "10a1954a80519c634b59a9c452c3a4c5ea24c409fa0a65ba28b76f36157edecc",
+	}
+	asset := fmt.Sprintf("embedded-postgres-binaries-%s-%s.jar", platform, pinnedPostgresVersion)
+	return PostgresArtifact{
+		Version:   pinnedPostgresVersion,
+		AssetName: asset,
+		URL:       fmt.Sprintf("https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-%s/%s/%s", platform, pinnedPostgresVersion, asset),
+		SHA256:    pins[platform],
+	}, nil
+}
+
+// PostgresCacheDir returns the shared download/unpacked binary cache outside instance stateDir.
+func PostgresCacheDir(cfg Config) (string, error) {
+	if p := strings.TrimSpace(os.Getenv("KAKT_EMU_POSTGRES_CACHE")); p != "" {
+		return p, nil
+	}
+	if p := strings.TrimSpace(cfg.Lakehouse.OfflineCacheDir); p != "" {
+		return filepath.Join(filepath.Dir(p), "postgres"), nil
+	}
+	base, err := BaseStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "cache", "postgres"), nil
+}
+
+// FetchPostgresArtifacts downloads (cache-first), SHA-256 verifies, and unpacks
+// the pinned native PostgreSQL binaries for the current host.
+func FetchPostgresArtifacts(ctx context.Context, cfg Config) (string, error) {
+	art, err := PinnedPostgresArtifact(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", err
+	}
+	cacheDir, err := PostgresCacheDir(cfg)
+	if err != nil {
+		return "", err
+	}
+	archivesDir := filepath.Join(cacheDir, "archives")
+	unpackedDir := filepath.Join(cacheDir, "unpacked", fmt.Sprintf("postgres-%s-%s-%s", art.Version, runtime.GOOS, runtime.GOARCH))
+	if err := os.MkdirAll(archivesDir, 0o755); err != nil {
+		return "", err
+	}
+	stampFile := unpackedDir + ".sha256"
+	if data, rErr := os.ReadFile(stampFile); rErr == nil && strings.EqualFold(strings.TrimSpace(string(data)), art.SHA256) {
+		if _, stErr := os.Stat(filepath.Join(unpackedDir, "bin", "postgres")); stErr == nil {
+			if _, st2 := os.Stat(filepath.Join(unpackedDir, "bin", "initdb")); st2 == nil {
+				return unpackedDir, nil
+			}
+		}
+	}
+
+	jarPath := filepath.Join(archivesDir, art.AssetName)
+	url := art.URL
+	if mirror := strings.TrimSpace(cfg.Lakehouse.ArtifactMirrors["postgres"]); mirror != "" {
+		url = mirror
+	}
+	client := &http.Client{Timeout: 10 * time.Minute}
+	if err := downloadAndVerify(ctx, client, url, jarPath, art.SHA256); err != nil {
+		return "", fmt.Errorf("fetching pinned postgres %s: %w", art.Version, err)
+	}
+	if err := unpackPostgresJar(jarPath, unpackedDir, art.SHA256); err != nil {
+		return "", fmt.Errorf("unpacking postgres %s: %w", art.Version, err)
+	}
+	return unpackedDir, nil
+}
+
+// ResolveCachedPostgresDir verifies the pinned PostgreSQL binaries exist in local
+// cache without touching the network (ADR-119 cache-first / fail-closed invariant).
+func ResolveCachedPostgresDir(cfg Config) (string, error) {
+	art, err := PinnedPostgresArtifact(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", err
+	}
+	cacheDir, err := PostgresCacheDir(cfg)
+	if err != nil {
+		return "", err
+	}
+	unpackedDir := filepath.Join(cacheDir, "unpacked", fmt.Sprintf("postgres-%s-%s-%s", art.Version, runtime.GOOS, runtime.GOARCH))
+	stampFile := unpackedDir + ".sha256"
+	stampData, rErr := os.ReadFile(stampFile)
+	if rErr == nil && strings.EqualFold(strings.TrimSpace(string(stampData)), art.SHA256) {
+		if _, err := os.Stat(filepath.Join(unpackedDir, "bin", "postgres")); err == nil {
+			if _, err := os.Stat(filepath.Join(unpackedDir, "bin", "initdb")); err == nil {
+				return unpackedDir, nil
+			}
+		}
+	}
+	// Allow hydrating from a cached archive on disk if present and checksum-valid.
+	jarPath := filepath.Join(cacheDir, "archives", art.AssetName)
+	if err := verifyFileSHA256(jarPath, art.SHA256); err == nil {
+		if uErr := unpackPostgresJar(jarPath, unpackedDir, art.SHA256); uErr == nil {
+			return unpackedDir, nil
+		}
+	}
+	return "", fmt.Errorf("missing cached native PostgreSQL %s binaries under %s; run `kakt emu fetch postgres` or configure postgresUrl", art.Version, cacheDir)
+}
+
+func unpackPostgresJar(jarPath, destDir, wantSHA string) error {
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	var txzFile *zip.File
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, ".txz") {
+			txzFile = f
+			break
+		}
+	}
+	if txzFile == nil {
+		return fmt.Errorf("archive %s contains no postgres .txz payload", jarPath)
+	}
+	rc, err := txzFile.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	xzr, err := xz.NewReader(rc)
+	if err != nil {
+		return err
+	}
+	_ = os.RemoveAll(destDir)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return err
+	}
+	if err := extractTarStream(xzr, destDir); err != nil {
+		_ = os.RemoveAll(destDir)
+		return err
+	}
+	return os.WriteFile(destDir+".sha256", []byte(wantSHA+"\n"), 0o644)
+}
+
+// StartPostgresSupervisor validates an external postgresUrl (when provided) or
+// starts an isolated native PostgreSQL instance in stateDir (when capabilities.postgres is enabled).
+func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolvedExternalURL string) (*PostgresSupervisor, error) {
+	if strings.TrimSpace(resolvedExternalURL) != "" {
+		if err := pingPostgresURL(ctx, resolvedExternalURL, 8*time.Second); err != nil {
+			return nil, fmt.Errorf("postgresUrl is unreachable (%s): %w", RedactSecrets(resolvedExternalURL), err)
+		}
+		return &PostgresSupervisor{URL: resolvedExternalURL, Managed: false}, nil
+	}
+	if !cfg.Capabilities.Postgres {
+		return nil, nil
+	}
+
+	pgRoot, err := ResolveCachedPostgresDir(cfg)
+	if err != nil {
+		return nil, err
+	}
+	port, err := allocFreePort()
+	if err != nil {
+		return nil, fmt.Errorf("allocating postgres port: %w", err)
+	}
+	pgDir := filepath.Join(stateDir, "postgres")
+	dataDir := filepath.Join(pgDir, "data")
+	_ = os.RemoveAll(pgDir)
+	if err := os.MkdirAll(pgDir, 0o755); err != nil {
+		return nil, err
+	}
+	cred, chownErr := resolvePostgresCredential(pgDir)
+	if chownErr != nil {
+		return nil, chownErr
+	}
+
+	initCmd := exec.CommandContext(ctx, filepath.Join(pgRoot, "bin", "initdb"),
+		"-D", dataDir, "-U", "kakt", "--auth=trust", "--encoding=UTF8", "--no-sync",
+	)
+	initCmd.Env = append(os.Environ(), "LC_ALL=C")
+	if cred != nil {
+		initCmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+	}
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("initdb failed (%w):\n%s", err, strings.TrimSpace(string(out)))
+	}
+
+	logBuf := &bytes.Buffer{}
+	pgBin := filepath.Join(pgRoot, "bin", "postgres")
+	pgCmd := exec.Command(pgBin,
+		"-D", dataDir,
+		"-h", "127.0.0.1",
+		"-p", strconv.Itoa(port),
+		"-k", "", // Disable Unix domain sockets so deep stateDir paths never exceed sun_path limits
+		"-F",     // Skip fsync for ephemeral test speed
+		"-c", "max_connections=100",
+	)
+	pgCmd.Stdout = logBuf
+	pgCmd.Stderr = logBuf
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if cred != nil {
+		attr.Credential = cred
+	}
+	pgCmd.SysProcAttr = attr
+	if err := pgCmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting supervised postgres: %w", err)
+	}
+	pgid, _ := syscall.Getpgid(pgCmd.Process.Pid)
+	sup := &PostgresSupervisor{
+		Managed:    true,
+		DataDir:    dataDir,
+		Port:       port,
+		cmd:        pgCmd,
+		pgid:       pgid,
+		logs:       logBuf,
+		credential: cred,
+	}
+
+	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port)
+	if err := pingPostgresURL(ctx, adminURL, 15*time.Second); err != nil {
+		sup.Stop()
+		return nil, fmt.Errorf("supervised postgres failed readiness (%w); logs:\n%s", err, strings.TrimSpace(logBuf.String()))
+	}
+	if err := execPostgresSQL(ctx, adminURL, `CREATE DATABASE app`); err != nil {
+		sup.Stop()
+		return nil, fmt.Errorf("creating default app database: %w", err)
+	}
+	sup.URL = fmt.Sprintf("postgres://kakt@127.0.0.1:%d/app?sslmode=disable", port)
+	return sup, nil
+}
+
+// Reset wipes and recreates the "app" database on a supervised Postgres instance.
+func (s *PostgresSupervisor) Reset(ctx context.Context) error {
+	if s == nil || !s.Managed || s.Port <= 0 {
+		return nil
+	}
+	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", s.Port)
+	if err := execPostgresSQL(ctx, adminURL, `DROP DATABASE IF EXISTS app WITH (FORCE)`); err != nil {
+		return err
+	}
+	return execPostgresSQL(ctx, adminURL, `CREATE DATABASE app`)
+}
+
+// Stop cleanly shuts down a supervised Postgres process group.
+func (s *PostgresSupervisor) Stop() {
+	if s == nil || !s.Managed || s.cmd == nil || s.cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- s.cmd.Wait() }()
+	select {
+	case <-done:
+		return
+	case <-time.After(5 * time.Second):
+		if s.pgid > 0 {
+			_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
+		} else {
+			_ = s.cmd.Process.Kill()
+		}
+		<-done
+	}
+}
+
+func resolvePostgresCredential(dir string) (*syscall.Credential, error) {
+	if os.Geteuid() != 0 {
+		return nil, nil
+	}
+	for _, uname := range []string{"postgres", "nobody"} {
+		u, err := user.Lookup(uname)
+		if err != nil {
+			continue
+		}
+		uid, uErr := strconv.ParseUint(u.Uid, 10, 32)
+		gid, gErr := strconv.ParseUint(u.Gid, 10, 32)
+		if uErr != nil || gErr != nil {
+			continue
+		}
+		if err := os.Chown(dir, int(uid), int(gid)); err != nil {
+			return nil, fmt.Errorf("chown %s for postgres user %s: %w", dir, uname, err)
+		}
+		return &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}, nil
+	}
+	return nil, fmt.Errorf("running supervised postgres as root requires a non-root 'postgres' or 'nobody' user")
+}
+
+func pingPostgresURL(ctx context.Context, rawURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := pgx.Connect(pctx, rawURL)
+		if err == nil {
+			err = conn.Ping(pctx)
+			_ = conn.Close(pctx)
+		}
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return lastErr
+}
+
+func execPostgresSQL(ctx context.Context, rawURL, sqlStmt string) error {
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(pctx, rawURL)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(pctx)
+	_, err = conn.Exec(pctx, sqlStmt)
+	return err
+}

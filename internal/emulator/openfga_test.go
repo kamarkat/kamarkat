@@ -62,7 +62,9 @@ func TestEmulatorOpenFGAIntegration(t *testing.T) {
 		t.Fatalf("expected OpenFGA endpoint and token on descriptor, got %+v", emu.Descriptor)
 	}
 	envMap := EnvMap(emu.Descriptor)
-	if envMap["OPENFGA_API_URL"] != emu.Descriptor.Endpoints.OpenFGA ||
+	if envMap["KAKT_OPENFGA_API_URL"] != emu.Descriptor.Endpoints.OpenFGA ||
+		envMap["KAKT_OPENFGA_API_TOKEN"] != emu.Descriptor.OpenFGAToken ||
+		envMap["OPENFGA_API_URL"] != emu.Descriptor.Endpoints.OpenFGA ||
 		envMap["FGA_API_TOKEN"] != emu.Descriptor.OpenFGAToken ||
 		envMap["OPENFGA_MAX_TUPLES_PER_WRITE"] != "100" {
 		t.Fatalf("unexpected OpenFGA env bindings: %+v", envMap)
@@ -94,7 +96,7 @@ func TestEmulatorOpenFGAIntegration(t *testing.T) {
 
 	// 3. Create store + ADR-074 style authorization model
 	code, storeResp := fgaDoJSON(t, http.MethodPost, baseURL+"/stores", tok, map[string]any{
-		"name": "waypoint-authz",
+		"name": "sample-authz",
 	})
 	if code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("CreateStore failed (%d): %+v", code, storeResp)

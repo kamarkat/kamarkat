@@ -24,16 +24,57 @@ var ciliumPolicyListGVK = schema.GroupVersionKind{
 
 // NetworkPolicyGuard enforces Kamarkat ADR-106 sandbox egress boundaries in
 // userspace for Process Workload Runner child processes:
-//   - denies SDK internal port 3000 (sandbox-deny-sdk-internal-port)
+//   - denies declared internal app ports (sandbox-deny-internal-port)
+//   - denies undeclared cluster-local services (*.svc.cluster.local)
 //   - denies RFC1918 and link-local cloud metadata (169.254.169.254)
-//   - allows explicit platform endpoints (SDK sandbox port 3009, agent-vault, workspace-sync)
+//   - allows explicit platform endpoints and non-internal service endpoints
 //   - evaluates CiliumNetworkPolicy toFQDNs rules in the pod's namespace
 type NetworkPolicyGuard struct {
+	mu             sync.RWMutex
 	Client         client.Reader
 	Events         *EventLog
-	AllowedAddrs   map[string]bool // explicit host:port local platform services allowed
+	AllowedAddrs   map[string]bool // explicit host:port platform & public app endpoints allowed
+	DeniedPorts    map[int]bool    // internal-only local ports denied to sandbox pods
 	SidecarTargets map[int]string  // local pod sidecar ports (e.g. 7070/7071) redirected to emulator handlers
 	ExtraFQDNs     []string
+}
+
+// AllowAddr permits sandbox pods to reach a local host:port endpoint.
+func (g *NetworkPolicyGuard) AllowAddr(addr string) {
+	if addr == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.AllowedAddrs == nil {
+		g.AllowedAddrs = map[string]bool{}
+	}
+	g.AllowedAddrs[addr] = true
+}
+
+// DenyPort marks an internal loopback port as forbidden to sandbox egress.
+func (g *NetworkPolicyGuard) DenyPort(port int) {
+	if port <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.DeniedPorts == nil {
+		g.DeniedPorts = map[int]bool{}
+	}
+	g.DeniedPorts[port] = true
+}
+
+func (g *NetworkPolicyGuard) isPortDenied(port int) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.DeniedPorts[port]
+}
+
+func (g *NetworkPolicyGuard) isAddrAllowed(target string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.AllowedAddrs[target]
 }
 
 // PodProxy represents a dedicated HTTP/CONNECT proxy bound to 127.0.0.1:0 for one sandbox pod.
@@ -65,7 +106,7 @@ func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string, localPorts
 	}
 	allowedLocal := make(map[int]bool, len(localPorts))
 	for _, p := range localPorts {
-		if p > 0 && p != 3000 {
+		if p > 0 && !g.isPortDenied(p) {
 			allowedLocal[p] = true
 		}
 	}
@@ -78,7 +119,7 @@ func (g *NetworkPolicyGuard) StartPodProxy(namespace, podName string, localPorts
 				return
 			}
 		}
-		if (normHost == "127.0.0.1" || normHost == "localhost" || normHost == "::1") && targetPort != 3000 && allowedLocal[targetPort] {
+		if (normHost == "127.0.0.1" || normHost == "localhost" || normHost == "::1") && !g.isPortDenied(targetPort) && allowedLocal[targetPort] {
 			if r.Method == http.MethodConnect {
 				tunnelConnect(w, net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort)))
 				return
@@ -121,14 +162,19 @@ func (g *NetworkPolicyGuard) Evaluate(ctx context.Context, namespace, host strin
 	}
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 
-	// Explicit sandbox-deny-sdk-internal-port (ADR-106)
-	if isLoopbackOrSDKHost(host) && port == 3000 {
-		return false, "sandbox-deny-sdk-internal-port", "sandboxes may not reach internal SDK port 3000 (use port 3009)"
+	// Explicit denial for internal-only loopback ports (ADR-106)
+	if isLoopbackHost(host) && g.isPortDenied(port) {
+		return false, "sandbox-deny-internal-port", fmt.Sprintf("sandboxes may not reach internal port %d", port)
 	}
 
-	// Explicit platform services allowed (e.g., SDK :3009, agent-vault, workspace-sync, gateway)
-	if g.AllowedAddrs[target] || (port == 3009 && isLoopbackOrSDKHost(host)) {
+	// Explicit platform & declared public app service endpoints allowed
+	if g.isAddrAllowed(target) {
 		return true, "sandbox-allow-platform", "platform endpoint allowed"
+	}
+
+	// Any unresolved *.svc.cluster.local / *.svc address reaching the guard has no declared Service.
+	if isClusterLocalHost(host) {
+		return false, "adr-106-undeclared-cluster-service", fmt.Sprintf("undeclared in-cluster address %s refused", target)
 	}
 
 	// Block RFC1918 & cloud metadata IPs unconditionally (ADR-106)
@@ -289,6 +335,10 @@ func forwardHTTPTo(w http.ResponseWriter, r *http.Request, overrideHost string) 
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func isLoopbackOrSDKHost(host string) bool {
-	return host == "127.0.0.1" || host == "localhost" || strings.HasSuffix(host, "-sdk") || strings.Contains(host, "-sdk.")
+func isLoopbackHost(host string) bool {
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func isClusterLocalHost(host string) bool {
+	return strings.HasSuffix(host, ".svc.cluster.local") || strings.HasSuffix(host, ".cluster.local") || strings.HasSuffix(host, ".svc")
 }

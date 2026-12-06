@@ -38,6 +38,7 @@ func newEmuCmd() *cobra.Command {
 		newEmuEnvCmd(),
 		newEmuServeCmd(),
 		newEmuFetchCmd(),
+		newEmuWebhookCmd(),
 		newEmuCheckProjectCmd(),
 		newEmuInstallSkillCmd(),
 		newEmuFindPortCmd(),
@@ -46,7 +47,7 @@ func newEmuCmd() *cobra.Command {
 }
 
 func newEmuRunCmd() *cobra.Command {
-	var cfgPath string
+	var cfgPath, mode string
 	var portSpecs []string
 	var strictCensus bool
 	c := &cobra.Command{
@@ -54,13 +55,13 @@ func newEmuRunCmd() *cobra.Command {
 		Short: "Start an isolated ephemeral emulator, run a command against it, and tear down",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				return errors.New("usage: kakt emu run [--config file] -- <command> [args...]")
+				return errors.New("usage: kakt emu run [--config file] [--mode release|source] -- <command> [args...]")
 			}
 			cfg, err := emulator.LoadConfig(cfgPath)
 			if err != nil {
 				return err
 			}
-			if err := applyPortFlags(&cfg, portSpecs); err != nil {
+			if err := applyRunOverrides(&cfg, mode, portSpecs); err != nil {
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -89,13 +90,14 @@ func newEmuRunCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringVar(&mode, "mode", "", "App artifact mode (release | source)")
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&strictCensus, "strict-census", false, "Fail if resources remain uncleaned after command exit")
 	return c
 }
 
 func newEmuUpCmd() *cobra.Command {
-	var cfgPath, name string
+	var cfgPath, name, mode string
 	var portSpecs []string
 	var useWorktree bool
 	c := &cobra.Command{
@@ -103,7 +105,7 @@ func newEmuUpCmd() *cobra.Command {
 		Short: "Start or reuse a persistent warm kakt emu background process",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, reused, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, portSpecs)
+			desc, reused, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs)
 			if err != nil {
 				return err
 			}
@@ -116,6 +118,7 @@ func newEmuUpCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringVar(&mode, "mode", "", "App artifact mode (release | source)")
 	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
@@ -123,7 +126,7 @@ func newEmuUpCmd() *cobra.Command {
 }
 
 func newEmuEnsureCmd() *cobra.Command {
-	var cfgPath, name string
+	var cfgPath, name, mode string
 	var portSpecs []string
 	var restore, useWorktree bool
 	c := &cobra.Command{
@@ -131,10 +134,10 @@ func newEmuEnsureCmd() *cobra.Command {
 		Short: "Attach to an existing warm kakt emu process (or start one) and run a command",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				return errors.New("usage: kakt emu ensure [--name dev | --worktree] [--config file] -- <command> [args...]")
+				return errors.New("usage: kakt emu ensure [--name dev | --worktree] [--config file] [--mode release|source] -- <command> [args...]")
 			}
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, portSpecs)
+			desc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs)
 			if err != nil {
 				return err
 			}
@@ -150,6 +153,7 @@ func newEmuEnsureCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringVar(&mode, "mode", "", "App artifact mode (release | source)")
 	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
@@ -260,7 +264,7 @@ func newEmuEnvCmd() *cobra.Command {
 }
 
 func newEmuServeCmd() *cobra.Command {
-	var cfgPath, name, stateDir string
+	var cfgPath, name, stateDir, mode string
 	var portSpecs []string
 	c := &cobra.Command{
 		Use:    "serve",
@@ -274,7 +278,7 @@ func newEmuServeCmd() *cobra.Command {
 			if name != "" {
 				cfg.Name = name
 			}
-			if err := applyPortFlags(&cfg, portSpecs); err != nil {
+			if err := applyRunOverrides(&cfg, mode, portSpecs); err != nil {
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -302,6 +306,7 @@ func newEmuServeCmd() *cobra.Command {
 	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
 	c.Flags().StringVar(&name, "name", "default", "Instance name")
 	c.Flags().StringVar(&stateDir, "state-dir", "", "State directory")
+	c.Flags().StringVar(&mode, "mode", "", "App artifact mode (release | source)")
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	return c
 }
@@ -311,32 +316,115 @@ func newEmuFetchCmd() *cobra.Command {
 	var skipSystemJDK bool
 	c := &cobra.Command{
 		Use:   "fetch <capability>",
-		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (e.g. lakehouse)",
+		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.ToLower(strings.TrimSpace(args[0])) != "lakehouse" {
-				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse)", args[0])
-			}
+			capName := strings.ToLower(strings.TrimSpace(args[0]))
 			cfg, err := emulator.LoadConfig(cfgPath)
 			if err != nil {
 				return err
 			}
-			if offlineDir != "" {
-				cfg.Lakehouse.OfflineCacheDir = offlineDir
+			switch capName {
+			case "lakehouse":
+				if offlineDir != "" {
+					cfg.Lakehouse.OfflineCacheDir = offlineDir
+				}
+				res, err := emulator.FetchLakehouseArtifacts(cmd.Context(), cfg.Lakehouse, skipSystemJDK)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(res, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			case "postgres":
+				unpackedDir, err := emulator.FetchPostgresArtifacts(cmd.Context(), cfg)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(map[string]any{
+					"capability":  "postgres",
+					"unpackedDir": unpackedDir,
+				}, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			default:
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres)", args[0])
 			}
-			res, err := emulator.FetchLakehouseArtifacts(cmd.Context(), cfg.Lakehouse, skipSystemJDK)
+		},
+	}
+	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
+	c.Flags().StringVar(&offlineDir, "offline-dir", "", "Override shared artifact cache directory")
+	c.Flags().BoolVar(&skipSystemJDK, "skip-system-jdk", true, "Skip downloading Temurin JDK 25/17 when already satisfied on host")
+	return c
+}
+
+func newEmuWebhookCmd() *cobra.Command {
+	var name, event, deliveryID, payload, payloadFile string
+	var useWorktree bool
+	sendCmd := &cobra.Command{
+		Use:   "send <webhook-name>",
+		Short: "Deliver a signed webhook event through AgentGateway to a declared route",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, err := emulator.LoadDescriptor(resolvedName)
+			if err != nil {
+				return fmt.Errorf("loading instance %q: %w", resolvedName, err)
+			}
+			if !emulator.IsAlive(cmd.Context(), desc) {
+				return fmt.Errorf("instance %q (pid=%d) is not healthy", resolvedName, desc.PID)
+			}
+			body := []byte(payload)
+			if payloadFile != "" {
+				body, err = os.ReadFile(payloadFile)
+				if err != nil {
+					return err
+				}
+			} else if len(body) == 0 {
+				body = []byte(`{}`)
+			}
+			envelope, _ := json.Marshal(map[string]any{
+				"event":      event,
+				"deliveryId": deliveryID,
+				"payload":    json.RawMessage(body),
+			})
+			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost,
+				fmt.Sprintf("%s/__emu/webhooks/%s", desc.Endpoints.Control, args[0]),
+				strings.NewReader(string(envelope)))
 			if err != nil {
 				return err
 			}
-			b, _ := json.MarshalIndent(res, "", "  ")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			var out map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				return err
+			}
+			if resp.StatusCode >= 400 {
+				return fmt.Errorf("webhook delivery failed (%d): %v", resp.StatusCode, out)
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
 			fmt.Println(string(b))
 			return nil
 		},
 	}
-	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml")
-	c.Flags().StringVar(&offlineDir, "offline-dir", "", "Override shared lakehouse artifact cache directory")
-	c.Flags().BoolVar(&skipSystemJDK, "skip-system-jdk", true, "Skip downloading Temurin JDK 25/17 when already satisfied on host")
-	return c
+	sendCmd.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	sendCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
+	sendCmd.Flags().StringVar(&event, "event", "ping", "Webhook event header value")
+	sendCmd.Flags().StringVar(&deliveryID, "delivery-id", "", "Optional explicit delivery UUID")
+	sendCmd.Flags().StringVar(&payload, "payload", "{}", "JSON payload string")
+	sendCmd.Flags().StringVar(&payloadFile, "file", "", "Path to JSON payload file")
+
+	parent := &cobra.Command{
+		Use:   "webhook",
+		Short: "Trigger deterministic signed webhook deliveries into a running emulator",
+	}
+	parent.AddCommand(sendCmd)
+	return parent
 }
 
 func newEmuCheckProjectCmd() *cobra.Command {
@@ -443,7 +531,10 @@ func resolveInstanceName(cmd *cobra.Command, explicit string, useWorktree bool) 
 	return explicit
 }
 
-func applyPortFlags(cfg *emulator.Config, portSpecs []string) error {
+func applyRunOverrides(cfg *emulator.Config, mode string, portSpecs []string) error {
+	if strings.TrimSpace(mode) != "" {
+		cfg.Mode = strings.ToLower(strings.TrimSpace(mode))
+	}
 	for _, spec := range portSpecs {
 		idx := strings.IndexByte(spec, '=')
 		if idx <= 0 {
@@ -460,21 +551,26 @@ func applyPortFlags(cfg *emulator.Config, portSpecs []string) error {
 		}
 		cfg.Ports[key] = p
 	}
-	return nil
+	return emulator.ValidateConfig(*cfg)
 }
 
-func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string) (emulator.InstanceDescriptor, bool, error) {
+func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []string) (emulator.InstanceDescriptor, bool, error) {
 	cfg, err := emulator.LoadConfig(cfgPath)
 	if err != nil {
 		return emulator.InstanceDescriptor{}, false, err
 	}
-	if err := applyPortFlags(&cfg, portSpecs); err != nil {
+	if err := applyRunOverrides(&cfg, mode, portSpecs); err != nil {
 		return emulator.InstanceDescriptor{}, false, err
 	}
 	if name == "" {
 		name = cfg.Name
 	}
 	cfg.Name = name
+	if cfg.Capabilities.Postgres && strings.TrimSpace(cfg.PostgresURL) == "" {
+		if _, pErr := emulator.ResolveCachedPostgresDir(cfg); pErr != nil {
+			return emulator.InstanceDescriptor{}, false, pErr
+		}
+	}
 	if cfg.Capabilities.Lakehouse {
 		if rep := emulator.CheckLakehousePrerequisites(ctx, cfg); !rep.OK {
 			return emulator.InstanceDescriptor{}, false, rep.Error()
@@ -508,7 +604,7 @@ func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string)
 	if err != nil {
 		return emulator.InstanceDescriptor{}, false, err
 	}
-	serveArgs := []string{"emu", "serve", "--name", name, "--state-dir", stateDir}
+	serveArgs := []string{"emu", "serve", "--name", name, "--state-dir", stateDir, "--mode", cfg.EffectiveMode()}
 	if cfgPath != "" {
 		abs, _ := filepath.Abs(cfgPath)
 		serveArgs = append(serveArgs, "--config", abs)
@@ -529,9 +625,18 @@ func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string)
 	if err := child.Start(); err != nil {
 		return emulator.InstanceDescriptor{}, false, fmt.Errorf("starting background kakt emu: %w", err)
 	}
-	_ = child.Process.Release()
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- child.Wait()
+	}()
 
 	timeout := 45 * time.Second
+	if len(cfg.Apps) > 0 {
+		timeout += time.Duration(len(cfg.Apps)) * 30 * time.Second
+	}
+	if cfg.Capabilities.Postgres {
+		timeout += 20 * time.Second
+	}
 	if cfg.Capabilities.Lakehouse {
 		timeout = 240 * time.Second
 	}
@@ -540,7 +645,14 @@ func ensureDaemon(ctx context.Context, name, cfgPath string, portSpecs []string)
 		if d, err := emulator.LoadDescriptor(name); err == nil && emulator.IsAlive(ctx, d) {
 			return d, false, nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case wErr := <-waitCh:
+			logTail, _ := os.ReadFile(filepath.Join(logDir, name+".log"))
+			return emulator.InstanceDescriptor{}, false, fmt.Errorf("kakt emu %q exited before becoming ready (%v); logs:\n%s", name, wErr, strings.TrimSpace(string(logTail)))
+		case <-ctx.Done():
+			return emulator.InstanceDescriptor{}, false, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	logTail, _ := os.ReadFile(filepath.Join(logDir, name+".log"))
 	return emulator.InstanceDescriptor{}, false, fmt.Errorf("timed out waiting for kakt emu %q; logs:\n%s", name, strings.TrimSpace(string(logTail)))

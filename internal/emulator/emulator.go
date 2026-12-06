@@ -1,12 +1,14 @@
 package emulator
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -46,9 +48,11 @@ type Emulator struct {
 	Gateway    *GatewayServer
 	OIDC       *OIDCServer
 	OpenFGA    *OpenFGAEngine
+	Postgres   *PostgresSupervisor
 	Lakehouse  *LakehouseSupervisor
 	PodRunner  *PodRunner
 	NetGuard   *NetworkPolicyGuard
+	Webhooks   map[string]ResolvedWebhook
 
 	testEnv *envtest.Environment
 	servers []*http.Server
@@ -67,6 +71,9 @@ type snapshotState struct {
 
 // Start boots a complete isolated Kamarkat Emulator instance.
 func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) {
+	if err := ValidateConfig(cfg); err != nil {
+		return nil, fmt.Errorf("invalid emulator config: %w", err)
+	}
 	if stateDir == "" {
 		var err error
 		stateDir, err = os.MkdirTemp("", "kakt-emu-*")
@@ -81,6 +88,34 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if err != nil {
 		return nil, err
 	}
+	reservedPorts := map[int]bool{}
+	for _, p := range resolvedPorts {
+		reservedPorts[p] = true
+	}
+	appPorts, err := allocateAppPorts(cfg.Apps, reservedPorts)
+	if err != nil {
+		return nil, err
+	}
+
+	appsByName := make(map[string]AppSpec, len(cfg.Apps))
+	for _, a := range cfg.Apps {
+		appsByName[a.Name] = a
+	}
+	baseVC := VarContext{
+		RepoDir:  cfg.RepoDir,
+		AppPorts: appPorts,
+		Apps:     appsByName,
+		Secrets:  cfg.Secrets,
+	}
+	resolvedExternalPG, err := baseVC.ResolveString(cfg.PostgresURL)
+	if err != nil {
+		return nil, fmt.Errorf("resolving postgresUrl: %w", err)
+	}
+	resolvedOrigin, err := baseVC.ResolveString(cfg.AppOrigin)
+	if err != nil {
+		return nil, fmt.Errorf("resolving appOrigin: %w", err)
+	}
+	cfg.AppOrigin = resolvedOrigin
 
 	idBytes := make([]byte, 6)
 	_, _ = rand.Read(idBytes)
@@ -100,7 +135,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if err != nil {
 		return nil, err
 	}
-	gw, err := NewGatewayServer(oidc, events, pki.CACertPEM, cfg.Capabilities, cfg.TenantID, cfg.UpstreamBFF)
+	gw, err := NewGatewayServer(oidc, events, pki.CACertPEM, cfg.Capabilities, cfg.TenantID, cfg.EffectiveAudience())
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +147,12 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OIDC:      oidc,
 		snapshots: map[string]snapshotState{},
 	}
+
+	pgSup, err := StartPostgresSupervisor(ctx, cfg, stateDir, resolvedExternalPG)
+	if err != nil {
+		return nil, err
+	}
+	emu.Postgres = pgSup
 
 	// Start HTTP listeners first on :0 so Endpoints are known before seeding.
 	oidcURL, oidcSrv, err := startHTTP(oidc.Handler())
@@ -286,7 +327,6 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		ExtraFQDNs: cfg.AllowedEgressHosts,
 	}
 	podRunner := NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
-	podRunner.AgentServeURL = cfg.AgentServeURL
 	if err := podRunner.SetupWithManager(mgr); err != nil {
 		_ = emu.Stop()
 		return nil, fmt.Errorf("setting up PodRunner: %w", err)
@@ -341,6 +381,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OTLP:          otlpURL,
 		MCP:           ctrlURL + "/__emu/mcp",
 	}
+	if emu.Postgres != nil {
+		ep.Postgres = emu.Postgres.URL
+	}
 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
 		_ = emu.Stop()
@@ -349,21 +392,24 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 
 	pgid, _ := syscall.Getpgid(os.Getpid())
 	emu.Descriptor = InstanceDescriptor{
-		ID:             instanceID,
-		Name:           cfg.Name,
-		PID:            os.Getpid(),
-		PGID:           pgid,
-		ConfigHash:     cfg.CanonicalHash(),
-		Namespace:      cfg.Namespace,
-		TenantID:       cfg.TenantID,
-		AppID:          cfg.AppID,
-		StateDir:       stateDir,
-		KubeconfigPath: kubeconfigPath,
-		CACertPath:     pki.CACertPath,
-		StartedAt:      time.Now().UTC(),
-		Endpoints:      ep,
-		OpenFGAToken:   openfgaToken,
-		Ports:          resolvedPorts,
+		ID:              instanceID,
+		Name:            cfg.Name,
+		Mode:            cfg.EffectiveMode(),
+		PID:             os.Getpid(),
+		PGID:            pgid,
+		ConfigHash:      cfg.CanonicalHash(),
+		Namespace:       cfg.Namespace,
+		TenantID:        cfg.TenantID,
+		AppID:           cfg.AppID,
+		IDTokenAudience: cfg.EffectiveAudience(),
+		StateDir:        stateDir,
+		KubeconfigPath:  kubeconfigPath,
+		CACertPath:      pki.CACertPath,
+		StartedAt:       time.Now().UTC(),
+		Endpoints:       ep,
+		OpenFGAToken:    openfgaToken,
+		Ports:           resolvedPorts,
+		Apps:            appPorts,
 	}
 
 	go func() {
@@ -396,6 +442,56 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.Descriptor.TrinoTruststorePassword = emu.Lakehouse.trust.Password
 	}
 
+	vc := VarContext{
+		RepoDir:  cfg.RepoDir,
+		Bindings: EnvMap(emu.Descriptor),
+		AppPorts: appPorts,
+		Apps:     appsByName,
+		Secrets:  cfg.Secrets,
+	}
+	resolvedImageMap, err := resolveImageMapVars(cfg.ImageMap, vc)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, fmt.Errorf("resolving imageMap variables: %w", err)
+	}
+	cfg.ImageMap = resolvedImageMap
+	podRunner.SetImageMap(resolvedImageMap)
+
+	for i, h := range cfg.AllowedEgressHosts {
+		resH, rErr := vc.ResolveString(h)
+		if rErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("allowedEgressHosts[%d]: %w", i, rErr)
+		}
+		lh := strings.ToLower(strings.TrimSpace(resH))
+		if strings.Contains(lh, ":") {
+			guard.AllowAddr(lh)
+		}
+		guard.ExtraFQDNs = append(guard.ExtraFQDNs, resH)
+	}
+
+	compiledRoutes, err := buildCompiledRoutes(cfg, appPorts)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	if err := gw.SetRoutes(compiledRoutes); err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+
+	resolvedHooks, err := resolveWebhookSources(cfg.Webhooks, vc)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.Webhooks = resolvedHooks
+
+	if err := startDeclaredApps(runCtx, directClient, cfg, podRunner, guard, vc, appPorts); err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+
 	return emu, nil
 }
 
@@ -406,6 +502,9 @@ func (e *Emulator) Stop() error {
 	}
 	if e.Lakehouse != nil {
 		_ = e.Lakehouse.Stop(context.Background())
+	}
+	if e.Postgres != nil {
+		e.Postgres.Stop()
 	}
 	if e.cancel != nil {
 		e.cancel()
@@ -595,14 +694,67 @@ func (e *Emulator) controlHandler() http.Handler {
 	mux.HandleFunc("POST /__emu/auth/token", func(w http.ResponseWriter, r *http.Request) {
 		e.OIDC.Handler().ServeHTTP(w, r)
 	})
+	mux.HandleFunc("POST /__emu/webhooks/{name}", e.handleSignedWebhookDispatch)
 	return mux
 }
 
-// CensusReport detects leaked resources across tests (alchemy nuke census pattern).
+func (e *Emulator) handleSignedWebhookDispatch(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	wh, ok := e.Webhooks[name]
+	if !ok {
+		http.Error(w, fmt.Sprintf("webhook source %q is not declared in kamarkat-emu.yaml", name), http.StatusNotFound)
+		return
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	event := r.URL.Query().Get("event")
+	deliveryID := r.URL.Query().Get("deliveryId")
+	var payloadBytes []byte
+	var extraHeaders map[string]string
+	var envelope struct {
+		Event      string            `json:"event"`
+		DeliveryID string            `json:"deliveryId"`
+		Headers    map[string]string `json:"headers"`
+		Payload    json.RawMessage   `json:"payload"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &envelope) == nil && len(envelope.Payload) > 0 {
+		if envelope.Event != "" {
+			event = envelope.Event
+		}
+		if envelope.DeliveryID != "" {
+			deliveryID = envelope.DeliveryID
+		}
+		extraHeaders = envelope.Headers
+		payloadBytes = envelope.Payload
+	} else {
+		payloadBytes = raw
+		if len(bytes.TrimSpace(payloadBytes)) == 0 {
+			payloadBytes = []byte(`{}`)
+		}
+	}
+	status, respBody, err := DeliverSignedWebhook(r.Context(), e.Descriptor.Endpoints.Gateway, wh, event, deliveryID, payloadBytes, extraHeaders)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("delivering webhook %q: %v", name, err), http.StatusBadGateway)
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"delivered": true,
+		"webhook":   name,
+		"path":      wh.Path,
+		"status":    status,
+		"body":      string(respBody),
+	})
+}
+
+// CensusReport detects leaked resources across tests.
 type CensusReport struct {
 	Clean          bool     `json:"clean"`
 	EphemeralJobs  []string `json:"ephemeralJobs,omitempty"`
 	PreviewAccess  []string `json:"previewAccesses,omitempty"`
+	AppPods        []string `json:"appPods,omitempty"`
 	ActiveProcs    int      `json:"activeProcs"`
 	S3ObjectCount  int      `json:"s3ObjectCount"`
 	NetworkDenials int      `json:"networkDenials"`
@@ -618,6 +770,7 @@ func (e *Emulator) Census(ctx context.Context) (CensusReport, error) {
 		return CensusReport{}, err
 	}
 	rep := CensusReport{
+		AppPods:        e.PodRunner.ActiveAppNames(),
 		ActiveProcs:    e.PodRunner.ActiveCount(),
 		S3ObjectCount:  len(e.Gateway.S3.Keys()),
 		NetworkDenials: len(e.Events.List("network_denied")),
@@ -651,6 +804,11 @@ func (e *Emulator) resetState(ctx context.Context) error {
 	e.Gateway.Billing.Reset()
 	e.Gateway.OTLP.Reset()
 	e.Gateway.Vault.Reset()
+	if e.Postgres != nil {
+		if err := e.Postgres.Reset(ctx); err != nil {
+			return err
+		}
+	}
 	if e.OpenFGA != nil {
 		if err := e.OpenFGA.Reset(); err != nil {
 			return err

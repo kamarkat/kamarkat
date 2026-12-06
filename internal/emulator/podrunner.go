@@ -44,12 +44,22 @@ type PodRunner struct {
 	CACertPath    string
 	AgentVaultURL string
 	WorkspaceSync string
-	AgentServeURL string
 
-	mu       sync.Mutex
-	procs    map[string]*runningProc
-	logs     map[string]*bytes.Buffer
-	forwards map[string]*nodePortForward
+	mu               sync.Mutex
+	procs            map[string]*runningProc
+	logs             map[string]*bytes.Buffer
+	forwards         map[string]*nodePortForward
+	appTargets       map[string]ImageTarget
+	appPrimaryPorts  map[string]int
+	appLocalPortList map[string][]int
+	appPortEnvMap    map[string]map[string]int
+	svcEndpoints     map[string]map[int32]serviceEndpoint
+	exited           map[string]int
+}
+
+type serviceEndpoint struct {
+	TargetAddr string
+	Internal   bool
 }
 
 type runningProc struct {
@@ -60,6 +70,7 @@ type runningProc struct {
 	port       int
 	localPorts []int
 	ejName     string
+	isApp      bool
 	labels     map[string]string
 	cancel     context.CancelFunc
 }
@@ -72,18 +83,24 @@ type nodePortForward struct {
 
 func NewPodRunner(c client.Client, cs kubernetes.Interface, guard *NetworkPolicyGuard, events *EventLog, workRoot string, imageMap map[string]ImageTarget, caPath, vaultURL, syncURL string) *PodRunner {
 	return &PodRunner{
-		Client:        c,
-		Clientset:     cs,
-		NetGuard:      guard,
-		Events:        events,
-		WorkRoot:      workRoot,
-		ImageMap:      imageMap,
-		CACertPath:    caPath,
-		AgentVaultURL: vaultURL,
-		WorkspaceSync: syncURL,
-		procs:         map[string]*runningProc{},
-		logs:          map[string]*bytes.Buffer{},
-		forwards:      map[string]*nodePortForward{},
+		Client:           c,
+		Clientset:        cs,
+		NetGuard:         guard,
+		Events:           events,
+		WorkRoot:         workRoot,
+		ImageMap:         imageMap,
+		CACertPath:       caPath,
+		AgentVaultURL:    vaultURL,
+		WorkspaceSync:    syncURL,
+		procs:            map[string]*runningProc{},
+		logs:             map[string]*bytes.Buffer{},
+		forwards:         map[string]*nodePortForward{},
+		appTargets:       map[string]ImageTarget{},
+		appPrimaryPorts:  map[string]int{},
+		appLocalPortList: map[string][]int{},
+		appPortEnvMap:    map[string]map[string]int{},
+		svcEndpoints:     map[string]map[int32]serviceEndpoint{},
+		exited:           map[string]int{},
 	}
 }
 
@@ -223,9 +240,15 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	if workload == nil {
 		return r.failPod(ctx, pod, "NoWorkloadContainer", "pod has no containers")
 	}
-	target, ok := r.resolveImage(workload.Image)
-	if !ok {
-		return r.failPod(ctx, pod, "ErrImageNeverPull", fmt.Sprintf("image %q is not mapped in kamarkat-emu.yaml imageMap", workload.Image))
+	r.mu.Lock()
+	target, isApp := r.appTargets[key]
+	r.mu.Unlock()
+	if !isApp {
+		var ok bool
+		target, ok = r.resolveImage(workload.Image)
+		if !ok {
+			return r.failPod(ctx, pod, "ErrImageNeverPull", fmt.Sprintf("image %q is not mapped in kamarkat-emu.yaml imageMap", workload.Image))
+		}
 	}
 
 	wsDir := filepath.Join(r.WorkRoot, "pods", pod.Namespace, pod.Name, "workspace")
@@ -313,7 +336,7 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 			if _, overridden := allocEnvPorts[ev.Name]; overridden {
 				continue
 			}
-			val := r.rewriteClusterLocal(ev.Value)
+			val := r.rewriteClusterLocal(pod.Namespace, ev.Value)
 			env = append(env, ev.Name+"="+val)
 		}
 	}
@@ -324,7 +347,7 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		if _, overridden := allocEnvPorts[k]; overridden {
 			continue
 		}
-		env = append(env, k+"="+v)
+		env = append(env, k+"="+r.rewriteClusterLocal(pod.Namespace, v))
 	}
 	if childPort > 0 {
 		// Force allocated host PORT last so NodePort forwarding always reaches childPort.
@@ -356,7 +379,8 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 
 	r.mu.Lock()
 	podLabels := copyMap(pod.Labels)
-	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, localPorts: proxyLocalPorts, ejName: ejName, labels: podLabels, cancel: pcancel}
+	delete(r.exited, key)
+	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, localPorts: proxyLocalPorts, ejName: ejName, isApp: isApp, labels: podLabels, cancel: pcancel}
 	r.logs[key] = buf
 	r.mu.Unlock()
 
@@ -364,7 +388,7 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		r.syncMatchingServices(ctx, pod.Namespace, podLabels, childPort)
 	}
 
-	if childPort > 0 {
+	if childPort > 0 && !isApp {
 		probePath := ""
 		if workload.ReadinessProbe != nil && workload.ReadinessProbe.HTTPGet != nil {
 			probePath = workload.ReadinessProbe.HTTPGet.Path
@@ -408,7 +432,15 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 
 func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.Cmd) {
 	waitErr := cmd.Wait()
+	exitCode := 0
+	if waitErr != nil {
+		exitCode = 1
+		if ee, ok := waitErr.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		}
+	}
 	r.mu.Lock()
+	r.exited[key] = exitCode
 	rp := r.procs[key]
 	if rp != nil {
 		_ = rp.proxy.Close()
@@ -427,14 +459,10 @@ func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.C
 		return
 	}
 	now := metav1.Now()
-	exitCode := int32(0)
+	code32 := int32(exitCode)
 	pod.Status.Phase = corev1.PodSucceeded
 	reason := "Completed"
 	if waitErr != nil {
-		exitCode = 1
-		if ee, ok := waitErr.(*exec.ExitError); ok {
-			exitCode = int32(ee.ExitCode())
-		}
 		pod.Status.Phase = corev1.PodFailed
 		reason = "Error"
 	}
@@ -446,7 +474,7 @@ func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.C
 		Ready: false,
 		State: corev1.ContainerState{
 			Terminated: &corev1.ContainerStateTerminated{
-				ExitCode:   exitCode,
+				ExitCode:   code32,
 				Reason:     reason,
 				FinishedAt: now,
 			},
@@ -517,11 +545,84 @@ func (r *PodRunner) StopAll() {
 	}
 }
 
-// ActiveCount returns the number of currently running child workload processes.
+// ActiveCount returns the number of currently running non-app child sandbox processes.
 func (r *PodRunner) ActiveCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.procs)
+	n := 0
+	for _, rp := range r.procs {
+		if !rp.isApp {
+			n++
+		}
+	}
+	return n
+}
+
+// ActiveAppNames returns sorted keys of currently running consumer app pods.
+func (r *PodRunner) ActiveAppNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for k, rp := range r.procs {
+		if rp.isApp {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SetImageMap updates the resolved imageMap used when launching EphemeralJob pods.
+func (r *PodRunner) SetImageMap(m map[string]ImageTarget) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ImageMap = m
+}
+
+// RegisterAppPod binds an explicit execution target and pre-allocated host ports for a declared consumer app pod.
+func (r *PodRunner) RegisterAppPod(ns, podName string, target ImageTarget, primaryPort int, localPorts []int, portEnvs map[string]int) {
+	key := ns + "/" + podName
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.appTargets[key] = target
+	if primaryPort > 0 {
+		r.appPrimaryPorts[key] = primaryPort
+	}
+	if len(localPorts) > 0 {
+		cp := make([]int, len(localPorts))
+		copy(cp, localPorts)
+		r.appLocalPortList[key] = cp
+	}
+	if len(portEnvs) > 0 {
+		cp := make(map[string]int, len(portEnvs))
+		for k, v := range portEnvs {
+			cp[k] = v
+		}
+		r.appPortEnvMap[key] = cp
+	}
+}
+
+// RegisterServiceEndpoint maps a Kubernetes Service namespace/name and port to a loopback host:port.
+func (r *PodRunner) RegisterServiceEndpoint(ns, svcName string, port int32, targetAddr string, internal bool) {
+	skey := ns + "/" + svcName
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.svcEndpoints[skey] == nil {
+		r.svcEndpoints[skey] = map[int32]serviceEndpoint{}
+	}
+	ep := serviceEndpoint{TargetAddr: targetAddr, Internal: internal}
+	r.svcEndpoints[skey][port] = ep
+	if _, exists := r.svcEndpoints[skey][0]; !exists && !internal {
+		r.svcEndpoints[skey][0] = ep
+	}
+}
+
+// ExitCode returns (code, true) if ns/pod has exited.
+func (r *PodRunner) ExitCode(ns, podName string) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	code, ok := r.exited[ns+"/"+podName]
+	return code, ok
 }
 
 // Logs returns captured stdout+stderr for ns/pod.
@@ -702,10 +803,25 @@ func (r *PodRunner) stopForward(skey string) {
 }
 
 func (r *PodRunner) allocatePodLocalPorts(pod *corev1.Pod, workload *corev1.Container, target ImageTarget) (int, map[string]int, []int) {
+	key := pod.Namespace + "/" + pod.Name
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	used := map[int]bool{3000: true}
+	if fixedPrimary, hasApp := r.appPrimaryPorts[key]; hasApp || len(r.appLocalPortList[key]) > 0 {
+		allocEnv := make(map[string]int, len(r.appPortEnvMap[key]))
+		for k, v := range r.appPortEnvMap[key] {
+			allocEnv[k] = v
+		}
+		localList := make([]int, 0, len(r.appLocalPortList[key]))
+		for _, p := range r.appLocalPortList[key] {
+			if p > 0 && (r.NetGuard == nil || !r.NetGuard.isPortDenied(p)) {
+				localList = append(localList, p)
+			}
+		}
+		return fixedPrimary, allocEnv, localList
+	}
+
+	used := map[int]bool{}
 	for _, rp := range r.procs {
 		if rp.port > 0 {
 			used[rp.port] = true
@@ -722,7 +838,7 @@ func (r *PodRunner) allocatePodLocalPorts(pod *corev1.Pod, workload *corev1.Cont
 			if err != nil {
 				return 0
 			}
-			if !used[p] {
+			if !used[p] && (r.NetGuard == nil || !r.NetGuard.isPortDenied(p)) {
 				used[p] = true
 				return p
 			}
@@ -733,7 +849,7 @@ func (r *PodRunner) allocatePodLocalPorts(pod *corev1.Pod, workload *corev1.Cont
 	var proxyLocal []int
 	seenLocal := map[int]bool{}
 	addProxyPort := func(p int) {
-		if p > 0 && p != 3000 && !seenLocal[p] {
+		if p > 0 && !seenLocal[p] && (r.NetGuard == nil || !r.NetGuard.isPortDenied(p)) {
 			seenLocal[p] = true
 			proxyLocal = append(proxyLocal, p)
 		}
@@ -835,21 +951,124 @@ func extractProjectedTokenAudience(pod *corev1.Pod) string {
 			}
 		}
 	}
-	return "sandbox-sdk"
+	return "kakt-gateway"
 }
 
-func (r *PodRunner) rewriteClusterLocal(v string) string {
-	v = strings.ReplaceAll(v, "host.docker.internal", "127.0.0.1")
-	if strings.Contains(v, "-sdk-sandbox.") && strings.Contains(v, ".svc.cluster.local") {
-		return "http://127.0.0.1:3009"
+// ResolveClusterURL resolves an in-cluster Service URL (<svc>, <svc>.<ns>, or
+// <svc>.<ns>.svc.cluster.local) to its loopback host:port registered from K8s
+// Services and declared consumer apps. Refuses undeclared services and internal-only ports.
+func (r *PodRunner) ResolveClusterURL(defaultNS, raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid URL %q", raw)
 	}
-	if r.AgentServeURL != "" && strings.Contains(v, ".svc.cluster.local:") {
-		if u, err := url.Parse(v); err == nil && strings.HasSuffix(u.Hostname(), ".svc.cluster.local") {
-			if target, err := url.Parse(r.AgentServeURL); err == nil {
-				u.Scheme = target.Scheme
-				u.Host = target.Host
-				return u.String()
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	svc, ns, isCluster := parseClusterServiceHost(host, defaultNS)
+	if !isCluster {
+		return raw, nil
+	}
+	portNum := int32(0)
+	if pStr := u.Port(); pStr != "" {
+		p, pErr := strconv.Atoi(pStr)
+		if pErr != nil || p <= 0 || p > 65535 {
+			return "", fmt.Errorf("invalid port in cluster URL %q", raw)
+		}
+		portNum = int32(p)
+	} else if u.Scheme == "https" || u.Scheme == "wss" {
+		portNum = 443
+	} else if u.Scheme == "http" || u.Scheme == "ws" {
+		portNum = 80
+	}
+
+	r.mu.Lock()
+	ports := r.svcEndpoints[ns+"/"+svc]
+	var ep serviceEndpoint
+	var ok bool
+	if len(ports) > 0 {
+		ep, ok = ports[portNum]
+		if !ok && portNum == 0 {
+			ep, ok = ports[0]
+		}
+	}
+	r.mu.Unlock()
+	if !ok && r.Client != nil {
+		// Fall back to looking up live K8s Service + matching running workload pod.
+		var ksvc corev1.Service
+		if gErr := r.Client.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: svc}, &ksvc); gErr == nil {
+			resolvedAddr := r.resolveLiveServiceAddr(&ksvc, portNum)
+			if resolvedAddr != "" {
+				ep = serviceEndpoint{TargetAddr: resolvedAddr}
+				ok = true
 			}
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("undeclared in-cluster service %s/%s port %d", ns, svc, portNum)
+	}
+	if ep.Internal {
+		return "", fmt.Errorf("in-cluster service %s/%s port %d is marked internal-only", ns, svc, portNum)
+	}
+	u.Host = ep.TargetAddr
+	return u.String(), nil
+}
+
+func (r *PodRunner) resolveLiveServiceAddr(svc *corev1.Service, portNum int32) string {
+	if len(svc.Spec.Selector) == 0 {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rp := range r.procs {
+		if rp.port > 0 && labelsMatchSelector(rp.labels, svc.Spec.Selector) {
+			if portNum == 0 || len(svc.Spec.Ports) == 0 {
+				return fmt.Sprintf("127.0.0.1:%d", rp.port)
+			}
+			for _, sp := range svc.Spec.Ports {
+				if sp.Port == portNum {
+					if tp := sp.TargetPort.IntValue(); tp > 0 && tp != int(sp.Port) && len(rp.localPorts) > 0 {
+						for _, lp := range rp.localPorts {
+							if lp == tp {
+								return fmt.Sprintf("127.0.0.1:%d", lp)
+							}
+						}
+					}
+					return fmt.Sprintf("127.0.0.1:%d", rp.port)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func parseClusterServiceHost(host, defaultNS string) (svc, ns string, ok bool) {
+	switch {
+	case strings.HasSuffix(host, ".svc.cluster.local"):
+		base := strings.TrimSuffix(host, ".svc.cluster.local")
+		parts := strings.Split(base, ".")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			return parts[0], parts[1], true
+		}
+		if len(parts) == 1 && parts[0] != "" {
+			return parts[0], defaultNS, true
+		}
+	case strings.HasSuffix(host, ".svc"):
+		base := strings.TrimSuffix(host, ".svc")
+		parts := strings.Split(base, ".")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			return parts[0], parts[1], true
+		}
+		if len(parts) == 1 && parts[0] != "" {
+			return parts[0], defaultNS, true
+		}
+	}
+	return "", "", false
+}
+
+func (r *PodRunner) rewriteClusterLocal(defaultNS, v string) string {
+	v = strings.ReplaceAll(v, "host.docker.internal", "127.0.0.1")
+	if strings.Contains(v, "://") && (strings.Contains(v, ".svc.cluster.local") || strings.Contains(v, ".svc")) {
+		if resolved, err := r.ResolveClusterURL(defaultNS, v); err == nil {
+			return resolved
 		}
 	}
 	return v

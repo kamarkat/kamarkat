@@ -576,7 +576,11 @@ func extractTarGz(src, destDir string) error {
 		return err
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	return extractTarStream(gz, destDir)
+}
+
+func extractTarStream(r io.Reader, destDir string) error {
+	tr := tar.NewReader(r)
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
 	for {

@@ -33,7 +33,7 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	tokenDumpPath := filepath.Join(tmpDir, "captured-token.txt")
-	digestImage := "ghcr.io/soloz-io/waypoint/agent-sdk@sha256:" + strings.Repeat("a", 64)
+	digestImage := "ghcr.io/example/sandbox-worker@sha256:" + strings.Repeat("a", 64)
 
 	cfg := DefaultConfig()
 	cfg.Name = "test-sandbox"
@@ -53,11 +53,25 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	}
 	defer func() { _ = emu.Stop() }()
 
+	// Verify KAKT_* platform bindings and absence of consumer-named prefixes.
+	bindings := EnvMap(emu.Descriptor)
+	if bindings["KAKT_ENV"] != "emulated" || bindings["KAKT_GATEWAY_URL"] == "" || bindings["KAKT_ID_TOKEN_AUDIENCE"] == "" {
+		t.Fatalf("expected KAKT_* bindings, got %+v", bindings)
+	}
+	allowedNonKakt := map[string]bool{
+		"KUBECONFIG": true, "NODE_EXTRA_CA_CERTS": true, "SSL_CERT_FILE": true, "CREDITS_URL": true,
+	}
+	for k := range bindings {
+		if !strings.HasPrefix(k, "KAKT_") && !allowedNonKakt[k] {
+			t.Fatalf("unexpected non-platform binding exported: %s", k)
+		}
+	}
+
 	// 1. ValidatingAdmissionPolicy enforces @sha256: on EphemeralJob
 	badJob := &computev1alpha1.EphemeralJob{
 		ObjectMeta: metav1.ObjectMeta{Name: "bad-digest", Namespace: cfg.Namespace},
 		Spec: computev1alpha1.EphemeralJobSpec{
-			Image: "ghcr.io/soloz-io/waypoint/agent-sdk:latest",
+			Image: "ghcr.io/example/sandbox-worker:latest",
 			Mode:  computev1alpha1.ModeJob,
 		},
 	}
@@ -88,7 +102,7 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 			Image:          digestImage,
 			Mode:           computev1alpha1.ModeJob,
 			PlacementClass: "home",
-			IdentityToken:  &computev1alpha1.IdentityToken{Audience: "waypoint-sdk"},
+			IdentityToken:  &computev1alpha1.IdentityToken{Audience: "sandbox-app"},
 		},
 	}
 	if err := emu.Client.Create(ctx, ej); err != nil {
@@ -123,7 +137,7 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	tr, err := emu.Clientset.AuthenticationV1().TokenReviews().Create(ctx, &authenticationv1.TokenReview{
 		Spec: authenticationv1.TokenReviewSpec{
 			Token:     string(rawTok),
-			Audiences: []string{"waypoint-sdk"},
+			Audiences: []string{"sandbox-app"},
 		},
 	}, metav1.CreateOptions{})
 	if err != nil || !tr.Status.Authenticated {
@@ -131,11 +145,12 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	}
 
 	// 4. Userspace CiliumNetworkPolicy Guard (Custom #2)
-	if allowed, pol, _ := emu.NetGuard.Evaluate(ctx, cfg.Namespace, "127.0.0.1", 3000); allowed || pol != "sandbox-deny-sdk-internal-port" {
-		t.Fatalf("expected port 3000 denied by sandbox-deny-sdk-internal-port, got allowed=%v pol=%s", allowed, pol)
+	emu.NetGuard.DenyPort(19000)
+	if allowed, pol, _ := emu.NetGuard.Evaluate(ctx, cfg.Namespace, "127.0.0.1", 19000); allowed || pol != "sandbox-deny-internal-port" {
+		t.Fatalf("expected internal port denied by sandbox-deny-internal-port, got allowed=%v pol=%s", allowed, pol)
 	}
-	if allowed, _, _ := emu.NetGuard.Evaluate(ctx, cfg.Namespace, "127.0.0.1", 3009); !allowed {
-		t.Fatalf("expected port 3009 allowed")
+	if allowed, pol, _ := emu.NetGuard.Evaluate(ctx, cfg.Namespace, "missing.default.svc.cluster.local", 8080); allowed || pol != "adr-106-undeclared-cluster-service" {
+		t.Fatalf("expected undeclared cluster service denied, got allowed=%v pol=%s", allowed, pol)
 	}
 	if allowed, _, _ := emu.NetGuard.Evaluate(ctx, cfg.Namespace, "169.254.169.254", 80); allowed {
 		t.Fatalf("expected metadata IP 169.254.169.254 denied")
@@ -194,11 +209,11 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	}
 
 	// 6. OIDC RS256 + AgentGateway + Credits CEL Guard
-	tok, err := emu.OIDC.MintToken(TokenRequest{Subject: "user-1", Azp: "waypoint-bff", TenantID: "local"})
+	tok, err := emu.OIDC.MintToken(TokenRequest{Subject: "user-1", Azp: "sample-gateway", TenantID: "local"})
 	if err != nil {
 		t.Fatalf("MintToken: %v", err)
 	}
-	gwReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, emu.Descriptor.Endpoints.Gateway+"/api/test", nil)
+	gwReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, emu.Descriptor.Endpoints.Gateway+"/", nil)
 	gwReq.Header.Set("Authorization", "Bearer "+tok)
 	gwResp, err := http.DefaultClient.Do(gwReq)
 	if err != nil || gwResp.StatusCode != http.StatusOK {
@@ -206,9 +221,10 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	}
 	_ = gwResp.Body.Close()
 
-	whResp, err := http.Post(emu.Descriptor.Endpoints.Gateway+"/v1/webhooks/lago", "application/json", strings.NewReader(`{}`))
-	if err != nil || whResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected OIDC-free /v1/webhooks/ to succeed, err=%v resp=%v", err, whResp)
+	// Unrouted /v1/webhooks/* and /api/* must fail closed (404).
+	whResp, err := http.Post(emu.Descriptor.Endpoints.Gateway+"/v1/webhooks/undeclared", "application/json", strings.NewReader(`{}`))
+	if err != nil || whResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected undeclared /v1/webhooks/ to fail closed with 404, err=%v resp=%v", err, whResp)
 	}
 	_ = whResp.Body.Close()
 
@@ -302,8 +318,11 @@ func TestPodProxyAllowsOwnLocalPortsAndBlocksOthers(t *testing.T) {
 	_, otherPortStr, _ := net.SplitHostPort(otherURL.Host)
 	otherPort, _ := strconv.Atoi(otherPortStr)
 
-	guard := &NetworkPolicyGuard{Events: NewEventLog(64)}
-	podProxy, err := guard.StartPodProxy("default", "pod-a", allocatedPort, 3000)
+	guard := &NetworkPolicyGuard{
+		Events:      NewEventLog(64),
+		DeniedPorts: map[int]bool{3100: true},
+	}
+	podProxy, err := guard.StartPodProxy("default", "pod-a", allocatedPort, 3100)
 	if err != nil {
 		t.Fatalf("StartPodProxy: %v", err)
 	}
@@ -352,14 +371,14 @@ func TestPodProxyAllowsOwnLocalPortsAndBlocksOthers(t *testing.T) {
 			otherPort, deniedResp.StatusCode, deniedResp.Header.Get("X-Kamarkat-Policy-Denied"))
 	}
 
-	// 4. Port 3000 (SDK internal port) stays denied even if passed in localPorts.
-	sdkResp, err := proxiedClient.Get("http://127.0.0.1:3000/internal")
+	// 4. Internal port marked in DeniedPorts stays denied even if passed in localPorts.
+	sdkResp, err := proxiedClient.Get("http://127.0.0.1:3100/internal")
 	if err != nil {
-		t.Fatalf("expected 403 HTTP response for port 3000: %v", err)
+		t.Fatalf("expected 403 HTTP response for internal port 3100: %v", err)
 	}
 	_ = sdkResp.Body.Close()
-	if sdkResp.StatusCode != http.StatusForbidden || sdkResp.Header.Get("X-Kamarkat-Policy-Denied") != "sandbox-deny-sdk-internal-port" {
-		t.Fatalf("expected 403 sandbox-deny-sdk-internal-port, got status=%d header=%q",
+	if sdkResp.StatusCode != http.StatusForbidden || sdkResp.Header.Get("X-Kamarkat-Policy-Denied") != "sandbox-deny-internal-port" {
+		t.Fatalf("expected 403 sandbox-deny-internal-port, got status=%d header=%q",
 			sdkResp.StatusCode, sdkResp.Header.Get("X-Kamarkat-Policy-Denied"))
 	}
 }

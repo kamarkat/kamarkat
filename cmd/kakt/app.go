@@ -429,7 +429,7 @@ Without --confirm it lists the key names it would write and writes nothing.`,
 
 			// Only DECLARED keys. A seed file from the retired fleet-registry arrangement carries
 			// configuration and platform-owned material alongside the secrets --
-			// waypoint's carried twenty-seven keys of which ten were secrets --
+			// one consumer carried twenty-seven keys of which ten were secrets --
 			// and writing all of it would put configuration back in the secret
 			// store this ADR moved it out of.
 			//

@@ -477,7 +477,7 @@ func (s *LakehouseSupervisor) startLakekeeperLocked(ctx context.Context) error {
 		"LAKEKEEPER__PG_DATABASE_URL_WRITE": s.CNPG.LakekeeperDBURL(),
 		"LAKEKEEPER__PG_ENCRYPTION_KEY":     s.lkEncKey,
 		"LAKEKEEPER__OPENID_PROVIDER_URI":   s.oidcURL,
-		"LAKEKEEPER__OPENID_AUDIENCE":       "local-app,local-bff,lakehouse-reconciler,opa-bridge,trino-catalog,olake",
+		"LAKEKEEPER__OPENID_AUDIENCE":       "kakt-gateway,kakt-app,local-app,local-bff,lakehouse-reconciler,opa-bridge,trino-catalog,olake",
 		"LAKEKEEPER__AUTHZ_BACKEND":         "openfga",
 		"LAKEKEEPER__OPENFGA__ENDPOINT":     s.OpenFGAGRPCURL,
 		"LAKEKEEPER__OPENFGA__API_KEY":      s.OpenFGAToken,

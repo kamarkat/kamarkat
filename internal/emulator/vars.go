@@ -1,0 +1,537 @@
+package emulator
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+var manifestVarRe = regexp.MustCompile(`\$\{([^}]*)\}`)
+
+// knownBindings lists every ${binding.<KAKT_NAME>} key exported by the emulator.
+// Optional capability bindings are rejected if referenced when their capability is off.
+var requiredKnownBindings = map[string]bool{
+	"KAKT_ENV":                                true,
+	"KAKT_IN_CLUSTER":                         true,
+	"KAKT_EMU_URL":                            true,
+	"KAKT_EMU_INSTANCE":                       true,
+	"KAKT_EMU_MODE":                           true,
+	"KAKT_K8S_API_URL":                        true,
+	"KAKT_K8S_NAMESPACE":                      true,
+	"KAKT_K8S_NODE_HOST":                      true,
+	"KAKT_KUBECONFIG":                         true,
+	"KAKT_OIDC_ISSUER_URL":                    true,
+	"KAKT_OIDC_JWKS_URL":                      true,
+	"KAKT_OIDC_CLIENT_ID":                     true,
+	"KAKT_OIDC_CLIENT_SECRET":                 true,
+	"KAKT_ID_TOKEN_AUDIENCE":                  true,
+	"KAKT_OIDC_BACKEND_PROJECT_ID_CREDITS":    true,
+	"KAKT_OIDC_BACKEND_PROJECT_ID_BILLING":    true,
+	"KAKT_GATEWAY_URL":                        true,
+	"KAKT_CALLBACK_PUBLIC_BASE_URL":           true,
+	"KAKT_PREVIEW_ACCESS_URL":                 true,
+	"KAKT_PREVIEW_HOST_URL":                   true,
+	"KAKT_S3_ENDPOINT":                        true,
+	"KAKT_WORKSPACE_SYNC_URL":                 true,
+	"KAKT_AGENT_VAULT_URL":                    true,
+	"KAKT_OTEL_EXPORTER_OTLP_ENDPOINT":        true,
+	"KAKT_MCP_URL":                            true,
+	"KAKT_CA_CERT":                            true,
+	"KAKT_CA_BUNDLE":                          true,
+	"KAKT_SSL_CERT_FILE":                      true,
+	"KAKT_SANDBOX_CPU_REQUEST":                true,
+	"KAKT_SANDBOX_MEMORY_REQUEST":             true,
+	"KAKT_SANDBOX_EPHEMERAL_STORAGE_REQUEST":  true,
+	"KAKT_AGENT_VAULT_SECRET_NAME":            true,
+	"KAKT_K8S_AGENT_VAULT_IMAGE":              true,
+}
+
+var capabilityBindingNames = map[string]string{
+	"KAKT_CREDITS_URL":                   "credits",
+	"KAKT_BILLING_URL":                   "billing",
+	"KAKT_OPENFGA_API_URL":               "openfga",
+	"KAKT_OPENFGA_API_TOKEN":             "openfga",
+	"KAKT_OPENFGA_MAX_TUPLES_PER_WRITE":  "openfga",
+	"KAKT_POSTGRES_URL":                  "postgres",
+	"KAKT_TRINO_URL":                     "lakehouse",
+	"KAKT_TRINO_CA_BUNDLE":               "lakehouse",
+	"KAKT_TRINO_TRUSTSTORE_PATH":         "lakehouse",
+	"KAKT_TRINO_TRUSTSTORE_PASSWORD":     "lakehouse",
+	"KAKT_LAKEKEEPER_URL":                "lakehouse",
+	"KAKT_LAKEKEEPER_CATALOG_URL":        "lakehouse",
+	"KAKT_OPA_URL":                       "lakehouse",
+	"KAKT_TRINO_QUERY_EVENTS_URL":        "lakehouse",
+	"KAKT_RECONCILER_CREDENTIALS_FILE":   "lakehouse",
+	"KAKT_EXECUTOR_CREDENTIALS_FILE":     "lakehouse",
+	"KAKT_LAKEHOUSE_CATALOG":             "lakehouse",
+}
+
+// AppPortTable maps appName -> portName -> allocated loopback port.
+type AppPortTable map[string]map[string]int
+
+// ValidateConfig performs static validation across execution mode, declared apps,
+// dependency cycles, routes, webhooks, and typed manifest references (${...}).
+// Any invalid declaration or unresolved reference returns an explicit error.
+func ValidateConfig(cfg Config) error {
+	mode := cfg.EffectiveMode()
+	if mode != ModeRelease && mode != ModeSource {
+		return fmt.Errorf("invalid mode %q (expected %q or %q)", cfg.Mode, ModeRelease, ModeSource)
+	}
+
+	appByName := make(map[string]AppSpec, len(cfg.Apps))
+	appPorts := make(map[string]map[string]AppPortSpec, len(cfg.Apps))
+	svcNames := make(map[string]string, len(cfg.Apps))
+
+	for _, app := range cfg.Apps {
+		name := strings.TrimSpace(app.Name)
+		if name == "" {
+			return fmt.Errorf("app declaration is missing required name")
+		}
+		if _, dup := appByName[name]; dup {
+			return fmt.Errorf("duplicate app name %q", name)
+		}
+		appByName[name] = app
+
+		svc := app.EffectiveServiceName()
+		if prev, dupSvc := svcNames[svc]; dupSvc {
+			return fmt.Errorf("apps %q and %q collide on serviceName %q", prev, name, svc)
+		}
+		svcNames[svc] = name
+
+		// R2: Every declared app must provide both release and source artifacts.
+		if strings.TrimSpace(app.Artifact.Release) == "" {
+			return fmt.Errorf("app %q must declare artifact.release (pinned ref in imageMap)", name)
+		}
+		if app.Artifact.Source == nil || len(app.Artifact.Source.Command) == 0 {
+			return fmt.Errorf("app %q must declare artifact.source.command", name)
+		}
+		if mode == ModeRelease {
+			if _, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release); !ok {
+				return fmt.Errorf("app %q release artifact %q not found in imageMap (mode=%s)", name, app.Artifact.Release, mode)
+			}
+		}
+
+		pm := make(map[string]AppPortSpec, len(app.Ports))
+		for _, p := range app.Ports {
+			pn := strings.TrimSpace(p.Name)
+			if pn == "" {
+				return fmt.Errorf("app %q declares a port without a name", name)
+			}
+			if _, dup := pm[pn]; dup {
+				return fmt.Errorf("app %q declares duplicate port %q", name, pn)
+			}
+			if p.Preferred < 0 || p.Preferred > 65535 {
+				return fmt.Errorf("app %q port %q has invalid preferred port %d", name, pn, p.Preferred)
+			}
+			if p.ContainerPort < 0 || p.ContainerPort > 65535 {
+				return fmt.Errorf("app %q port %q has invalid containerPort %d", name, pn, p.ContainerPort)
+			}
+			pm[pn] = p
+		}
+		appPorts[name] = pm
+
+		if app.Readiness != nil {
+			if app.Readiness.HTTP != nil && app.Readiness.TCP != nil {
+				return fmt.Errorf("app %q readiness cannot set both http and tcp", name)
+			}
+			if app.Readiness.HTTP != nil {
+				pn := strings.TrimSpace(app.Readiness.HTTP.Port)
+				if _, ok := pm[pn]; !ok {
+					return fmt.Errorf("app %q readiness.http.port %q is not declared in ports", name, pn)
+				}
+			}
+			if app.Readiness.TCP != nil {
+				pn := strings.TrimSpace(app.Readiness.TCP.Port)
+				if _, ok := pm[pn]; !ok {
+					return fmt.Errorf("app %q readiness.tcp.port %q is not declared in ports", name, pn)
+				}
+			}
+		}
+	}
+
+	if _, err := TopologicalAppOrder(cfg.Apps); err != nil {
+		return err
+	}
+
+	for _, r := range cfg.Routes {
+		if !strings.HasPrefix(r.Path, "/") {
+			return fmt.Errorf("route path %q must start with '/'", r.Path)
+		}
+		targetApp, ok := appByName[r.Target.App]
+		if !ok {
+			return fmt.Errorf("route %q references undeclared app %q", r.Path, r.Target.App)
+		}
+		if len(targetApp.Ports) == 0 {
+			return fmt.Errorf("route %q targets app %q which declares no ports", r.Path, targetApp.Name)
+		}
+		if r.Target.Port != "" {
+			if _, ok := appPorts[targetApp.Name][r.Target.Port]; !ok {
+				return fmt.Errorf("route %q references undeclared port %q on app %q", r.Path, r.Target.Port, targetApp.Name)
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(r.Auth)) {
+		case "", "inject", "verify", "none":
+		default:
+			return fmt.Errorf("route %q has invalid auth policy %q (expected inject|verify|none)", r.Path, r.Auth)
+		}
+	}
+
+	seenHooks := map[string]bool{}
+	for _, wh := range cfg.Webhooks {
+		name := strings.TrimSpace(wh.Name)
+		if name == "" {
+			return fmt.Errorf("webhook declaration missing name")
+		}
+		if seenHooks[name] {
+			return fmt.Errorf("duplicate webhook declaration %q", name)
+		}
+		seenHooks[name] = true
+		p := wh.Path
+		if p == "" {
+			p = "/v1/webhooks/" + name
+		}
+		if !strings.HasPrefix(p, "/v1/webhooks/") {
+			return fmt.Errorf("webhook %q path %q must sit under /v1/webhooks/", name, p)
+		}
+	}
+
+	// Validate all ${...} tokens statically across every configurable field.
+	checkString := func(ctxLabel, raw string) error {
+		return validateVarTokens(ctxLabel, raw, cfg, appByName, appPorts)
+	}
+	if err := checkString("appOrigin", cfg.AppOrigin); err != nil {
+		return err
+	}
+	if err := checkString("postgresUrl", cfg.PostgresURL); err != nil {
+		return err
+	}
+	for i, h := range cfg.AllowedEgressHosts {
+		if err := checkString(fmt.Sprintf("allowedEgressHosts[%d]", i), h); err != nil {
+			return err
+		}
+	}
+	for img, t := range cfg.ImageMap {
+		if err := checkString(fmt.Sprintf("imageMap[%s].workdir", img), t.Workdir); err != nil {
+			return err
+		}
+		for i, c := range t.Command {
+			if err := checkString(fmt.Sprintf("imageMap[%s].command[%d]", img, i), c); err != nil {
+				return err
+			}
+		}
+		for k, v := range t.Env {
+			if err := checkString(fmt.Sprintf("imageMap[%s].env.%s", img, k), v); err != nil {
+				return err
+			}
+		}
+	}
+	for _, app := range cfg.Apps {
+		if app.Artifact.Source != nil {
+			if err := checkString(fmt.Sprintf("apps[%s].artifact.source.workdir", app.Name), app.Artifact.Source.Workdir); err != nil {
+				return err
+			}
+			for i, c := range app.Artifact.Source.Command {
+				if err := checkString(fmt.Sprintf("apps[%s].artifact.source.command[%d]", app.Name, i), c); err != nil {
+					return err
+				}
+			}
+			for k, v := range app.Artifact.Source.Env {
+				if err := checkString(fmt.Sprintf("apps[%s].artifact.source.env.%s", app.Name, k), v); err != nil {
+					return err
+				}
+			}
+		}
+		for k, v := range app.Env {
+			if err := checkString(fmt.Sprintf("apps[%s].env.%s", app.Name, k), v); err != nil {
+				return err
+			}
+		}
+	}
+	for _, wh := range cfg.Webhooks {
+		if err := checkString(fmt.Sprintf("webhooks[%s].secret", wh.Name), wh.Secret); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TopologicalAppOrder validates dependsOn edges and returns apps sorted so every
+// dependency appears before its dependents.
+func TopologicalAppOrder(apps []AppSpec) ([]AppSpec, error) {
+	byName := make(map[string]AppSpec, len(apps))
+	for _, a := range apps {
+		byName[a.Name] = a
+	}
+	state := make(map[string]int, len(apps)) // 0=unvisited, 1=visiting, 2=done
+	order := make([]AppSpec, 0, len(apps))
+
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch state[name] {
+		case 1:
+			return fmt.Errorf("cyclic dependsOn involving app %q", name)
+		case 2:
+			return nil
+		}
+		app, ok := byName[name]
+		if !ok {
+			return fmt.Errorf("unknown app %q in dependsOn", name)
+		}
+		state[name] = 1
+		for _, dep := range app.DependsOn {
+			if _, ok := byName[dep]; !ok {
+				return fmt.Errorf("app %q dependsOn unknown app %q", name, dep)
+			}
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		state[name] = 2
+		order = append(order, app)
+		return nil
+	}
+
+	for _, a := range apps {
+		if err := visit(a.Name); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
+}
+
+func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec, appPorts map[string]map[string]AppPortSpec) error {
+	// Detect unclosed "${" before regex extraction.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+			closeIdx := strings.IndexByte(raw[i+2:], '}')
+			if closeIdx < 0 {
+				return fmt.Errorf("%s: unclosed variable reference in %q", ctxLabel, raw[i:])
+			}
+			i += 2 + closeIdx
+		}
+	}
+
+	matches := manifestVarRe.FindAllStringSubmatch(raw, -1)
+	for _, m := range matches {
+		token := m[0]
+		expr := strings.TrimSpace(m[1])
+		if expr == "" {
+			return fmt.Errorf("%s: empty variable reference %s", ctxLabel, token)
+		}
+		switch {
+		case expr == "repo":
+			if strings.TrimSpace(cfg.RepoDir) == "" {
+				return fmt.Errorf("%s: unresolved reference %s (config has no repository directory)", ctxLabel, token)
+			}
+		case strings.HasPrefix(expr, "binding."):
+			name := strings.TrimPrefix(expr, "binding.")
+			if requiredKnownBindings[name] {
+				continue
+			}
+			if capName, ok := capabilityBindingNames[name]; ok {
+				if !bindingCapabilityEnabled(cfg, capName) {
+					return fmt.Errorf("%s: unresolved reference %s (requires capability %q enabled)", ctxLabel, token, capName)
+				}
+				continue
+			}
+			if _, ok := cfg.Ports[name]; ok {
+				continue
+			}
+			return fmt.Errorf("%s: unknown binding reference %s", ctxLabel, token)
+		case strings.HasPrefix(expr, "secret."):
+			parts := strings.SplitN(strings.TrimPrefix(expr, "secret."), ".", 2)
+			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				return fmt.Errorf("%s: invalid secret reference %s (expected ${secret.<group>.<key>})", ctxLabel, token)
+			}
+			grp, ok := cfg.Secrets[parts[0]]
+			if !ok {
+				return fmt.Errorf("%s: unresolved secret group in %s", ctxLabel, token)
+			}
+			if _, ok := grp[parts[1]]; !ok {
+				return fmt.Errorf("%s: unresolved secret key in %s", ctxLabel, token)
+			}
+		case strings.HasPrefix(expr, "app."):
+			rest := strings.Split(strings.TrimPrefix(expr, "app."), ".")
+			if len(rest) == 2 && rest[1] == "url" {
+				a, ok := apps[rest[0]]
+				if !ok {
+					return fmt.Errorf("%s: unresolved app in %s", ctxLabel, token)
+				}
+				if len(a.Ports) == 0 {
+					return fmt.Errorf("%s: unresolved %s (app %q declares no ports)", ctxLabel, token, a.Name)
+				}
+			} else if len(rest) == 3 && (rest[1] == "port" || rest[1] == "url") {
+				pm, ok := appPorts[rest[0]]
+				if !ok {
+					return fmt.Errorf("%s: unresolved app in %s", ctxLabel, token)
+				}
+				if _, ok := pm[rest[2]]; !ok {
+					return fmt.Errorf("%s: unresolved port in %s", ctxLabel, token)
+				}
+			} else {
+				return fmt.Errorf("%s: invalid app reference %s (expected ${app.<name>.url} or ${app.<name>.port.<port>})", ctxLabel, token)
+			}
+		default:
+			return fmt.Errorf("%s: unknown manifest variable %s", ctxLabel, token)
+		}
+	}
+	return nil
+}
+
+func bindingCapabilityEnabled(cfg Config, capName string) bool {
+	switch capName {
+	case "credits":
+		return cfg.Capabilities.Credits
+	case "billing":
+		return cfg.Capabilities.Billing
+	case "openfga":
+		return cfg.Capabilities.OpenFGA
+	case "postgres":
+		return cfg.Capabilities.Postgres || strings.TrimSpace(cfg.PostgresURL) != ""
+	case "lakehouse":
+		return cfg.Capabilities.Lakehouse
+	default:
+		return false
+	}
+}
+
+// VarContext supplies live runtime values for typed manifest interpolation.
+type VarContext struct {
+	RepoDir  string
+	Bindings map[string]string
+	AppPorts AppPortTable
+	Apps     map[string]AppSpec
+	Secrets  map[string]map[string]string
+}
+
+// ResolveString substitutes typed ${...} references in raw, failing on any
+// unknown or missing value.
+func (vc VarContext) ResolveString(raw string) (string, error) {
+	if !strings.Contains(raw, "${") {
+		return raw, nil
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+			if strings.IndexByte(raw[i+2:], '}') < 0 {
+				return "", fmt.Errorf("unclosed variable reference in %q", raw[i:])
+			}
+		}
+	}
+	var resolveErr error
+	out := manifestVarRe.ReplaceAllStringFunc(raw, func(token string) string {
+		if resolveErr != nil {
+			return token
+		}
+		expr := strings.TrimSpace(token[2 : len(token)-1])
+		switch {
+		case expr == "repo":
+			if vc.RepoDir == "" {
+				resolveErr = fmt.Errorf("unresolved variable %s (empty repoDir)", token)
+				return token
+			}
+			return filepath.Clean(vc.RepoDir)
+		case strings.HasPrefix(expr, "binding."):
+			key := strings.TrimPrefix(expr, "binding.")
+			val, ok := vc.Bindings[key]
+			if !ok || val == "" {
+				resolveErr = fmt.Errorf("unresolved binding variable %s", token)
+				return token
+			}
+			return val
+		case strings.HasPrefix(expr, "secret."):
+			parts := strings.SplitN(strings.TrimPrefix(expr, "secret."), ".", 2)
+			if len(parts) != 2 {
+				resolveErr = fmt.Errorf("invalid secret reference %s", token)
+				return token
+			}
+			grp, ok := vc.Secrets[parts[0]]
+			if !ok {
+				resolveErr = fmt.Errorf("unresolved secret group in %s", token)
+				return token
+			}
+			val, ok := grp[parts[1]]
+			if !ok {
+				resolveErr = fmt.Errorf("unresolved secret key in %s", token)
+				return token
+			}
+			return val
+		case strings.HasPrefix(expr, "app."):
+			rest := strings.Split(strings.TrimPrefix(expr, "app."), ".")
+			appName := rest[0]
+			ports, ok := vc.AppPorts[appName]
+			if !ok {
+				resolveErr = fmt.Errorf("unresolved app in %s", token)
+				return token
+			}
+			if len(rest) == 2 && rest[1] == "url" {
+				spec, hasSpec := vc.Apps[appName]
+				if !hasSpec || len(spec.Ports) == 0 {
+					resolveErr = fmt.Errorf("unresolved app URL %s (no ports)", token)
+					return token
+				}
+				p := ports[spec.Ports[0].Name]
+				if p <= 0 {
+					resolveErr = fmt.Errorf("unresolved app URL %s (port not allocated)", token)
+					return token
+				}
+				return "http://127.0.0.1:" + strconv.Itoa(p)
+			}
+			if len(rest) == 3 && (rest[1] == "port" || rest[1] == "url") {
+				p := ports[rest[2]]
+				if p <= 0 {
+					resolveErr = fmt.Errorf("unresolved port in %s", token)
+					return token
+				}
+				if rest[1] == "url" {
+					return "http://127.0.0.1:" + strconv.Itoa(p)
+				}
+				return strconv.Itoa(p)
+			}
+			resolveErr = fmt.Errorf("invalid app variable %s", token)
+			return token
+		default:
+			resolveErr = fmt.Errorf("unknown variable %s", token)
+			return token
+		}
+	})
+	if resolveErr != nil {
+		return "", resolveErr
+	}
+	return out, nil
+}
+
+// ResolveEnvMap resolves all values in m using vc in deterministic key order.
+func (vc VarContext) ResolveEnvMap(m map[string]string) (map[string]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(m))
+	for _, k := range keys {
+		val, err := vc.ResolveString(m[k])
+		if err != nil {
+			return nil, fmt.Errorf("env %q: %w", k, err)
+		}
+		out[k] = val
+	}
+	return out, nil
+}
+
+func resolveImageTargetMap(imageMap map[string]ImageTarget, ref string) (ImageTarget, bool) {
+	if t, ok := imageMap[ref]; ok && len(t.Command) > 0 {
+		return t, true
+	}
+	if repo, _, hasDigest := strings.Cut(ref, "@"); hasDigest {
+		if t, ok := imageMap[repo]; ok && len(t.Command) > 0 {
+			return t, true
+		}
+	}
+	return ImageTarget{}, false
+}

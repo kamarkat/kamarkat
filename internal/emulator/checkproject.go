@@ -37,9 +37,10 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 	}{
 		{"EphemeralJob", "compute.nutgraf.in/EphemeralJob", "supported", "Real EphemeralJobReconciler + Process Workload Runner (requires imageMap in kamarkat-emu.yaml)"},
 		{"PreviewAccess", "compute.nutgraf.in/PreviewAccess", "supported", "Real previewaccess reconciler, webhook, /_handoff & __Host-zo-preview cookies"},
-		{"CiliumNetworkPolicy", "cilium.io/CiliumNetworkPolicy", "partial", "Enforced via userspace HTTP/CONNECT proxy (toFQDNs, :3000 deny, :3009 allow); raw non-HTTP L4 sockets not intercepted"},
+		{"CiliumNetworkPolicy", "cilium.io/CiliumNetworkPolicy", "partial", "Enforced via userspace HTTP/CONNECT proxy (toFQDNs, internal app ports denied, undeclared cluster services refused); raw non-HTTP L4 sockets not intercepted"},
 		{"zero-ops-auth", "identity/OIDC (zero-ops-auth)", "supported", "Real RS256 JWKS + JWT minting & verification"},
 		{"sandboxed", "RuntimeClass: sandboxed (gVisor)", "partial", "Agent Sandbox Mode runs child OS processes without gVisor kernel isolation"},
+		{"capabilities.postgres", "capability: postgres", "supported", "Pinned native PostgreSQL 18.7 supervised without Docker (or validated external postgresUrl)"},
 		{"capabilities.credits", "capability: credits (Formance)", "supported", "Non-overdraft Formance ledger contract + AgentGateway CEL force guard"},
 		{"capabilities.billing", "capability: billing (Lago)", "partial", "Lago customer API contract emulated; PDF Gotenberg rendering returns 501"},
 		{"openfga", "authorization: OpenFGA", "supported", "In-process OpenFGA 1.14 engine (capabilities.openfga: true) with memory store, preshared key & snapshot/restore"},

@@ -5,16 +5,27 @@
 package emulator
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	plakehouse "github.com/kamarkat/kamarkat/internal/platform/lakehouse"
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	// ModeRelease executes every declared consumer app via its pinned release
+	// artifact (resolved in imageMap) so acceptance stays isolated from source edits.
+	ModeRelease = "release"
+	// ModeSource executes every declared consumer app via its working-tree source
+	// command for local development.
+	ModeSource = "source"
 )
 
 // Config defines a kamarkat-emu.yaml configuration for a consumer workspace.
@@ -27,8 +38,8 @@ type Config struct {
 	AppOrigin          string                       `yaml:"appOrigin" json:"appOrigin"`
 	PreviewDomain      string                       `yaml:"previewDomain" json:"previewDomain"`
 	NetworkPolicy      string                       `yaml:"networkPolicy" json:"networkPolicy"`
-	UpstreamBFF        string                       `yaml:"upstreamBff,omitempty" json:"upstreamBff,omitempty"`
-	AgentServeURL      string                       `yaml:"agentServeUrl,omitempty" json:"agentServeUrl,omitempty"`
+	Mode               string                       `yaml:"mode,omitempty" json:"mode,omitempty"`
+	IDTokenAudience    string                       `yaml:"idTokenAudience,omitempty" json:"idTokenAudience,omitempty"`
 	PostgresURL        string                       `yaml:"postgresUrl,omitempty" json:"postgresUrl,omitempty"`
 	AllowedEgressHosts []string                     `yaml:"allowedEgressHosts,omitempty" json:"allowedEgressHosts,omitempty"`
 	Ports              map[string]int               `yaml:"ports,omitempty" json:"ports,omitempty"`
@@ -36,6 +47,99 @@ type Config struct {
 	Lakehouse          LakehouseConfig              `yaml:"lakehouse,omitempty" json:"lakehouse,omitempty"`
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
+	Apps               []AppSpec                    `yaml:"apps,omitempty" json:"apps,omitempty"`
+	Routes             []RouteSpec                  `yaml:"routes,omitempty" json:"routes,omitempty"`
+	Webhooks           []WebhookSourceSpec          `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
+	RepoDir            string                       `yaml:"-" json:"repoDir,omitempty"`
+}
+
+// AppSpec declares a consumer application executed by PodRunner inside the
+// consumer namespace as a tenant workload.
+type AppSpec struct {
+	Name        string            `yaml:"name" json:"name"`
+	Identity    string            `yaml:"identity,omitempty" json:"identity,omitempty"`
+	ServiceName string            `yaml:"serviceName,omitempty" json:"serviceName,omitempty"`
+	Artifact    AppArtifactSpec   `yaml:"artifact" json:"artifact"`
+	Ports       []AppPortSpec     `yaml:"ports,omitempty" json:"ports,omitempty"`
+	Env         map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Readiness   *AppReadinessSpec `yaml:"readiness,omitempty" json:"readiness,omitempty"`
+	DependsOn   []string          `yaml:"dependsOn,omitempty" json:"dependsOn,omitempty"`
+}
+
+// EffectiveServiceName returns the Kubernetes Service name exposing this app.
+func (a AppSpec) EffectiveServiceName() string {
+	if s := strings.TrimSpace(a.ServiceName); s != "" {
+		return s
+	}
+	return a.Name
+}
+
+// AppArtifactSpec declares both release (immutable imageMap ref) and source
+// (working-tree command) execution targets for an app.
+type AppArtifactSpec struct {
+	Release string         `yaml:"release,omitempty" json:"release,omitempty"`
+	Source  *AppSourceSpec `yaml:"source,omitempty" json:"source,omitempty"`
+}
+
+// AppSourceSpec runs an app from the consumer's working tree in source mode.
+type AppSourceSpec struct {
+	Command []string          `yaml:"command" json:"command"`
+	Workdir string            `yaml:"workdir,omitempty" json:"workdir,omitempty"`
+	Env     map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+}
+
+// AppPortSpec declares a named loopback port owned by an app.
+type AppPortSpec struct {
+	Name          string `yaml:"name" json:"name"`
+	ContainerPort int    `yaml:"containerPort,omitempty" json:"containerPort,omitempty"`
+	Preferred     int    `yaml:"preferred,omitempty" json:"preferred,omitempty"`
+	Env           string `yaml:"env,omitempty" json:"env,omitempty"`
+	Internal      bool   `yaml:"internal,omitempty" json:"internal,omitempty"`
+}
+
+// AppReadinessSpec configures an app's startup probe and failure deadline.
+type AppReadinessSpec struct {
+	HTTP           *HTTPReadinessSpec `yaml:"http,omitempty" json:"http,omitempty"`
+	TCP            *TCPReadinessSpec  `yaml:"tcp,omitempty" json:"tcp,omitempty"`
+	TimeoutSeconds int                `yaml:"timeoutSeconds,omitempty" json:"timeoutSeconds,omitempty"`
+}
+
+// HTTPReadinessSpec checks an HTTP GET endpoint returning 2xx/3xx.
+type HTTPReadinessSpec struct {
+	Port string `yaml:"port" json:"port"`
+	Path string `yaml:"path,omitempty" json:"path,omitempty"`
+}
+
+// TCPReadinessSpec checks a TCP connect probe on a declared app port.
+type TCPReadinessSpec struct {
+	Port string `yaml:"port" json:"port"`
+}
+
+// RouteSpec maps an AgentGateway HTTP path prefix to a declared app port.
+type RouteSpec struct {
+	Path           string          `yaml:"path" json:"path"`
+	Target         RouteTargetSpec `yaml:"target" json:"target"`
+	StripPrefix    string          `yaml:"stripPrefix,omitempty" json:"stripPrefix,omitempty"`
+	Auth           string          `yaml:"auth,omitempty" json:"auth,omitempty"` // inject | verify | none
+	SkipAuthPaths  []string        `yaml:"skipAuthPaths,omitempty" json:"skipAuthPaths,omitempty"`
+	AllowAuthPaths []string        `yaml:"allowAuthPaths,omitempty" json:"allowAuthPaths,omitempty"`
+	Audience       string          `yaml:"audience,omitempty" json:"audience,omitempty"`
+}
+
+// RouteTargetSpec identifies the app and named port backing a gateway route.
+type RouteTargetSpec struct {
+	App  string `yaml:"app" json:"app"`
+	Port string `yaml:"port,omitempty" json:"port,omitempty"`
+}
+
+// WebhookSourceSpec declares a local external-provider webhook endpoint and
+// signing secret so AgentGateway and `/__emu/webhooks/<name>` can deliver signed events.
+type WebhookSourceSpec struct {
+	Name            string `yaml:"name" json:"name"`
+	Path            string `yaml:"path,omitempty" json:"path,omitempty"`
+	Secret          string `yaml:"secret,omitempty" json:"secret,omitempty"`
+	SignatureHeader string `yaml:"signatureHeader,omitempty" json:"signatureHeader,omitempty"`
+	Algorithm       string `yaml:"algorithm,omitempty" json:"algorithm,omitempty"`
 }
 
 // CapabilitiesConfig toggles Kamarkat selectable capabilities (ADR-066).
@@ -46,6 +150,7 @@ type CapabilitiesConfig struct {
 	OpenFGA       bool `yaml:"openfga" json:"openfga"`
 	Observability bool `yaml:"observability" json:"observability"`
 	PlatformMCP   bool `yaml:"platformMcp" json:"platformMcp"`
+	Postgres      bool `yaml:"postgres" json:"postgres"`
 	Lakehouse     bool `yaml:"lakehouse" json:"lakehouse"`
 }
 
@@ -108,6 +213,8 @@ func DefaultConfig() Config {
 		AppOrigin:         "http://127.0.0.1:3002",
 		PreviewDomain:     "preview.localhost",
 		NetworkPolicy:     "cilium",
+		Mode:              ModeRelease,
+		IDTokenAudience:   "kakt-gateway",
 		Capabilities: CapabilitiesConfig{
 			Observability: true,
 			PlatformMCP:   true,
@@ -116,7 +223,7 @@ func DefaultConfig() Config {
 }
 
 // LoadConfig reads kamarkat-emu.yaml from path (falling back to DefaultConfig
-// when path is empty) and fills unset fields with defaults.
+// when path is empty), strictly rejecting unknown fields and validating typed references.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()
 	if path == "" {
@@ -130,8 +237,12 @@ func LoadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("reading emulator config %q: %w", abs, err)
 	}
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parsing emulator config %q: %w", abs, err)
+	if len(bytes.TrimSpace(data)) > 0 {
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && err != io.EOF {
+			return Config{}, fmt.Errorf("parsing emulator config %q: %w", abs, err)
+		}
 	}
 	def := DefaultConfig()
 	if cfg.Name == "" {
@@ -158,18 +269,28 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.NetworkPolicy == "" {
 		cfg.NetworkPolicy = def.NetworkPolicy
 	}
-	baseDir := filepath.Dir(abs)
-	for k, target := range cfg.ImageMap {
-		if target.Workdir != "" && !filepath.IsAbs(target.Workdir) {
-			target.Workdir = filepath.Clean(filepath.Join(baseDir, target.Workdir))
-			cfg.ImageMap[k] = target
-		}
+	if cfg.Mode == "" {
+		cfg.Mode = def.Mode
 	}
+	if cfg.IDTokenAudience == "" {
+		cfg.IDTokenAudience = def.IDTokenAudience
+	}
+	baseDir := filepath.Dir(abs)
+	cfg.RepoDir = baseDir
 	resolveRel := func(p string) string {
-		if p != "" && !filepath.IsAbs(p) {
+		if p != "" && !filepath.IsAbs(p) && !strings.Contains(p, "${") {
 			return filepath.Clean(filepath.Join(baseDir, p))
 		}
 		return p
+	}
+	for k, target := range cfg.ImageMap {
+		target.Workdir = resolveRel(target.Workdir)
+		cfg.ImageMap[k] = target
+	}
+	for i := range cfg.Apps {
+		if cfg.Apps[i].Artifact.Source != nil {
+			cfg.Apps[i].Artifact.Source.Workdir = resolveRel(cfg.Apps[i].Artifact.Source.Workdir)
+		}
 	}
 	cfg.Lakehouse.OfflineCacheDir = resolveRel(cfg.Lakehouse.OfflineCacheDir)
 	cfg.Lakehouse.JavaHome25 = resolveRel(cfg.Lakehouse.JavaHome25)
@@ -179,11 +300,31 @@ func LoadConfig(path string) (Config, error) {
 			cfg.Lakehouse.ArtifactMirrors[k] = resolveRel(mirror)
 		}
 	}
+	if err := ValidateConfig(cfg); err != nil {
+		return Config{}, fmt.Errorf("validating emulator config %q: %w", abs, err)
+	}
 	return cfg, nil
 }
 
-// CanonicalHash returns a deterministic SHA-256 digest of cfg (modeled on
-// alchemy's LocalProvider canonicalHash) so kakt emu ensure can detect config drift.
+// EffectiveMode returns normalized execution mode ("release" or "source").
+func (c Config) EffectiveMode() string {
+	m := strings.ToLower(strings.TrimSpace(c.Mode))
+	if m == "" {
+		return ModeRelease
+	}
+	return m
+}
+
+// EffectiveAudience returns the OIDC token audience configured for gateway/consumer tokens.
+func (c Config) EffectiveAudience() string {
+	if a := strings.TrimSpace(c.IDTokenAudience); a != "" {
+		return a
+	}
+	return "kakt-gateway"
+}
+
+// CanonicalHash returns a deterministic SHA-256 digest of cfg including execution mode
+// so kakt emu up/ensure never reuses a source daemon for release mode (or vice versa).
 func (c Config) CanonicalHash() string {
 	b, _ := json.Marshal(c) // encoding/json sorts map keys deterministically
 	sum := sha256.Sum256(b)

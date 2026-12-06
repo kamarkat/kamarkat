@@ -4,14 +4,15 @@
 
 | Command | Behavior |
 |---|---|
-| `kakt emu run [-c kamarkat-emu.yaml] [--port NAME=PORT]... [--strict-census] -- <cmd...>` | Starts an ephemeral isolated emulator on `:0` control ports, bumps busy named ports, exports env, runs `<cmd>`, and destroys state on exit. |
-| `kakt emu up [-c kamarkat-emu.yaml] [-n name | --worktree] [--port NAME=PORT]...` | Starts or reuses a warm background daemon (auto-scoped per linked git worktree when `--name` is omitted). |
-| `kakt emu ensure [-c kamarkat-emu.yaml] [-n name | --worktree] [--restore] -- <cmd...>` | Attaches to or starts an isolated background daemon, optionally restores snapshot state, and runs `<cmd>` with exported env. |
-| `kakt emu env [-n name | --worktree]` | Prints POSIX shell `export KEY=VALUE` statements (`eval "$(kakt emu env)"`). |
-| `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, and resolved ports. |
-| `kakt emu down [-n name | --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
+| `kakt emu run [-c kamarkat-emu.yaml] [--mode release\|source] [--port NAME=PORT]... [--strict-census] -- <cmd...>` | Starts an ephemeral isolated emulator on `:0` control ports, launches declared `apps[]`, exports `KAKT_*` env, runs `<cmd>`, and destroys state on exit. |
+| `kakt emu up [-c kamarkat-emu.yaml] [--mode release\|source] [-n name \| --worktree] [--port NAME=PORT]...` | Starts or reuses a warm background daemon matching config + mode canonical hash (auto-scoped per linked git worktree when `--name` is omitted). |
+| `kakt emu ensure [-c kamarkat-emu.yaml] [--mode release\|source] [-n name \| --worktree] [--restore] -- <cmd...>` | Attaches to or starts an isolated background daemon, optionally restores snapshot state, and runs `<cmd>` with exported env. |
+| `kakt emu env [-n name \| --worktree]` | Prints POSIX shell `export KEY=VALUE` statements (`eval "$(kakt emu env)"`). |
+| `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, mode, and resolved ports. |
+| `kakt emu down [-n name \| --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
 | `kakt emu find-port [preferred]` | Finds an open TCP port starting from `preferred`, logging `"info port X is already in use. trying Y instead"` when busy. |
-| `kakt emu fetch lakehouse [--offline-dir dir]` | Downloads, SHA-256 verifies, and builds from pinned source all lakehouse runtimes (`versitygw`, `Lakekeeper`, `Trino 484`, `OLake v1.2.2` + non-SNAPSHOT writer jar, JDKs, Go, Maven) into the shared cache outside instance `stateDir`. |
+| `kakt emu fetch <lakehouse \| postgres> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries or full ADR-118 `lakehouse` stack) into the shared cache outside instance `stateDir`. |
+| `kakt emu webhook send <name> [-n inst] [--event ev] [--payload json]` | Emits an HMAC-signed webhook delivery using manifest secrets through AgentGateway's `/v1/webhooks/*` route. |
 | `kakt emu check-project [dir] [--config file]` | Scans a repository and prints JSON compatibility findings (`supported`, `partial`, or `unsupported` prerequisites). |
 | `kakt install-skill kakt-emulator [dir]` | Installs this `.agents/skills/kakt-emulator/` skill bundle into `dir` (defaults to current working directory). |
 | `kakt emu install-skill [dir]` | Alias for `kakt install-skill kakt-emulator [dir]`. |
@@ -30,10 +31,13 @@ appOrigin: http://127.0.0.1:3002       # allowed CORS / origin for preview & gat
 previewDomain: preview.localhost
 networkPolicy: cilium                  # userspace NetworkPolicyGuard mode
 
-# Optional external/local service hooks
-upstreamBff: http://127.0.0.1:3001
-agentServeUrl: http://127.0.0.1:4100
-postgresUrl: postgres://...
+# Execution mode (release | source; release isolates acceptance from working-tree edits)
+mode: release
+idTokenAudience: kakt-gateway
+
+# Optional external PostgreSQL override (fails hard on startup if unreachable);
+# omit and enable capabilities.postgres: true for supervised Dockerless Postgres 18.7
+# postgresUrl: postgres://user:pass@127.0.0.1:5432/app
 
 # Hostnames reachable through the sandbox HTTP_PROXY in addition to CiliumNetworkPolicy rules
 allowedEgressHosts:
@@ -43,17 +47,58 @@ allowedEgressHosts:
 
 # Preferred ports automatically resolved upward if busy and exported via `kakt emu env` / `run`
 ports:
-  SDK_PORT: 3000
-  BFF_PORT: 3001
-  FRONTEND_PORT: 3002
+  APP_PORT: 8080
+  UI_PORT: 3002
 
 capabilities:
   credits: false       # Set true to enable Formance ledger mock + AgentGateway force=true CEL guard
   billing: false       # Set true to enable Lago customer API contract mock (Gotenberg PDF returns 501)
-  openfga: false       # Set true to enable in-process OpenFGA 1.14.x API (`OPENFGA_API_URL`, `OPENFGA_API_TOKEN`)
+  openfga: false       # Set true to enable in-process OpenFGA 1.14.x API (`KAKT_OPENFGA_API_URL`)
   observability: true  # OTLP receiver endpoint
   platformMcp: true    # /__emu/mcp endpoint
+  postgres: false      # Set true to supervise pinned native PostgreSQL 18.7 without Docker (`KAKT_POSTGRES_URL`)
   lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
+
+# Consumer apps managed as tenant workloads via PodRunner (`kakt emu up --mode release|source`)
+# Supports typed variables: ${repo}, ${binding.<KAKT_NAME>}, ${app.<name>.port.<port>},
+# ${app.<name>.url}, ${secret.<group>.<key>} (unknown references fail `up` hard)
+apps:
+  - name: api
+    identity: api-sa
+    artifact:
+      release: ghcr.io/example/api@sha256:0000...0000
+      source:
+        command: ["sh", "-c", "exec node src/server.js"]
+        workdir: "${repo}"
+    ports:
+      - name: http
+        containerPort: 8080
+      - name: internal
+        containerPort: 9090
+        env: INTERNAL_PORT
+        internal: true # Denied to sandbox pods under ADR-106
+    env:
+      DATABASE_URL: "${binding.KAKT_POSTGRES_URL}"
+      GATEWAY_URL: "${binding.KAKT_GATEWAY_URL}"
+    readiness:
+      http:
+        port: http
+        path: /healthz
+      timeoutSeconds: 20
+
+# Declared AgentGateway routes (paths matching no declared route fail closed with 404)
+routes:
+  - path: /api/
+    target:
+      app: api
+      port: http
+    auth: inject # inject | verify | none
+
+# Local signed webhook sources (`POST $KAKT_EMU_URL/__emu/webhooks/<name>` or `kakt emu webhook send`)
+webhooks:
+  - name: github
+    path: /v1/webhooks/github
+    secret: "${secret.app-secrets.WEBHOOK_SECRET}"
 
 # Optional ADR-118 lakehouse configuration when capabilities.lakehouse: true
 lakehouse:

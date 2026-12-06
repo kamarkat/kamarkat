@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,26 +20,40 @@ import (
 	"github.com/google/cel-go/cel"
 )
 
+// CompiledRoute binds a declared gateway path prefix to a consumer app endpoint.
+type CompiledRoute struct {
+	Path           string
+	TargetURL      string
+	StripPrefix    string
+	Auth           string // inject | verify | none
+	SkipAuthPaths  []string
+	AllowAuthPaths []string
+	Audience       string
+	proxy          *httputil.ReverseProxy
+}
+
 // GatewayServer implements AgentGateway routing & CEL enforcement, agent-vault
 // credential proxy contracts, S3/workspace-sync object store, and optional
 // Credits (Formance) / Billing (Lago) / OTLP capability engines.
 type GatewayServer struct {
-	OIDC          *OIDCServer
-	Events        *EventLog
-	CACert        []byte
-	Caps          CapabilitiesConfig
-	TenantID      string
-	UpstreamBFF   string
-	PreviewAppAPI http.Handler
-	S3            *MemoryS3
-	Credits       *CreditsEngine
-	Billing       *BillingEngine
-	OTLP          *OTLPReceiver
-	Vault         *AgentVaultStore
-	celForce      cel.Program
+	OIDC            *OIDCServer
+	Events          *EventLog
+	CACert          []byte
+	Caps            CapabilitiesConfig
+	TenantID        string
+	IDTokenAudience string
+	Routes          []CompiledRoute
+	PreviewAppAPI   http.Handler
+	S3              *MemoryS3
+	Credits         *CreditsEngine
+	Billing         *BillingEngine
+	OTLP            *OTLPReceiver
+	Vault           *AgentVaultStore
+	celForce        cel.Program
+	routesMu        sync.RWMutex
 }
 
-func NewGatewayServer(oidc *OIDCServer, events *EventLog, caCert []byte, caps CapabilitiesConfig, tenantID, upstreamBFF string) (*GatewayServer, error) {
+func NewGatewayServer(oidc *OIDCServer, events *EventLog, caCert []byte, caps CapabilitiesConfig, tenantID, idTokenAudience string) (*GatewayServer, error) {
 	env, err := cel.NewEnv(cel.Variable("force", cel.BoolType))
 	if err != nil {
 		return nil, err
@@ -53,40 +68,92 @@ func NewGatewayServer(oidc *OIDCServer, events *EventLog, caCert []byte, caps Ca
 	}
 	pubDER, _ := x509.MarshalPKIXPublicKey(&oidc.PrivateKey.PublicKey)
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	if strings.TrimSpace(idTokenAudience) == "" {
+		idTokenAudience = "kakt-gateway"
+	}
 
 	return &GatewayServer{
-		OIDC:        oidc,
-		Events:      events,
-		CACert:      caCert,
-		Caps:        caps,
-		TenantID:    tenantID,
-		UpstreamBFF: upstreamBFF,
-		S3:          NewMemoryS3(),
-		Credits:     NewCreditsEngine(events),
-		Billing:     NewBillingEngine(events, pubPEM),
-		OTLP:        NewOTLPReceiver(),
-		Vault:       NewAgentVaultStore(),
-		celForce:    prg,
+		OIDC:            oidc,
+		Events:          events,
+		CACert:          caCert,
+		Caps:            caps,
+		TenantID:        tenantID,
+		IDTokenAudience: idTokenAudience,
+		S3:              NewMemoryS3(),
+		Credits:         NewCreditsEngine(events),
+		Billing:         NewBillingEngine(events, pubPEM),
+		OTLP:            NewOTLPReceiver(),
+		Vault:           NewAgentVaultStore(),
+		celForce:        prg,
 	}, nil
 }
 
-// GatewayHandler serves AgentGateway routes:
-//   - /v1/webhooks/*               : OIDC-free scoped webhook bind
-//   - /internal/*                  : always 403 Forbidden
-//   - /_platform/preview-access/*  : forwards to PreviewAccess AppAPI with RS256 session token
-//   - /api/*                       : forwards to UpstreamBFF with RS256 ID token when configured
-func (g *GatewayServer) GatewayHandler() http.Handler {
-	var bffProxy *httputil.ReverseProxy
-	if g.UpstreamBFF != "" {
-		if target, err := url.Parse(g.UpstreamBFF); err == nil {
-			bffProxy = httputil.NewSingleHostReverseProxy(target)
+// SetRoutes validates and installs declared consumer gateway routes ordered by
+// longest path prefix first.
+func (g *GatewayServer) SetRoutes(routes []CompiledRoute) error {
+	compiled := make([]CompiledRoute, 0, len(routes))
+	for _, r := range routes {
+		target, err := url.Parse(r.TargetURL)
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			return fmt.Errorf("invalid target URL %q for route %q", r.TargetURL, r.Path)
+		}
+		if r.Auth == "" {
+			if strings.HasPrefix(r.Path, "/v1/webhooks/") {
+				r.Auth = "none"
+			} else {
+				r.Auth = "inject"
+			}
+		}
+		if r.Audience == "" {
+			r.Audience = g.IDTokenAudience
+		}
+		r.proxy = httputil.NewSingleHostReverseProxy(target)
+		compiled = append(compiled, r)
+	}
+	sort.SliceStable(compiled, func(i, j int) bool {
+		return len(compiled[i].Path) > len(compiled[j].Path)
+	})
+	g.routesMu.Lock()
+	g.Routes = compiled
+	g.routesMu.Unlock()
+	return nil
+}
+
+func (g *GatewayServer) matchRoute(reqPath string) (CompiledRoute, bool) {
+	g.routesMu.RLock()
+	defer g.routesMu.RUnlock()
+	for _, r := range g.Routes {
+		if r.Path == "/" || strings.HasPrefix(reqPath, r.Path) {
+			return r, true
+		}
+		if trim := strings.TrimSuffix(r.Path, "/"); trim != "" && reqPath == trim {
+			return r, true
 		}
 	}
+	return CompiledRoute{}, false
+}
 
+func shouldSkipAuth(reqPath string, skip, allow []string) bool {
+	for _, a := range allow {
+		if a != "" && strings.HasPrefix(reqPath, a) {
+			return false
+		}
+	}
+	for _, s := range skip {
+		if s != "" && strings.HasPrefix(reqPath, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// GatewayHandler serves AgentGateway routes:
+//   - /internal/*                  : always 403 Forbidden
+//   - /_platform/preview-access/*  : forwards to PreviewAccess AppAPI with RS256 session token
+//   - declared routes[]            : forwards matched consumer routes (with configured auth/prefix rules);
+//                                    unmatched /api/* and /v1/webhooks/* fail closed (404)
+func (g *GatewayServer) GatewayHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/webhooks/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResp(w, http.StatusOK, map[string]any{"accepted": true, "path": r.URL.Path})
-	})
 	mux.HandleFunc("/internal/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "internal routes are unreachable through public tenant gateway", http.StatusForbidden)
 	})
@@ -98,7 +165,8 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 		if r.Header.Get("Authorization") == "" {
 			if tok, err := g.OIDC.MintToken(TokenRequest{
 				Subject:  "emu-user-1",
-				Azp:      "local-bff",
+				Azp:      g.IDTokenAudience,
+				Audience: []string{g.IDTokenAudience},
 				TenantID: g.TenantID,
 				Email:    "emu@local.dev",
 				Roles:    []string{"platform_admin"},
@@ -108,24 +176,15 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 		}
 		g.PreviewAppAPI.ServeHTTP(w, r)
 	})
-	if bffProxy != nil {
-		mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") == "" && (!strings.HasPrefix(r.URL.Path, "/api/v1/auth/") || r.URL.Path == "/api/v1/auth/me") {
-				if tok, err := g.OIDC.MintToken(TokenRequest{
-					Subject:  "emu-user-1",
-					Azp:      "local-bff",
-					Audience: []string{"local-bff"},
-					TenantID: g.TenantID,
-					Email:    "emu@local.dev",
-					Roles:    []string{"platform_admin"},
-				}); err == nil {
-					r.Header.Set("Authorization", "Bearer "+tok)
-				}
-			}
-			bffProxy.ServeHTTP(w, r)
-		})
-	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if route, ok := g.matchRoute(r.URL.Path); ok {
+			g.serveDeclaredRoute(w, r, route)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/webhooks/") || strings.HasPrefix(r.URL.Path, "/api/") {
+			http.Error(w, fmt.Sprintf("no declared gateway route matches %q", r.URL.Path), http.StatusNotFound)
+			return
+		}
 		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || raw == "" {
 			http.Error(w, "missing bearer token", http.StatusUnauthorized)
@@ -144,6 +203,48 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 		})
 	})
 	return mux
+}
+
+func (g *GatewayServer) serveDeclaredRoute(w http.ResponseWriter, r *http.Request, route CompiledRoute) {
+	switch route.Auth {
+	case "none":
+		// Preserve raw body, signatures, and caller headers without token injection.
+	case "verify":
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || raw == "" {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		if _, err := g.OIDC.Verify(raw); err != nil {
+			http.Error(w, "invalid token: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+	default: // "inject"
+		if r.Header.Get("Authorization") == "" && !shouldSkipAuth(r.URL.Path, route.SkipAuthPaths, route.AllowAuthPaths) {
+			if tok, err := g.OIDC.MintToken(TokenRequest{
+				Subject:  "emu-user-1",
+				Azp:      route.Audience,
+				Audience: []string{route.Audience},
+				TenantID: g.TenantID,
+				Email:    "emu@local.dev",
+				Roles:    []string{"platform_admin"},
+			}); err == nil {
+				r.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
+	}
+	req := r
+	if route.StripPrefix != "" && strings.HasPrefix(r.URL.Path, route.StripPrefix) {
+		cloned := r.Clone(r.Context())
+		trimmed := strings.TrimPrefix(cloned.URL.Path, route.StripPrefix)
+		if !strings.HasPrefix(trimmed, "/") {
+			trimmed = "/" + trimmed
+		}
+		cloned.URL.Path = trimmed
+		cloned.URL.RawPath = ""
+		req = cloned
+	}
+	route.proxy.ServeHTTP(w, req)
 }
 
 // S3Handler serves basic S3 bucket/object PUT, GET, HEAD, LIST, DELETE.
@@ -275,8 +376,7 @@ func (g *GatewayServer) CreditsHandler() http.Handler {
 	})
 }
 
-// BillingHandler serves Lago-compatible Billing capability APIs matching
-// waypoint-sdk/src/billing/providers/billing-engine.ts.
+// BillingHandler serves Lago-compatible Billing capability APIs.
 func (g *GatewayServer) BillingHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !g.Caps.Billing {

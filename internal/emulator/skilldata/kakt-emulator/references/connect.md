@@ -15,7 +15,7 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 )
 ```
 
-> Watch for `.env` precedence: frameworks (Vite, Next, tsx `--env-file`, dotenv) may load a local `.env` that overrides `AGENT_GATEWAY_URL`, `KUBECONFIG`, or `AGENT_SERVE_URL` unless your runner loads shell env with override priority or clears conflicting keys first.
+> Watch for `.env` precedence: frameworks (Vite, Next, tsx `--env-file`, dotenv) may load a local `.env` that overrides `KAKT_GATEWAY_URL` or `KUBECONFIG` unless your runner clears conflicting keys or injects `apps[].env` explicitly.
 
 ## 2. Exported environment contract
 
@@ -23,21 +23,22 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 
 | Variable | Purpose |
 |---|---|
-| `WAYPOINT_ENV` / `IN_CLUSTER` | Set to `emulated` and `false` respectively. |
-| `KUBECONFIG` / `K8S_NAMESPACE` | Path to per-instance kubeconfig and tenant namespace. |
+| `KAKT_ENV` / `KAKT_IN_CLUSTER` / `KAKT_EMU_MODE` | Set to `emulated`, `false`, and active mode (`release` or `source`). |
+| `KUBECONFIG` / `KAKT_KUBECONFIG` / `KAKT_K8S_NAMESPACE` | Path to per-instance kubeconfig, API endpoint, and tenant namespace. |
 | `KAKT_EMU_URL` / `KAKT_EMU_INSTANCE` | HTTP base URL for `/__emu/*` control routes and instance name. |
-| `OIDC_ISSUER_URL` / `OIDC_JWKS_URL` | Local RS256 OIDC issuer & JWKS endpoints (`OIDC_SERVICE_CLIENT_ID=<appId>-sdk`). |
-| `AGENT_GATEWAY_URL` / `CALLBACK_PUBLIC_BASE_URL` | Local AgentGateway endpoint enforcing JWT/headers/CEL rules. |
-| `PREVIEW_ACCESS_URL` / `PREVIEW_HOST_URL` | PreviewAccess API and preview proxy host (`preview.localhost`). |
-| `S3_ENDPOINT` / `WORKSPACE_SYNC_URL` | In-memory S3 endpoint and `/checkpoint`, `/flush`, `/restore` sync service. |
-| `AGENT_VAULT_URL` / `AGENT_VAULT_SECRET_NAME` | Local agent-vault `/v1/*` API and secret name. |
-| `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` | TLS trust paths (see below). |
-| `CREDITS_URL` / `PROVIDER_BILLING_BASE_URL` | Present when `capabilities.credits` / `capabilities.billing` are enabled. |
-| `OPENFGA_API_URL` / `OPENFGA_API_TOKEN` (+ `FGA_API_*`) | Present when `capabilities.openfga` is enabled (`OPENFGA_MAX_TUPLES_PER_WRITE=100`); unreachable from sandboxes. |
-| `TRINO_URL` / `TRINO_CA_BUNDLE` / `TRINO_TRUSTSTORE_PATH` / `TRINO_TRUSTSTORE_PASSWORD` | Present when `capabilities.lakehouse` is enabled; points JVMs/Python at the instance PKCS12 truststore + Trino coordinator (`NetworkPolicyGuard` blocks sandbox egress to lakehouse ports). |
-| `LAKEKEEPER_URL` / `LAKEKEEPER_CATALOG_URL` / `OPA_URL` / `TRINO_QUERY_EVENTS_URL` / `LAKEHOUSE_CATALOG` | Lakehouse catalog, OPA bridge (`trino.allow` + `trino_platform.allow`), and file-backed query-event collector (`query-events.jsonl`). |
-| `RECONCILER_CREDENTIALS_FILE` / `EXECUTOR_CREDENTIALS_FILE` | Mode-`0600` JSON credential files for trusted application reconciler/executor workloads (never S3 root or PG replication secrets). |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` / `KAMARKAT_MCP_URL` | OTLP receiver and `/__emu/mcp` endpoint. |
+| `KAKT_OIDC_ISSUER_URL` / `KAKT_OIDC_JWKS_URL` / `KAKT_ID_TOKEN_AUDIENCE` | Local RS256 OIDC issuer, JWKS endpoint, and configured token audience (`KAKT_OIDC_CLIENT_ID=<appId>-sdk`). |
+| `KAKT_GATEWAY_URL` / `KAKT_CALLBACK_PUBLIC_BASE_URL` | Local AgentGateway endpoint serving declared `routes[]` and enforcing JWT/headers/CEL rules. |
+| `KAKT_PREVIEW_ACCESS_URL` / `KAKT_PREVIEW_HOST_URL` | PreviewAccess API and preview proxy host (`preview.localhost`). |
+| `KAKT_S3_ENDPOINT` / `KAKT_WORKSPACE_SYNC_URL` | In-memory S3 endpoint and `/checkpoint`, `/flush`, `/restore` sync service. |
+| `KAKT_AGENT_VAULT_URL` / `KAKT_AGENT_VAULT_SECRET_NAME` | Local agent-vault `/v1/*` API and secret name. |
+| `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` / `KAKT_CA_BUNDLE` | TLS trust paths (`KAKT_CA_CERT` + combined `KAKT_CA_BUNDLE`, also exported as standard `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`). |
+| `KAKT_POSTGRES_URL` | Present when `capabilities.postgres: true` (supervised native PG 18.7) or `postgresUrl` is set. |
+| `KAKT_CREDITS_URL` / `KAKT_BILLING_URL` | Present when `capabilities.credits` / `capabilities.billing` are enabled. |
+| `KAKT_OPENFGA_API_URL` / `KAKT_OPENFGA_API_TOKEN` | Present when `capabilities.openfga` is enabled (`KAKT_OPENFGA_MAX_TUPLES_PER_WRITE=100`); unreachable from sandboxes. |
+| `KAKT_TRINO_URL` / `KAKT_TRINO_CA_BUNDLE` / `KAKT_TRINO_TRUSTSTORE_PATH` | Present when `capabilities.lakehouse` is enabled (`KAKT_LAKEKEEPER_*`, `KAKT_OPA_URL`, `KAKT_RECONCILER_CREDENTIALS_FILE`, `KAKT_EXECUTOR_CREDENTIALS_FILE`). |
+| `KAKT_OTEL_EXPORTER_OTLP_ENDPOINT` / `KAKT_MCP_URL` | OTLP receiver and `/__emu/mcp` endpoint. |
+
+Consumer manifests map `KAKT_*` platform bindings to application-specific env names via `${binding.<KAKT_NAME>}` (and inter-service addresses via `${app.<name>.url}` or Kubernetes `Service` DNS).
 
 ## 3. Trusting TLS certificates cleanly
 
@@ -60,13 +61,13 @@ Run these three checks inside your scoped env before investigating application f
 curl -fsS "$KAKT_EMU_URL/__emu/health"
 
 # 2. Real envtest Kubernetes API connectivity
-kubectl get ns "$K8S_NAMESPACE" --show-labels
+kubectl get ns "$KAKT_K8S_NAMESPACE" --show-labels
 
-# 3. Mint an RS256 OIDC JWT and test AgentGateway
+# 3. Mint an RS256 OIDC JWT and verify against AgentGateway
 TOKEN=$(curl -fsS -X POST "$KAKT_EMU_URL/__emu/auth/token" \
   -H 'Content-Type: application/json' \
-  -d '{"subject":"user-1","azp":"local-bff","tenantId":"local"}' | jq -r '.token // .access_token')
-curl -fsS -H "Authorization: Bearer $TOKEN" "$AGENT_GATEWAY_URL/api/test"
+  -d '{"subject":"user-1","azp":"kakt-gateway","tenantId":"local"}' | jq -r '.token // .access_token')
+curl -fsS -H "Authorization: Bearer $TOKEN" "$KAKT_GATEWAY_URL/"
 ```
 
 ## 5. Sandbox subprocess environment (`EphemeralJob` / Process Workload Runner)
