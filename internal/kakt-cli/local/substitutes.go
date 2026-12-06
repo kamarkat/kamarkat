@@ -467,8 +467,8 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 		if gout, gerr := gen.CombinedOutput(); gerr != nil {
 			return fmt.Errorf("generate mkcert root CA: %w\n%s", gerr, strings.TrimSpace(string(gout)))
 		}
-		fmt.Printf("[local] Tip: run `CAROOT=%s %s -install` to trust *.localtest.me in your host browser store\n",
-			caDir, mkcertBin)
+		fmt.Printf("[local] Tip: run `kakt local trust --name %s` (or `CAROOT=%s %s -install`) to trust *.localtest.me in your host browser store\n",
+			filepath.Base(instanceDir), caDir, mkcertBin)
 	}
 
 	caCert, err := os.ReadFile(rootCertPath)

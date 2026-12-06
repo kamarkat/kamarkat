@@ -29,6 +29,7 @@ development and parity testing.`,
 		newLocalStatusCmd(),
 		newLocalResetCmd(),
 		newLocalRunCmd(),
+		newLocalTrustCmd(),
 	)
 	return cmd
 }
@@ -78,6 +79,9 @@ func newLocalUpCmd() *cobra.Command {
 			fmt.Printf("  GitOps dir: %s (%s)\n", st.GitopsDir, st.GiteaHostURL)
 			fmt.Printf("  Escrow:     %s (host dir: %s)\n", local.LogicalEscrowURL(st.Name), st.EscrowDir)
 			fmt.Printf("  Registry:   localhost:%d\n", st.Ports.Registry)
+			if st.Ports.HTTPS != 443 {
+				fmt.Printf("  Browser:    run `kakt local trust --name %s` (installs mkcert CA and maps :443->:%d)\n", st.Name, st.Ports.HTTPS)
+			}
 			fmt.Printf("  Run cmds:   kakt local run --name %s -- <command>\n", st.Name)
 			return nil
 		},
@@ -211,6 +215,67 @@ func newLocalRunCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "default", "local instance name")
+	return cmd
+}
+
+func newLocalTrustCmd() *cobra.Command {
+	var name string
+
+	cmd := &cobra.Command{
+		Use:          "trust",
+		Short:        "Install host trust (mkcert CA, local ingress port redirects) for a local instance",
+		Long:         "Configure host-side trust that requires elevated/interactive privileges (installing the mkcert CA into the system trust store and forwarding 127.0.0.1:80/443 to unprivileged local ingress ports).",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := local.TrustCA(cmd.Context(), name); err != nil {
+				return err
+			}
+			if err := local.TrustPorts(cmd.Context(), name); err != nil {
+				return err
+			}
+			fmt.Printf("\n[local] ✓ Host trust ready for %q — open:\n", name)
+			fmt.Println("  https://grafana.localtest.me")
+			fmt.Println("  https://argocd.localtest.me")
+			fmt.Println("  https://id.localtest.me")
+			return nil
+		},
+	}
+	cmd.PersistentFlags().StringVar(&name, "name", "default", "local instance name")
+	cmd.AddCommand(
+		newLocalTrustCACmd(&name),
+		newLocalTrustPortsCmd(&name),
+	)
+	return cmd
+}
+
+func newLocalTrustCACmd(name *string) *cobra.Command {
+	return &cobra.Command{
+		Use:          "ca",
+		Short:        "Install an instance's mkcert root CA into the host trust store",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return local.TrustCA(cmd.Context(), *name)
+		},
+	}
+}
+
+func newLocalTrustPortsCmd(name *string) *cobra.Command {
+	var remove bool
+	cmd := &cobra.Command{
+		Use:          "ports",
+		Short:        "Forward 127.0.0.1:80/443 to an instance's unprivileged ingress ports (macOS pf)",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if remove {
+				return local.UntrustPorts(cmd.Context())
+			}
+			return local.TrustPorts(cmd.Context(), *name)
+		},
+	}
+	cmd.Flags().BoolVar(&remove, "remove", false, "remove kamarkat's loopback port-forwarding anchor")
 	return cmd
 }
 
