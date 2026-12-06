@@ -63,23 +63,23 @@ type InstanceState struct {
 	BundleRegistry  string            `json:"bundleRegistry,omitempty"`
 	ChartDigests    map[string]string `json:"chartDigests,omitempty"`
 	ConfigHash      string            `json:"configHash"`
-	BoxID           string        `json:"boxId,omitempty"`
-	MgmtClusterName string        `json:"mgmtClusterName,omitempty"`
-	GitopsDir       string        `json:"gitopsDir"`
-	ExternalGitops  bool          `json:"externalGitops"`
-	EscrowDir       string        `json:"escrowDir"`
-	KubeconfigPath  string        `json:"kubeconfigPath"`
-	StorageDir      string        `json:"storageDir"`
-	Ports           InstancePorts `json:"ports"`
-	GiteaHostURL    string        `json:"giteaHostUrl,omitempty"`
-	GiteaClusterURL string        `json:"giteaClusterUrl,omitempty"`
-	GiteaUser       string        `json:"giteaUser,omitempty"`
-	GiteaPassword   string        `json:"giteaPassword,omitempty"`
-	GiteaToken      string        `json:"giteaToken,omitempty"`
-	S3Endpoint      string        `json:"s3Endpoint,omitempty"`
-	S3AccessKey     string        `json:"s3AccessKey,omitempty"`
-	S3SecretKey     string        `json:"s3SecretKey,omitempty"`
-	UpdatedAt       string        `json:"updatedAt"`
+	BoxID           string            `json:"boxId,omitempty"`
+	MgmtClusterName string            `json:"mgmtClusterName,omitempty"`
+	GitopsDir       string            `json:"gitopsDir"`
+	ExternalGitops  bool              `json:"externalGitops"`
+	EscrowDir       string            `json:"escrowDir"`
+	KubeconfigPath  string            `json:"kubeconfigPath"`
+	StorageDir      string            `json:"storageDir"`
+	Ports           InstancePorts     `json:"ports"`
+	GiteaHostURL    string            `json:"giteaHostUrl,omitempty"`
+	GiteaClusterURL string            `json:"giteaClusterUrl,omitempty"`
+	GiteaUser       string            `json:"giteaUser,omitempty"`
+	GiteaPassword   string            `json:"giteaPassword,omitempty"`
+	GiteaToken      string            `json:"giteaToken,omitempty"`
+	S3Endpoint      string            `json:"s3Endpoint,omitempty"`
+	S3AccessKey     string            `json:"s3AccessKey,omitempty"`
+	S3SecretKey     string            `json:"s3SecretKey,omitempty"`
+	UpdatedAt       string            `json:"updatedAt"`
 }
 
 // ValidateInstanceName verifies a safe lowercase alphanumeric-hyphen instance name.

@@ -110,7 +110,7 @@ func manualEndpointSlice(serviceName, portName string, port int, ip string) map[
 			"name":      serviceName + "-1",
 			"namespace": LocalServiceNamespace,
 			"labels": map[string]string{
-				"kubernetes.io/service-name":               serviceName,
+				"kubernetes.io/service-name":             serviceName,
 				"endpointslice.kubernetes.io/managed-by": localServiceFieldManager,
 			},
 		},

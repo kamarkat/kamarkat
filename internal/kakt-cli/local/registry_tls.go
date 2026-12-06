@@ -126,7 +126,7 @@ func EnsureRegistryTLS(instanceDir, instanceName string) (*RegistryTLS, error) {
 			LocalRegistryServiceName,
 			"localhost",
 		},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
 	}
 	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
 	if err != nil {

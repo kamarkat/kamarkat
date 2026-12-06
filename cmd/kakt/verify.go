@@ -11,8 +11,8 @@ import (
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/health"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/local"
-	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/tenant"
+	"github.com/kamarkat/kamarkat/internal/platform/escrow"
 	"github.com/spf13/cobra"
 )
 
