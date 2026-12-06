@@ -45,7 +45,7 @@ group "default" {
 target "go-image-common" {
   context    = "."
   dockerfile = "build/go-image.Dockerfile"
-  platforms  = ["linux/amd64"]
+  platforms  = ["linux/amd64", "linux/arm64"]
   labels = {
     "org.opencontainers.image.source" = SOURCE_URL
   }

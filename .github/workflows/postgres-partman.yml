@@ -32,6 +32,8 @@ jobs:
           # The pin step compares this commit's inputs with the branch tip's.
           fetch-depth: 0
 
+      - uses: docker/setup-qemu-action@v4
+
       - uses: docker/setup-buildx-action@v4
 
       # The registry credential every other image workflow here uses: the
@@ -66,7 +68,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: ${{ env.INPUTS }}
-          # amd64 only: every node in the fleet is x86.
+          # Verify on the runner's native arch before publishing the multi-arch index.
           platforms: linux/amd64
           load: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}
@@ -84,7 +86,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: ${{ env.INPUTS }}
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           # Links the GHCR package to this repository. Without the link an org
           # package grants Actions access to no repository and CI is refused write
