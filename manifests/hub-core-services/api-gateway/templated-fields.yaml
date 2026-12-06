@@ -28,3 +28,27 @@
       replace:
         from: dev.nutgraf.in
         with: '{{ .Values.global.hubDomain }}'
+- kind: Deployment
+  name: agentgateway
+  fields:
+    - path: [spec, template, spec, containers, 0, env]
+      appendRaw: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        - name: SSL_CERT_FILE
+          value: /etc/ssl/certs/ca-certificates.crt
+        {{- end }}
+    - path: [spec, template, spec, containers, 0, volumeMounts]
+      appendRaw: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        - name: public-tls-trust
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+          readOnly: true
+        {{- end }}
+    - path: [spec, template, spec, volumes]
+      appendRaw: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        - name: public-tls-trust
+          configMap:
+            name: {{ .Values.global.tls.caTrustConfigMap }}
+        {{- end }}

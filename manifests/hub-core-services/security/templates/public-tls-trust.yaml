@@ -105,3 +105,31 @@ spec:
             }
           }
 {{- end }}
+{{- $internalGw := dig "dns" "internalGatewayHost" "" .Values.global -}}
+{{- if $internalGw }}
+---
+# When *.hubDomain resolves internally to the hub Gateway Service rather than an
+# external LoadBalancer, Cilium Envoy evaluates kube-sbt's egress policy across
+# the gateway-to-Zitadel hop. Admit gateway/backend egress for kube-sbt only on
+# environments setting global.dns.internalGatewayHost.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kube-sbt-internal-gateway
+  namespace: platform-ops
+spec:
+  endpointSelector:
+    matchLabels:
+      app: kube-sbt
+  egress:
+    - toEntities:
+        - ingress
+        - cluster
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8080"
+              protocol: TCP
+{{- end }}

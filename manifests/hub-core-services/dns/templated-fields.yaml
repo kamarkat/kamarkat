@@ -7,4 +7,4 @@
     - path: [data, Corefile]
       replace:
         from: "# PLACEHOLDER_INTERNAL_GATEWAY_REWRITE"
-        with: '{{ $gw := dig "dns" "internalGatewayHost" "" .Values.global -}}{{- if $gw }}rewrite stop name regex ^(.*)\.{{ replace "." "\\." .Values.global.hubDomain }}$ {{ $gw }} answer auto{{- else }}# external-dns resolves public ingress{{- end }}'
+        with: '{{ $gw := dig "dns" "internalGatewayHost" "" .Values.global -}}{{- if $gw }}rewrite stop name regex ^(.*)\.{{ replace "." "\\." .Values.global.hubDomain }}\.?$ {{ $gw }} answer auto{{- else }}# external-dns resolves public ingress{{- end }}'

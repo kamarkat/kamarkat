@@ -513,16 +513,18 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 		return fmt.Errorf("read system CA bundle from %s: %w", nodeContainer, sysErr)
 	}
 	bundlePEM := CombineCABundles(sysPEM, caCert)
-	nsOpsObj := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Namespace",
-		"metadata": map[string]any{
-			"name": constants.NamespaceOps,
-			"labels": map[string]string{
-				"name":                      constants.NamespaceOps,
-				"topology.platform.io/role": "hub",
+	nsObj := func(ns string) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]any{
+				"name": ns,
+				"labels": map[string]string{
+					"name":                      ns,
+					"topology.platform.io/role": "hub",
+				},
 			},
-		},
+		}
 	}
 	trustConfigMap := func(ns string) map[string]any {
 		return map[string]any{
@@ -541,9 +543,11 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 	for _, obj := range []any{
 		secretObj,
 		issuerObj,
-		nsOpsObj,
+		nsObj(constants.NamespaceOps),
+		nsObj(constants.NamespaceEdge),
 		trustConfigMap(constants.NamespaceCertManager),
 		trustConfigMap(constants.NamespaceOps),
+		trustConfigMap(constants.NamespaceEdge),
 	} {
 		raw, merr := yaml.Marshal(obj)
 		if merr != nil {
