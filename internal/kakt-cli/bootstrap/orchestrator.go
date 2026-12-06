@@ -664,7 +664,17 @@ func (o *Orchestrator) runFresh(ctx context.Context, stateMgr *state.StateManage
 	// away from its cause and takes eleven minutes to surface there.
 	if err := o.runPhase(ctx, stateMgr, bs, state.PhaseBoundary04, "boundary04",
 		"Deploying tenant services (boundary 04)...",
-		func() error { return o.deployBoundaryN(ctx, mgmtKubeconfig, 4) },
+		func() error {
+			if err := o.deployBoundaryN(ctx, mgmtKubeconfig, 4); err != nil {
+				return err
+			}
+			// hub-operator writes OpenBao PKI roles (infrastructure-services,
+			// signing-keys) only after OpenBao initializes and unseals. Any
+			// Certificate requested earlier (e.g. boundaries 02/03) failed with
+			// "unknown role" and entered cert-manager's 1h backoff; clear them
+			// again once boundary 04's OpenBao prerequisites have reconciled.
+			return o.clearFailedCertificateRequests(ctx, mgmtKubeconfig)
+		},
 		func() { fmt.Println("[boundary04] ✓ Tenant services deployed") },
 		withPostcondition(func() error {
 			return o.phasePostconditions(mgmtKubeconfig)[state.PhaseBoundary04](ctx)
