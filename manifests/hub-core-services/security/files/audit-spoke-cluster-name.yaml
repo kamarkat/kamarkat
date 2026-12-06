@@ -25,9 +25,9 @@ metadata:
     app.kubernetes.io/managed-by: argocd
   annotations:
     # Kyverno itself syncs at wave -1 in boundary 01 and this Application at
-    # wave 1, so the CRDs are established before this is applied. The wave here
-    # orders it within this Application's own sync only.
-    argocd.argoproj.io/sync-wave: "5"
+    # wave 1, so the CRDs are established before this is applied. Keep at the
+    # default wave so ClusterIssuer health waiting on OpenBao unseal never
+    # leaves this policy unapplied on timeout.
     policies.kyverno.io/title: Audit spoke cluster Secrets for cluster-name
     policies.kyverno.io/category: Platform Governance
     policies.kyverno.io/severity: high
