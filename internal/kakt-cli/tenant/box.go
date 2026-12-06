@@ -63,6 +63,9 @@ type BoxDecl struct {
 	} `yaml:"escrow"`
 
 	PlatformAdminIdentity string `yaml:"platformAdminIdentity"`
+	// RepoHostUser is the HTTP git username when the box uses a non-GitHub
+	// host such as local Gitea; empty on GitHub boxes.
+	RepoHostUser string `yaml:"repoHostUser,omitempty"`
 	// AlertEmail is where this box's alerts are emailed -- a destination, not an
 	// authority, which is why it is an address where the identity above is an id.
 	//
@@ -112,6 +115,7 @@ func (b BoxDecl) specFor(cluster string, ov ClusterOverrides) Spec {
 		GitOrg:             b.GitOrg,
 		PlatformAdmin:      b.PlatformAdminIdentity,
 		PlatformAdminEmail: b.AlertEmail,
+		RepoHostUser:       b.RepoHostUser,
 		Domain:             b.Domain,
 		Subdomain:          b.Subdomain,
 		Provider:           b.Provider,
@@ -228,6 +232,7 @@ func SpecFromDecl(b BoxDecl) Spec {
 		GitOrg:             b.GitOrg,
 		PlatformAdmin:      b.PlatformAdminIdentity,
 		PlatformAdminEmail: b.AlertEmail,
+		RepoHostUser:       b.RepoHostUser,
 		Domain:             b.Domain,
 		Subdomain:          b.Subdomain,
 		Provider:           b.Provider,

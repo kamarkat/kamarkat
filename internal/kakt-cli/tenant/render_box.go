@@ -513,6 +513,7 @@ func (s Spec) boxTokens() map[string]string {
 		"<ESCROW_ORG_ID>":           s.EscrowOrgID,
 		"<PLATFORM_ADMIN_IDENTITY>": strings.TrimSpace(s.PlatformAdmin),
 		"<PLATFORM_ADMIN_EMAIL>":    strings.TrimSpace(s.PlatformAdminEmail),
+		"<REPO_HOST_USER>":          strings.TrimSpace(s.RepoHostUser),
 		"<PREVIEW_DOMAIN>":          strings.TrimSpace(strings.TrimSuffix(s.PreviewDomain, ".")),
 	}
 }
@@ -614,6 +615,7 @@ func (s Spec) clusterTokens() map[string]string {
 		"<ESCROW_ORG_ID>":           s.EscrowOrgID,
 		"<PLATFORM_ADMIN_IDENTITY>": strings.TrimSpace(s.PlatformAdmin),
 		"<PLATFORM_ADMIN_EMAIL>":    strings.TrimSpace(s.PlatformAdminEmail),
+		"<REPO_HOST_USER>":          strings.TrimSpace(s.RepoHostUser),
 		"<PREVIEW_DOMAIN>":          strings.TrimSpace(strings.TrimSuffix(s.PreviewDomain, ".")),
 	}
 }

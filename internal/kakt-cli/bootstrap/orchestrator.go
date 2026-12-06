@@ -2665,8 +2665,15 @@ func (o *Orchestrator) ensureArgoCDGitHubAuth(ctx context.Context, kubeconfig, o
 			"and outlive this run (ADR-065)", orgURL)
 	}
 
+	repoUser := ""
+	if strings.TrimSpace(o.GitopsDir) != "" {
+		if box, err := tenant.ReadBoxDecl(o.GitopsDir); err == nil {
+			repoUser = box.RepoHostUser
+		}
+	}
+
 	ci := &components.Installer{Kubeconfig: kubeconfig, OverlayDir: HubOverlayDir, GitopsDir: o.GitopsDir, ClusterName: o.ClusterName}
-	if err := ci.FixArgoCDGitHubAuth(ctx, githubToken, orgURL); err != nil {
+	if err := ci.FixArgoCDGitHubAuth(ctx, githubToken, orgURL, repoUser); err != nil {
 		return err
 	}
 	return nil

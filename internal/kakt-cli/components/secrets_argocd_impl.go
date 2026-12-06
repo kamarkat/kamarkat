@@ -3,6 +3,7 @@ package components
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	corev1 "k8s.io/api/core/v1"
@@ -12,7 +13,9 @@ import (
 )
 
 // FixArgoCDGitHubAuth gives ArgoCD credentials for the git organisation that owns
-// this box's repositories.
+// this box's repositories. username defaults to "zero-ops-bot" when empty
+// (GitHub PAT auth ignores the Basic username; non-GitHub hosts like local
+// Gitea pass their repository owner username).
 //
 // orgURL scopes the credential. It was the literal "https://github.com/soloz-io",
 // which worked only because the platform's own box and its repositories are in
@@ -20,7 +23,34 @@ import (
 // together. A tenant's box is in the tenant's organisation, where that prefix
 // matches nothing and boundaries 05 and 06 cannot read the very repository they
 // reconcile (ADR-062).
-func (i *Installer) FixArgoCDGitHubAuth(ctx context.Context, githubToken, orgURL string) error {
+func argoCDGitHubSecret(githubToken, orgURL, username string) *corev1.Secret {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		username = "zero-ops-bot"
+	}
+	// Use repo-creds type for organization-wide credentials
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-git-secret",
+			Namespace: constants.NamespaceOps,
+			Labels: map[string]string{
+				"argocd.argoproj.io/secret-type": "repo-creds", // Organization-wide credentials
+				"app.kubernetes.io/managed-by":   "zero-ops-hub-cli",
+				"app.kubernetes.io/component":    "secret-zero",
+				"app.kubernetes.io/part-of":      "argocd",
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		StringData: map[string]string{
+			"type":     "git",
+			"url":      orgURL, // Organisation-scoped: every repository this box reads
+			"username": username,
+			"password": githubToken,
+		},
+	}
+}
+
+func (i *Installer) FixArgoCDGitHubAuth(ctx context.Context, githubToken, orgURL, username string) error {
 	if orgURL == "" {
 		return fmt.Errorf("cannot create the ArgoCD git credential: no organisation " +
 			"URL. It scopes the credential, and an empty one would grant access to " +
@@ -39,27 +69,7 @@ func (i *Installer) FixArgoCDGitHubAuth(ctx context.Context, githubToken, orgURL
 		return fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
 
-	// Create the secret with ArgoCD auto-discovery label
-	// Use repo-creds type for organization-wide credentials
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "platform-git-secret",
-			Namespace: constants.NamespaceOps,
-			Labels: map[string]string{
-				"argocd.argoproj.io/secret-type": "repo-creds", // Organization-wide credentials
-				"app.kubernetes.io/managed-by":   "zero-ops-hub-cli",
-				"app.kubernetes.io/component":    "secret-zero",
-				"app.kubernetes.io/part-of":      "argocd",
-			},
-		},
-		Type: corev1.SecretTypeOpaque,
-		StringData: map[string]string{
-			"type":     "git",
-			"url":      orgURL, // Organisation-scoped: every repository this box reads
-			"username": "zero-ops-bot",
-			"password": githubToken,
-		},
-	}
+	secret := argoCDGitHubSecret(githubToken, orgURL, username)
 
 	// Try to create, if exists then update
 	_, err = clientset.CoreV1().Secrets(constants.NamespaceOps).Create(ctx, secret, metav1.CreateOptions{})

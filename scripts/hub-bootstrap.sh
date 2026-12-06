@@ -1010,6 +1010,12 @@ box_org_url() {
     printf '%s' "$org"
 }
 
+box_repo_user() {
+    local box_yaml="${ZERO_OPS_DIR}/registry/box.yaml"
+    [[ -r "$box_yaml" ]] || return 0
+    sed -nE 's/^repoHostUser:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p' "$box_yaml" | head -n 1
+}
+
 step3_configure_github() {
     if is_step_completed "configure_github"; then
         # Verify the essential artifact actually exists — the cluster may have been
@@ -1061,10 +1067,11 @@ step3_configure_github() {
     if [[ "$has_git_secret" -eq 1 ]]; then
         if [[ -n "$ghcr_token" ]]; then
             local org_url; org_url="$(box_org_url)"
-            log "Running: $KAKT_BINARY configure-github-access --ghcr-pat=\$GHCR_TOKEN --org-url=$org_url"
+            log "Running: $KAKT_BINARY configure-github-access --ghcr-pat=\$GHCR_TOKEN --org-url=$org_url --skip-git-secret"
             "$KAKT_BINARY" configure-github-access \
                 --ghcr-pat="$ghcr_token" \
                 --org-url="$org_url" \
+                --skip-git-secret \
                 --kubeconfig="$KUBECONFIG_PATH" || error_exit "configure-github-access failed"
 
             mark_step_completed "configure_github"
@@ -1093,10 +1100,14 @@ step3_configure_github() {
     fi
 
     local org_url; org_url="$(box_org_url)"
+    local repo_user; repo_user="$(box_repo_user)"
+    local -a repo_user_args=()
+    [[ -n "$repo_user" ]] && repo_user_args=(--repo-user="$repo_user")
     log "Running: $KAKT_BINARY configure-github-access --ghcr-pat=*** --org-url=$org_url"
     "$KAKT_BINARY" configure-github-access \
         --ghcr-pat="$token" \
         --org-url="$org_url" \
+        ${repo_user_args[@]+"${repo_user_args[@]}"} \
         --kubeconfig="$KUBECONFIG_PATH" || error_exit "configure-github-access failed"
 
     mark_step_completed "configure_github"

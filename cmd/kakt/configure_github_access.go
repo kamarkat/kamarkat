@@ -11,7 +11,9 @@ import (
 func newConfigureGitHubAccessCmd() *cobra.Command {
 	var ghcrPAT string
 	var orgURL string
+	var repoUser string
 	var kubeconfig string
+	var skipGitSecret bool
 
 	cmd := &cobra.Command{
 		Use:   "configure-github-access",
@@ -58,7 +60,7 @@ Security Note:
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigureGitHubAccess(cmd, ghcrPAT, orgURL, kubeconfig)
+			return runConfigureGitHubAccess(cmd, ghcrPAT, orgURL, repoUser, kubeconfig, skipGitSecret)
 		},
 	}
 
@@ -68,6 +70,8 @@ Security Note:
 	// the platform's own organisation, which is what this used to hard-code and
 	// which grants a box access to nothing it owns (ADR-062).
 	cmd.Flags().StringVar(&orgURL, "org-url", "", "Git organisation the credential is scoped to, e.g. https://github.com/acme")
+	cmd.Flags().StringVar(&repoUser, "repo-user", "", "Repository host username for ArgoCD git credentials (default: zero-ops-bot)")
+	cmd.Flags().BoolVar(&skipGitSecret, "skip-git-secret", false, "Only configure ghcr-pull-secret; leave existing platform-git-secret unchanged")
 
 	cmd.MarkFlagRequired("ghcr-pat")
 	cmd.MarkFlagRequired("org-url")
@@ -75,7 +79,7 @@ Security Note:
 	return cmd
 }
 
-func runConfigureGitHubAccess(cmd *cobra.Command, ghcrPAT, orgURL, kubeconfig string) error {
+func runConfigureGitHubAccess(cmd *cobra.Command, ghcrPAT, orgURL, repoUser, kubeconfig string, skipGitSecret bool) error {
 	ctx := cmd.Context()
 
 	fmt.Println("🔐 Configuring GitHub Access (Secret Zero)...")
@@ -85,10 +89,12 @@ func runConfigureGitHubAccess(cmd *cobra.Command, ghcrPAT, orgURL, kubeconfig st
 		Kubeconfig: kubeconfig,
 	}
 
-	// Step 1: Create ArgoCD GitHub auth secret
-	fmt.Println("\n[1/2] Creating ArgoCD GitHub authentication secret...")
-	if err := installer.FixArgoCDGitHubAuth(ctx, ghcrPAT, orgURL); err != nil {
-		return fmt.Errorf("failed to create ArgoCD GitHub secret: %w", err)
+	if !skipGitSecret {
+		// Step 1: Create ArgoCD GitHub auth secret
+		fmt.Println("\n[1/2] Creating ArgoCD GitHub authentication secret...")
+		if err := installer.FixArgoCDGitHubAuth(ctx, ghcrPAT, orgURL, repoUser); err != nil {
+			return fmt.Errorf("failed to create ArgoCD GitHub secret: %w", err)
+		}
 	}
 
 	// Step 2: Create GHCR pull secret

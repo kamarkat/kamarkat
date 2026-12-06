@@ -112,6 +112,7 @@ type boxInit struct {
 	dryRun          bool
 	out             string
 	template        string
+	alertEmail      string
 	localS3Endpoint string
 	chartDigests    []string
 }
@@ -154,10 +155,12 @@ func (b *boxInit) bind(cmd *cobra.Command) {
 	f.StringVar(&b.spec.RepoHostURL, "repo-host", "", "repository host URL (default: GitHub; pass Gitea URL for local mode)")
 	f.StringVar(&b.spec.RepoClusterURL, "repo-cluster-url", "", "in-cluster repository host URL written to instanceRepoURL when different from --repo-host")
 	f.StringVar(&b.spec.RepoHostUser, "repo-host-user", "", "username for --repo-host authentication")
+	f.StringVar(&b.alertEmail, "alert-email", "", "email address where platform alerts are delivered")
 	f.StringVar(&b.localS3Endpoint, "local-s3-endpoint", "", "local S3 endpoint URL (for provider: local SeaweedFS)")
 	_ = f.MarkHidden("repo-host")
 	_ = f.MarkHidden("repo-cluster-url")
 	_ = f.MarkHidden("repo-host-user")
+	_ = f.MarkHidden("alert-email")
 	_ = f.MarkHidden("local-s3-endpoint")
 	f.IntVar(&b.workers, "workers", -1,
 		"cloud worker nodes a cluster of this box starts with (default: 2). "+
@@ -502,6 +505,9 @@ func (b *boxInit) create(ctx context.Context) error {
 	}
 	if v := strings.TrimSpace(b.secrets.EscrowProjectID); v != "" {
 		b.spec.EscrowProjectID = v
+	}
+	if v := strings.TrimSpace(b.alertEmail); v != "" {
+		b.spec.PlatformAdminEmail = v
 	}
 	// AND THE ORGANIZATION THEY BELONG TO, which the box declares so that the
 	// administrator it names can be checked. Refused here, where the

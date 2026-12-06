@@ -80,6 +80,10 @@ escrow:
 # for the account, never an address. `kakt whoami` prints it.
 platformAdminIdentity: <PLATFORM_ADMIN_IDENTITY>
 
+# The username used for HTTP git pushes/pulls against non-GitHub hosts
+# (for example local Gitea); empty on GitHub boxes.
+repoHostUser: "<REPO_HOST_USER>"
+
 # Where this box's alerts are emailed.
 #
 # A DESTINATION, which is why it is an address where platformAdminIdentity above

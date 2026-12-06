@@ -276,7 +276,7 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if err := cmInstaller.EnsureCertManager(ctx); err != nil {
 		return nil, fmt.Errorf("ensure cert-manager: %w", err)
 	}
-	if err := EnsureMkcertCA(ctx, tools.Mkcert, instanceDir, st.KubeconfigPath); err != nil {
+	if err := EnsureMkcertCA(ctx, tools.Mkcert, instanceDir, st.ClusterName, st.KubeconfigPath); err != nil {
 		return nil, err
 	}
 
@@ -325,6 +325,7 @@ func ensureInstanceBoxInitialized(ctx context.Context, st *InstanceState, kaktBi
 			"--repo-host", st.GiteaHostURL,
 			"--repo-cluster-url", st.GiteaClusterURL,
 			"--repo-host-user", st.GiteaUser,
+			"--alert-email", "platform@localtest.me",
 			"--local-s3-endpoint", st.S3Endpoint,
 			"--gitops-token", st.GiteaToken,
 			"--escrow-url", LogicalEscrowURL(st.Name),
@@ -445,12 +446,12 @@ func BuildInstanceEnv(st *InstanceState) []string {
 		"ESCROW_PROVIDER_PROJECT_ID":    st.Name,
 		"ESCROW_PROVIDER_CLIENT_ID":     "local",
 		"ESCROW_PROVIDER_CLIENT_SECRET": "local",
-		"GITOPS_REPO_WRITE_TOKEN":      st.GiteaToken,
-		"S3_ACCESS_KEY_ID":             st.S3AccessKey,
-		"S3_SECRET_ACCESS_KEY":         st.S3SecretKey,
-		"GRAFANA_IRM_ALERTMANAGER_URL": "http://127.0.0.1:0/alertmanager",
-		"GRAFANA_IRM_HEARTBEAT_URL":    "http://127.0.0.1:0/heartbeat",
-		"IDENTITY_PROVIDER_SMTP_URL":   "smtp://local:local@127.0.0.1:25",
+		"GITOPS_REPO_WRITE_TOKEN":       st.GiteaToken,
+		"S3_ACCESS_KEY_ID":              st.S3AccessKey,
+		"S3_SECRET_ACCESS_KEY":          st.S3SecretKey,
+		"GRAFANA_IRM_ALERTMANAGER_URL":  "http://127.0.0.1:0/alertmanager",
+		"GRAFANA_IRM_HEARTBEAT_URL":     "http://127.0.0.1:0/heartbeat",
+		"IDENTITY_PROVIDER_SMTP_URL":    "smtp://local:local@127.0.0.1:25",
 	}
 	if dir, err := InstanceDir(st.Name); err == nil {
 		overrides["KAKT_LOCAL_REGISTRY_CA"] = filepath.Join(RegistryCADir(dir), "ca.crt")
