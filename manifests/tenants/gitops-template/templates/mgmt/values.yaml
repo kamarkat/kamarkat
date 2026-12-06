@@ -243,6 +243,10 @@ placement:
 dns:
   provider: hetzner
   ownerId: "<BOX_ID>"
+  internalGatewayHost: "<INTERNAL_GATEWAY_HOST>"
+
+tls:
+  caTrustConfigMap: "<CA_TRUST_CONFIGMAP>"
 
 # Capability selection (ADR-066). "A tenant runs what it needs and does not carry
 # the rest."

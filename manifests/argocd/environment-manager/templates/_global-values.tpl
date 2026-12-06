@@ -186,6 +186,9 @@ global:
            the records it believes it owns, so two boxes sharing one would
            delete each other's. */}}
     ownerId: {{ $root.Values.dns.ownerId | default (include "environment-manager.clusterName" $root) | quote }}
+    internalGatewayHost: {{ dig "internalGatewayHost" "" ($root.Values.dns | default dict) | quote }}
+  tls:
+    caTrustConfigMap: {{ dig "caTrustConfigMap" "" ($root.Values.tls | default dict) | quote }}
   {{- /* The box's OIDC issuer. ONE producer, because three things must agree
          about it: the spoke's VMAuth validates a viewer's token against it, the
          hub Grafana sends people to it to sign in, and the tenants' gateways

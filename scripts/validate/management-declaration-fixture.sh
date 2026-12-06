@@ -51,6 +51,8 @@ rendered=$(sed \
     -e 's|<BUNDLE_VERSION>|0.0.0-test|g' \
     -e 's|<PUBLIC_TLS_ISSUER>|letsencrypt-prod|g' \
     -e 's|<PREVIEW_DOMAIN>|example-preview.test|g' \
+    -e 's|<INTERNAL_GATEWAY_HOST>||g' \
+    -e 's|<CA_TRUST_CONFIGMAP>||g' \
     "$DECL")
 
 # A token this fixture has no value for would reach the chart as "<SOMETHING>",

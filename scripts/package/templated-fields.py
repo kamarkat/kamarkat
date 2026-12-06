@@ -213,6 +213,8 @@ _Dumper.add_representer(str, _templated_str)
 # renders the template before anything parses the YAML, so the result is an
 # integer.
 _INT_TEMPLATES = {}
+_RAW_LIST_TEMPLATES = {}
+_RAW_KEY_TEMPLATES = {}
 
 
 def int_placeholder(template):
@@ -221,10 +223,41 @@ def int_placeholder(template):
     return key
 
 
+def raw_list_placeholder(template):
+    key = f"ZZTEMPLATEDRAWLIST{len(_RAW_LIST_TEMPLATES)}ZZ"
+    _RAW_LIST_TEMPLATES[key] = template
+    return key
+
+
+def raw_key_placeholder(template):
+    key = f"ZZTEMPLATEDRAWKEY{len(_RAW_KEY_TEMPLATES)}ZZ"
+    _RAW_KEY_TEMPLATES[key] = template
+    return key
+
+
+def _indent_block(template, indent):
+    lines = template.rstrip("\n").splitlines()
+    return "\n".join(f"{indent}{line}" if line else "" for line in lines)
+
+
 def _dump(doc):
     text = yaml.dump(doc, Dumper=_Dumper, sort_keys=False, width=10**6, allow_unicode=True)
     for key, template in _INT_TEMPLATES.items():
         text = text.replace(key, template)
+    for key, template in _RAW_LIST_TEMPLATES.items():
+        text = re.sub(
+            rf"^([ ]*)- {re.escape(key)}[ \t]*$",
+            lambda m, t=template: _indent_block(t, m.group(1)),
+            text,
+            flags=re.MULTILINE,
+        )
+    for key, template in _RAW_KEY_TEMPLATES.items():
+        text = re.sub(
+            rf"^([ ]*){re.escape(key)}: {re.escape(key)}[ \t]*$",
+            lambda m, t=template: _indent_block(t, m.group(1)),
+            text,
+            flags=re.MULTILINE,
+        )
     return text
 
 
@@ -330,6 +363,18 @@ def main() -> int:
                 elif "replace" in field:
                     substitute(doc, field["path"],
                                field["replace"]["from"], field["replace"]["with"])
+                elif "appendRaw" in field:
+                    container, key = resolve(doc, field["path"])
+                    target = container[key]
+                    if not isinstance(target, list):
+                        raise TypeError(f"appendRaw target is {type(target).__name__}, expected list")
+                    target.append(raw_list_placeholder(field["appendRaw"]))
+                elif field.get("type") == "raw":
+                    container, _ = resolve(doc, field["path"])
+                    if not isinstance(container, dict):
+                        raise TypeError(f"raw parent is {type(container).__name__}, expected dict")
+                    key = raw_key_placeholder(field["value"])
+                    container[key] = key
                 elif field.get("type") == "int":
                     assign(doc, field["path"], int_placeholder(field["value"]))
                 else:

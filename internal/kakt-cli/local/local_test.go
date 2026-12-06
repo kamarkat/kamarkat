@@ -131,7 +131,7 @@ func TestSubstitutionReportMarksNotVerified(t *testing.T) {
 	var buf bytes.Buffer
 	FprintSubstitutionReport(&buf)
 	out := buf.String()
-	for _, needle := range []string{"SeaweedFS", "mkcert-ca", "Gitea", "file-backed escrow", "not verified locally"} {
+	for _, needle := range []string{"SeaweedFS", "mkcert-ca", "Gitea", "file-backed escrow", "Public certificate trust", "agentgateway", "not verified locally"} {
 		if !strings.Contains(out, needle) {
 			t.Errorf("FprintSubstitutionReport missing %q\n%s", needle, out)
 		}
@@ -502,5 +502,15 @@ func TestBuildInstanceEnvSMTPURLHasCredentials(t *testing.T) {
 	}
 	if _, ok := u.User.Password(); !ok {
 		t.Fatalf("IDENTITY_PROVIDER_SMTP_URL %q missing password credentials", raw)
+	}
+}
+
+func TestCombineCABundles(t *testing.T) {
+	got := string(CombineCABundles([]byte("SYS\n"), []byte("MKCERT\n")))
+	if got != "SYS\nMKCERT\n" {
+		t.Fatalf("CombineCABundles = %q, want %q", got, "SYS\nMKCERT\n")
+	}
+	if gotEmpty := string(CombineCABundles(nil, []byte("MKCERT"))); gotEmpty != "MKCERT\n" {
+		t.Fatalf("CombineCABundles(nil, MKCERT) = %q, want %q", gotEmpty, "MKCERT\n")
 	}
 }

@@ -160,6 +160,10 @@ placement:
 dns:
   provider: hetzner
   ownerId: ""
+  internalGatewayHost: ""
+
+tls:
+  caTrustConfigMap: ""
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Capability selection (ADR-066)

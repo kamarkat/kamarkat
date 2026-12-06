@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"gopkg.in/yaml.v3"
 )
 
@@ -421,5 +422,66 @@ func TestBundleToleratesTheGeneratedValuesFileNotExistingYet(t *testing.T) {
 					"ignoreMissingValueFiles; the seed cannot render on a first bootstrap")
 			}
 		})
+	}
+}
+
+func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
+	cloudSpec := testSpec()
+	cloudTokens := cloudSpec.clusterTokens()
+	if got := cloudTokens["<INTERNAL_GATEWAY_HOST>"]; got != "" {
+		t.Fatalf("cloud <INTERNAL_GATEWAY_HOST> = %q, want empty", got)
+	}
+	if got := cloudTokens["<CA_TRUST_CONFIGMAP>"]; got != "" {
+		t.Fatalf("cloud <CA_TRUST_CONFIGMAP> = %q, want empty", got)
+	}
+
+	localSpec := testSpec()
+	localSpec.Provider = constants.ProviderLocal
+	localSpec.Domain = "localtest.me"
+	localTokens := localSpec.clusterTokens()
+	if got := localTokens["<INTERNAL_GATEWAY_HOST>"]; got != constants.HubGatewayServiceHost {
+		t.Fatalf("local <INTERNAL_GATEWAY_HOST> = %q, want %q", got, constants.HubGatewayServiceHost)
+	}
+	if got := localTokens["<CA_TRUST_CONFIGMAP>"]; got != constants.PublicTLSTrustConfigMap {
+		t.Fatalf("local <CA_TRUST_CONFIGMAP> = %q, want %q", got, constants.PublicTLSTrustConfigMap)
+	}
+
+	// Render full repos and verify hydrated mgmt values.yaml carries provider-scoped values.
+	cloudDir := render(t, cloudSpec)
+	localDir := render(t, localSpec)
+
+	type mgmtValues struct {
+		DNS struct {
+			InternalGatewayHost string `yaml:"internalGatewayHost"`
+		} `yaml:"dns"`
+		TLS struct {
+			CATrustConfigMap string `yaml:"caTrustConfigMap"`
+		} `yaml:"tls"`
+	}
+	parseValues := func(dir, cluster string) mgmtValues {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "registry", "clusters", cluster, "values.yaml"))
+		if err != nil {
+			t.Fatalf("read values.yaml: %v", err)
+		}
+		var mv mgmtValues
+		if err := yaml.Unmarshal(raw, &mv); err != nil {
+			t.Fatalf("unmarshal values.yaml: %v", err)
+		}
+		return mv
+	}
+
+	cmv := parseValues(cloudDir, testMgmt)
+	if cmv.DNS.InternalGatewayHost != "" || cmv.TLS.CATrustConfigMap != "" {
+		t.Fatalf("cloud mgmt values unexpectedly set local fields: %+v", cmv)
+	}
+	lmv := parseValues(localDir, testMgmt)
+	if lmv.DNS.InternalGatewayHost != constants.HubGatewayServiceHost {
+		t.Fatalf("local mgmt dns.internalGatewayHost = %q, want %q",
+			lmv.DNS.InternalGatewayHost, constants.HubGatewayServiceHost)
+	}
+	if lmv.TLS.CATrustConfigMap != constants.PublicTLSTrustConfigMap {
+		t.Fatalf("local mgmt tls.caTrustConfigMap = %q, want %q",
+			lmv.TLS.CATrustConfigMap, constants.PublicTLSTrustConfigMap)
 	}
 }

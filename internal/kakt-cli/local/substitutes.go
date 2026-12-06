@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"sigs.k8s.io/yaml"
 )
 
@@ -437,9 +438,16 @@ spec:
 }
 
 // EnsureMkcertCA generates (or reuses) a local CA in `<instanceDir>/ca` via mkcert,
-// installs it into the host trust store when permitted, and publishes it to cert-manager
-// as ClusterIssuer `mkcert-ca`.
-func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, kubeconfigPath string) error {
+// publishes it to cert-manager as ClusterIssuer `mkcert-ca`, and stores the combined
+// node root CAs + mkcert CA bundle in ConfigMap `public-tls-trust` in `cert-manager`
+// (replicated to platform-edge and platform-observability by Kyverno) and in
+// `platform-ops` (mounted directly by kube-sbt, since Kyverno excludes platform-ops).
+//
+// Because pods mount this ConfigMap with subPath at `/etc/ssl/certs/ca-certificates.crt`,
+// Kubernetes does not propagate ConfigMap updates to already-running containers; if the
+// mkcert CA is recreated on a running cluster, restart kube-sbt, agentgateway, and grafana
+// to pick up the new bundle.
+func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, kubeconfigPath string) error {
 	caDir := filepath.Join(instanceDir, "ca")
 	if err := os.MkdirAll(caDir, 0o700); err != nil {
 		return fmt.Errorf("create CA dir: %w", err)
@@ -498,20 +506,78 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, kubeconfigPath 
 			},
 		},
 	}
-	secretYAML, err := yaml.Marshal(secretObj)
-	if err != nil {
-		return err
+	nodeContainer := clusterName + "-control-plane"
+	sysPEM, sysErr := exec.CommandContext(ctx, "docker", "exec", nodeContainer,
+		"cat", "/etc/ssl/certs/ca-certificates.crt").Output()
+	if sysErr != nil {
+		return fmt.Errorf("read system CA bundle from %s: %w", nodeContainer, sysErr)
 	}
-	issuerYAML, err := yaml.Marshal(issuerObj)
-	if err != nil {
-		return err
+	bundlePEM := CombineCABundles(sysPEM, caCert)
+	nsOpsObj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata": map[string]any{
+			"name": constants.NamespaceOps,
+			"labels": map[string]string{
+				"name":                      constants.NamespaceOps,
+				"topology.platform.io/role": "hub",
+			},
+		},
+	}
+	trustConfigMap := func(ns string) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      constants.PublicTLSTrustConfigMap,
+				"namespace": ns,
+			},
+			"data": map[string]string{
+				"ca-certificates.crt": string(bundlePEM),
+			},
+		}
+	}
+	var docs []string
+	for _, obj := range []any{
+		secretObj,
+		issuerObj,
+		nsOpsObj,
+		trustConfigMap(constants.NamespaceCertManager),
+		trustConfigMap(constants.NamespaceOps),
+	} {
+		raw, merr := yaml.Marshal(obj)
+		if merr != nil {
+			return merr
+		}
+		docs = append(docs, string(raw))
 	}
 
-	combined := string(secretYAML) + "---\n" + string(issuerYAML)
+	combined := strings.Join(docs, "---\n")
 	if err := kubectlApplyStdin(ctx, kubeconfigPath, combined); err != nil {
 		return fmt.Errorf("apply mkcert-ca ClusterIssuer: %w", err)
 	}
 	return nil
+}
+
+// CombineCABundles appends extraCA onto systemPEM with a separating newline.
+func CombineCABundles(systemPEM, extraCA []byte) []byte {
+	sys := bytes.TrimSpace(systemPEM)
+	ext := bytes.TrimSpace(extraCA)
+	if len(sys) == 0 {
+		if len(ext) == 0 {
+			return nil
+		}
+		return append(append([]byte(nil), ext...), '\n')
+	}
+	if len(ext) == 0 {
+		return append(append([]byte(nil), sys...), '\n')
+	}
+	out := make([]byte, 0, len(sys)+1+len(ext)+1)
+	out = append(out, sys...)
+	out = append(out, '\n')
+	out = append(out, ext...)
+	out = append(out, '\n')
+	return out
 }
 
 // TeardownSubstitutes removes the per-instance Docker substitutes (Gitea and registry)
@@ -660,6 +726,11 @@ func LocalSubstitutions() []Substitution {
 		{
 			Capability: "Public ACME TLS & external-dns",
 			Substitute: "mkcert-ca ClusterIssuer + *.localtest.me (external-dns disabled)",
+			Status:     "not verified locally",
+		},
+		{
+			Capability: "Public certificate trust",
+			Substitute: "local CA injected into Grafana, agentgateway and kube-sbt",
 			Status:     "not verified locally",
 		},
 		{

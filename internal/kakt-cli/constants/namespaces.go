@@ -49,3 +49,16 @@ const (
 // observable proof that its Gateway API controller is running, and the controller is
 // what gives a Gateway, an HTTPRoute or a GRPCRoute a status at all.
 const GatewayClassName = "cilium"
+
+// HubGatewayName is the name of the hub Gateway in NamespaceOps
+// (manifests/hub-core-services/gateway/templates/hub-gateway.yaml).
+const HubGatewayName = "hub-gateway"
+
+// HubGatewayServiceHost is the cluster-local Service DNS name for HubGatewayName.
+// Cilium names the backing Service for every Gateway `cilium-gateway-<name>` in
+// the Gateway's namespace.
+const HubGatewayServiceHost = "cilium-gateway-" + HubGatewayName + "." + NamespaceOps + ".svc.cluster.local"
+
+// PublicTLSTrustConfigMap is the ConfigMap holding the combined public root CAs
+// plus a box-local CA certificate when a box injects a custom trust bundle.
+const PublicTLSTrustConfigMap = "public-tls-trust"

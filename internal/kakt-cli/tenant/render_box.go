@@ -584,9 +584,11 @@ organization your session belongs to.%s`,
 func (s Spec) clusterTokens() map[string]string {
 	envRevision := s.BundleVersion
 	return map[string]string{
-		"<BUNDLE_VERSION>":    envRevision,
-		"<PUBLIC_TLS_ISSUER>": s.publicTLSIssuer(),
-		"<HUB_DOMAIN>":        hubDomain(s.Subdomain, s.Domain),
+		"<BUNDLE_VERSION>":        envRevision,
+		"<PUBLIC_TLS_ISSUER>":     s.publicTLSIssuer(),
+		"<INTERNAL_GATEWAY_HOST>": s.internalGatewayHost(),
+		"<CA_TRUST_CONFIGMAP>":    s.caTrustConfigMap(),
+		"<HUB_DOMAIN>":            hubDomain(s.Subdomain, s.Domain),
 		// The parts as well as the join: the chart composes from these, and a
 		// person edits them rather than a pre-joined string (kubefirst stores
 		// DomainName and SubdomainName the same way).
@@ -766,6 +768,20 @@ func (s Spec) publicTLSIssuer() string {
 		return "mkcert-ca"
 	}
 	return publicTLSIssuer()
+}
+
+func (s Spec) internalGatewayHost() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return constants.HubGatewayServiceHost
+	}
+	return ""
+}
+
+func (s Spec) caTrustConfigMap() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return constants.PublicTLSTrustConfigMap
+	}
+	return ""
 }
 
 // hubDomain is the base domain this box publishes on, and the authority every

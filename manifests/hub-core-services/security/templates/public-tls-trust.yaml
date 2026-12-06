@@ -1,0 +1,107 @@
+{{- $cmName := dig "tls" "caTrustConfigMap" "" .Values.global -}}
+{{- if $cmName }}
+---
+# Replicate the instance's public CA trust bundle (e.g. system roots + mkcert
+# CA for local parity mode) from cert-manager into namespaces whose workloads
+# call the box's public OIDC/JWKS endpoints through the hub Gateway.
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: replicate-public-tls-trust
+  annotations:
+    policies.kyverno.io/title: Replicate public TLS trust ConfigMap
+    policies.kyverno.io/subject: Namespace
+spec:
+  evaluation:
+    generateExisting:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  # platform-ops is excluded from Kyverno (it hosts Kyverno itself), so
+  # kube-sbt mounts public-tls-trust directly via Helm templated-fields and
+  # EnsureMkcertCA seeds the ConfigMap in platform-ops alongside cert-manager.
+  matchConditions:
+    - name: tls-consumer-namespace
+      expression: "object.metadata.name in ['platform-edge', 'platform-observability']"
+  variables:
+    - name: sourceConfigMap
+      expression: "resource.Get('v1', 'configmaps', 'cert-manager', '{{ $cmName }}')"
+  generate:
+    - expression: >-
+        generator.Apply(object.metadata.name, [
+          {
+            'apiVersion': dyn('v1'),
+            'kind': dyn('ConfigMap'),
+            'metadata': dyn({'name': '{{ $cmName }}'}),
+            'data': dyn(variables.sourceConfigMap.data)
+          }
+        ])
+---
+# Mount the public CA trust bundle and set SSL_CERT_FILE on the named OIDC
+# caller container in each matched workload (not containers[0], so sidecars
+# cannot divert the mount). Because failurePolicy is Fail, missing the named
+# container rejects pod creation loudly rather than failing silently.
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: inject-public-tls-trust
+  annotations:
+    policies.kyverno.io/title: Inject public TLS trust bundle
+    policies.kyverno.io/subject: Pod
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  autogen:
+    podControllers:
+      controllers: ["none"]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: tls-consumer-pod
+      expression: >-
+        has(object.metadata.labels) && (
+          (object.metadata.namespace == 'platform-edge' && 'app' in object.metadata.labels && object.metadata.labels['app'] == 'agentgateway') ||
+          (object.metadata.namespace == 'platform-observability' && 'observability.platform.io/component' in object.metadata.labels && object.metadata.labels['observability.platform.io/component'] == 'grafana')
+        )
+  variables:
+    - name: targetContainer
+      expression: "object.metadata.namespace == 'platform-edge' ? 'agentgateway' : 'grafana'"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{
+            spec: Object.spec{
+              volumes: [
+                Object.spec.volumes{
+                  name: 'public-tls-trust',
+                  configMap: Object.spec.volumes.configMap{name: '{{ $cmName }}'}
+                }
+              ],
+              containers: [
+                Object.spec.containers{
+                  name: object.spec.containers.filter(c, c.name == variables.targetContainer)[0].name,
+                  env: [
+                    Object.spec.containers.env{name: 'SSL_CERT_FILE', value: '/etc/ssl/certs/ca-certificates.crt'}
+                  ],
+                  volumeMounts: [
+                    Object.spec.containers.volumeMounts{
+                      name: 'public-tls-trust',
+                      mountPath: '/etc/ssl/certs/ca-certificates.crt',
+                      subPath: 'ca-certificates.crt',
+                      readOnly: true
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+{{- end }}

@@ -1,6 +1,36 @@
 # kube-sbt provisions tenants at the issuer, so it holds the issuer URL and the
 # platform administrator's address, both at the box's own domain. Both were the
 # platform's.
+#
+# When global.tls.caTrustConfigMap is non-empty (local provider), mount the
+# box's combined CA bundle directly because platform-ops is excluded from
+# Kyverno admission and background policies.
 - kind: Deployment
   name: kube-sbt
-  fields: [{replaceAll: {from: dev.nutgraf.in, with: '{{ .Values.global.hubDomain }}'}}]
+  fields:
+    - replaceAll: {from: dev.nutgraf.in, with: '{{ .Values.global.hubDomain }}'}
+    - path: [spec, template, spec, containers, 0, env]
+      appendRaw: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        - name: SSL_CERT_FILE
+          value: /etc/ssl/certs/ca-certificates.crt
+        {{- end }}
+    - path: [spec, template, spec, containers, 0, volumeMounts]
+      type: raw
+      value: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        volumeMounts:
+        - name: public-tls-trust
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+          readOnly: true
+        {{- end }}
+    - path: [spec, template, spec, volumes]
+      type: raw
+      value: |-
+        {{- if dig "tls" "caTrustConfigMap" "" .Values.global }}
+        volumes:
+        - name: public-tls-trust
+          configMap:
+            name: {{ .Values.global.tls.caTrustConfigMap }}
+        {{- end }}
