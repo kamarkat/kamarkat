@@ -68,7 +68,7 @@ validate_adr111_class_m_coverage() {
     section "ADR-111 §2: Class M SELECTION covers every machine's bootstrap data and no trust root"
 
     if ! kc get machines.cluster.x-k8s.io -n platform-capi >/dev/null 2>&1; then
-        note "this box has no CAPI machines, so there is no management state to cover"
+        inapplicable "this box has no CAPI machines, so there is no management state to cover"
         return 0
     fi
 
@@ -98,6 +98,10 @@ if machines is None or secrets is None:
 by_name = {s["metadata"]["name"]: (s["metadata"].get("labels") or {}) for s in secrets}
 clusters = sorted({m["metadata"].get("labels", {}).get("cluster.x-k8s.io/cluster-name", "")
                    for m in machines} - {""})
+
+if not machines and not clusters:
+    print("INAPPLICABLE this cluster manages no CAPI machines yet")
+    raise SystemExit
 
 # 1. Every machine that names bootstrap data must have it selected into the backup.
 #    A machine with none is Pending by Cluster API's own definition, not a gap.
@@ -191,9 +195,10 @@ PYCHECK
     local line
     while IFS= read -r line; do
         case "$line" in
-            PASS\ *) pass "${line#PASS }" ;;
-            NOTE\ *) note "${line#NOTE }" ;;
-            FAIL\ *) "$report" "${line#FAIL }" ;;
+            INAPPLICABLE\ *) inapplicable "${line#INAPPLICABLE }"; return 0 ;;
+            PASS\ *)         pass "${line#PASS }" ;;
+            NOTE\ *)         note "${line#NOTE }" ;;
+            FAIL\ *)         "$report" "${line#FAIL }" ;;
         esac
     done <<< "$out"
 
