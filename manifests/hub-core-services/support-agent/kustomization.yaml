@@ -17,6 +17,6 @@ resources:
 # fails to start visibly rather than silently running some other image that
 # happened to be tagged latest.
 images:
-- digest: sha256:fdbec845a0dd0aea2432bd7cd03c8bc15ed21c28c92060a48c608ad82a8fece5
+- digest: sha256:2b045985ed2993a8722e1a033de8fc49b1ae3812da635d7d8ffcaa33e016afe5
   name: support-agent
   newName: ghcr.io/kamarkat/kamarkat/support-agent
