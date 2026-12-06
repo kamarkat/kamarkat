@@ -13,7 +13,7 @@ resources:
 - zitadel-smtp-password-es.yaml
 
 images:
-- digest: sha256:31781be890d50fc5bdcbc757fd212913692ca4a008e68bff71f6608bba299ff5
+- digest: sha256:526c26a3bebb9e5b26bddc8fadcd02ed8a79870fb790c928853a49838422feea
   name: controller
   newName: ghcr.io/kamarkat/kamarkat/kube-sbt
 
