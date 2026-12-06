@@ -221,6 +221,12 @@ spec:
     unified_alerting:
       enabled: "false"
   deployment:
+    metadata:
+      annotations:
+        # ADR-030 #3: grafana-oidc uses optional: true so Grafana starts before
+        # Zitadel/hub-operator mint the client. Restart the Deployment automatically
+        # when grafana-oidc is first synced or later rotated.
+        secret.reloader.stakater.com/reload: "grafana-oidc"
     spec:
       # 2 in staging and production, 1 in development (templated-fields.yaml).
       replicas: 2
