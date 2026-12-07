@@ -2,19 +2,15 @@ package emulator
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/platform/lakehouse/policies"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
 )
-
-//go:embed lakehouse/opa-bridge/lakekeeper/*.rego lakehouse/opa-bridge/trino/*.rego lakehouse/platform.rego
-var embeddedLakehouseRegoFS embed.FS
 
 // LakehouseOPAConfig configures the in-process Lakekeeper OPA bridge + ADR-118 §6 platform policy.
 type LakehouseOPAConfig struct {
@@ -64,23 +60,11 @@ func NewLakehouseOPAEngine(ctx context.Context, cfg LakehouseOPAConfig) (*Lakeho
 		cfg.OLakeUsers = []string{"olake"}
 	}
 
-	modules := map[string]string{
-		"configuration.rego": renderOPAConfigurationModule(cfg),
-	}
-	err := fs.WalkDir(embeddedLakehouseRegoFS, "lakehouse", func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil || d.IsDir() || !strings.HasSuffix(p, ".rego") {
-			return wErr
-		}
-		b, rErr := embeddedLakehouseRegoFS.ReadFile(p)
-		if rErr != nil {
-			return rErr
-		}
-		modules[p] = string(b)
-		return nil
-	})
+	modules, err := policies.LoadRuntimeModules()
 	if err != nil {
-		return nil, fmt.Errorf("loading embedded OPA policies: %w", err)
+		return nil, err
 	}
+	modules["configuration.rego"] = renderOPAConfigurationModule(cfg)
 
 	storeData := map[string]any{
 		"platform_config": map[string]any{
