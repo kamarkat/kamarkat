@@ -1,0 +1,37 @@
+{{- include "universal-tenant.assertDatabases" . -}}
+{{- if .Values.deployXR }}
+{{- $t := include "universal-tenant.tenantId" . }}
+{{- $a := include "universal-tenant.appId" . }}
+{{- $scope := include "universal-tenant.scopeId" . }}
+{{- $cluster := required "clusterName must be supplied" .Values.clusterName }}
+{{- range .Values.databases }}
+{{- $arg := dict "root" $ "key" .key }}
+---
+apiVersion: nutgraf.in/v1alpha1
+kind: AppDatabase
+metadata:
+  name: {{ $scope }}-{{ .key }}
+  namespace: {{ include "universal-tenant.namespace" $ }}
+  labels:
+    tenant-id: {{ $t }}
+    app-id: {{ $a }}
+    db-key: {{ .key }}
+    cluster-name: {{ $cluster }}
+spec:
+  tenantId: {{ $t }}
+  appId: {{ $a }}
+  scopeId: {{ $scope }}
+  clusterName: {{ $cluster }}
+  dbKey: {{ .key }}
+  databaseName: {{ include "universal-tenant.dbName" $arg }}
+  dbRoleName: {{ include "universal-tenant.dbRoleName" $arg }}
+  poolerName: {{ include "universal-tenant.dbPoolerName" $arg }}
+  credentialsSecretName: {{ include "universal-tenant.dbCredentialsSecretName" $arg }}
+  poolerSecretName: {{ include "universal-tenant.dbPoolerSecretName" $arg }}
+  passwordKey: {{ include "universal-tenant.dbPasswordKey" $arg }}
+  {{- if and (hasKey . "pooler") (ne .pooler nil) (hasKey .pooler "maxConnections") }}
+  pooler:
+    maxConnections: {{ .pooler.maxConnections }}
+  {{- end }}
+{{- end }}
+{{- end }}

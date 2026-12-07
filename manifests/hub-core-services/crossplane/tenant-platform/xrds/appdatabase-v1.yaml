@@ -1,0 +1,180 @@
+---
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: appdatabases.nutgraf.in
+spec:
+  group: nutgraf.in
+  names:
+    kind: AppDatabase
+    plural: appdatabases
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required:
+              - tenantId
+              - appId
+              - scopeId
+              - clusterName
+              - dbKey
+              - databaseName
+              - dbRoleName
+              - poolerName
+              - credentialsSecretName
+              - poolerSecretName
+              - passwordKey
+            x-kubernetes-validations:
+              - rule: "self.tenantId.size() + self.appId.size() + self.dbKey.size() <= 49"
+                message: >-
+                  tenantId, appId and dbKey together must not exceed 49 characters:
+                  the derived role tenant_<tenantId>_<appId>_<dbKey>_user must fit
+                  postgres's 63-byte identifier limit, which truncates silently
+                  rather than failing.
+              - rule: "self.scopeId == self.tenantId + '-' + self.appId"
+                message: >-
+                  scopeId is derived, not declared: it must equal
+                  <tenantId>-<appId>.
+              - rule: "self.databaseName == self.tenantId + '-' + self.appId + '-' + self.dbKey + '-db'"
+                message: >-
+                  databaseName is derived, not declared: it must equal
+                  <tenantId>-<appId>-<dbKey>-db.
+              - rule: "self.dbRoleName == 'tenant_' + self.tenantId + '_' + self.appId + '_' + self.dbKey + '_user'"
+                message: >-
+                  dbRoleName is derived, not declared: it must equal
+                  tenant_<tenantId>_<appId>_<dbKey>_user.
+              - rule: "self.poolerName == self.tenantId + '-' + self.appId + '-' + self.dbKey + '-pooler'"
+                message: >-
+                  poolerName is derived, not declared: it must equal
+                  <tenantId>-<appId>-<dbKey>-pooler.
+              - rule: "self.credentialsSecretName == 'tenant-' + self.appId + '-' + self.dbKey + '-db-credentials'"
+                message: >-
+                  credentialsSecretName is derived, not declared: it must equal
+                  tenant-<appId>-<dbKey>-db-credentials.
+              - rule: "self.poolerSecretName == self.appId + '-' + self.dbKey + '-pooler-app'"
+                message: >-
+                  poolerSecretName is derived, not declared: it must equal
+                  <appId>-<dbKey>-pooler-app.
+              - rule: "self.passwordKey == self.dbKey + '-db-password'"
+                message: >-
+                  passwordKey is derived, not declared: it must equal
+                  <dbKey>-db-password.
+            properties:
+              tenantId:
+                type: string
+                description: "The organisation whose box this is (ADR-088)."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                minLength: 3
+                maxLength: 63
+              appId:
+                type: string
+                description: "The product this database belongs to (ADR-088)."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                minLength: 3
+                maxLength: 63
+              scopeId:
+                type: string
+                description: "'<tenantId>-<appId>', composed once by the chart."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                minLength: 3
+                maxLength: 127
+              clusterName:
+                type: string
+                description: "The managed cluster hosting shared-cnpg and this database's OpenBao scope."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              dbKey:
+                type: string
+                description: "Logical database key declared in databases[] (ADR-120)."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                minLength: 1
+                maxLength: 45
+              databaseName:
+                type: string
+                description: "Derived database name: <tenantId>-<appId>-<dbKey>-db."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-db$'
+                maxLength: 63
+              dbRoleName:
+                type: string
+                description: "Derived Postgres role: tenant_<tenantId>_<appId>_<dbKey>_user."
+                pattern: '^tenant_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9]*[a-z0-9])?_user$'
+                maxLength: 63
+              poolerName:
+                type: string
+                description: "Derived CNPG Pooler name: <tenantId>-<appId>-<dbKey>-pooler."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-pooler$'
+                maxLength: 63
+              credentialsSecretName:
+                type: string
+                description: "Derived direct credential Secret: tenant-<appId>-<dbKey>-db-credentials."
+                pattern: '^tenant-[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-db-credentials$'
+                maxLength: 253
+              poolerSecretName:
+                type: string
+                description: "Derived pooler credential Secret: <appId>-<dbKey>-pooler-app."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-pooler-app$'
+                maxLength: 253
+              passwordKey:
+                type: string
+                description: "Derived OpenBao password property: <dbKey>-db-password."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-db-password$'
+                maxLength: 63
+              pooler:
+                type: object
+                default: {}
+                description: "PgBouncer pooler capacity (transaction mode is fixed). Single source of default capacity (ADR-120)."
+                properties:
+                  maxConnections:
+                    type: integer
+                    description: "Maximum concurrent connections per database pooler."
+                    minimum: 1
+                    default: 25
+          status:
+            type: object
+            properties:
+              conditions:
+                type: array
+                items:
+                  type: object
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  properties:
+                    type:
+                      type: string
+                    status:
+                      type: string
+                    lastTransitionTime:
+                      type: string
+                      format: date-time
+                    reason:
+                      type: string
+                    message:
+                      type: string
+                    observedGeneration:
+                      type: integer
+                      format: int64
+              databaseReady:
+                type: boolean
+                description: "True when CNPG Database CR on the managed cluster is Ready"
+              roleReady:
+                type: boolean
+                description: "True when provider-sql Role on the managed cluster is Ready"
+              grantsReady:
+                type: boolean
+                description: "True when CONNECT isolation Grant on the managed cluster is Ready"
+              poolerReady:
+                type: boolean
+                description: "True when CNPG Pooler on the managed cluster has ready instances"
+              credentialsBackedUp:
+                type: boolean
+                description: "True when ExternalSecret credentials are Ready"

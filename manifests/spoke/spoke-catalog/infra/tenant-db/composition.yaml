@@ -30,8 +30,7 @@ spec:
                 toFieldPath: metadata.labels[cluster-name]
 
         resources:
-          # Resource 1: ESO ExternalSecret (restore credentials from OpenBao on cluster rebuild)
-          # Aligns with ADR-003: the secret store (OpenBao) is the single source of truth.
+          # Resource 1: ESO ExternalSecret (direct connection credentials from OpenBao)
           - name: db-credentials-restore
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -45,69 +44,53 @@ spec:
                     apiVersion: external-secrets.io/v1
                     kind: ExternalSecret
                     metadata:
-                      namespace: ""  # Patched to tenant-<id>
+                      namespace: ""  # Patched: tenant-<scopeId>
                     spec:
-                      refreshInterval: 1h  # HARDENING (ADR-030): Drift correction and rotation support
+                      refreshInterval: 1h
                       secretStoreRef:
-                        name: tenant-secret-store  # ISOLATION: Explicitly scoped to the tenant
+                        name: tenant-secret-store
                         kind: SecretStore
                       target:
-                        name: ""  # Patched to tenant-<id>-db-credentials
+                        name: ""  # Patched: spec.credentialsSecretName
                         creationPolicy: Owner
                         template:
                           type: Opaque
                           data:
-                            # PATCHED from spec.dbRoleName, not fetched.
-                            #
-                            # A username is not a secret. It is a derived NAME, and
-                            # it sat in the secret store only because it was
-                            # generated next to a password -- which made the secret
-                            # store a second source of truth for an identity the
-                            # composition already owns. database/host/port/sslmode
-                            # beside it are patched or literal for exactly this
-                            # reason; username was the one exception.
-                            #
-                            # That exception was the defect: the hub operator wrote
-                            # it from tenantId while this composition created the
-                            # role from appId, and nothing compared them. The only
-                            # symptom was a psql FATAL inside a migration Job.
-                            username: ""  # Patched from spec.dbRoleName
+                            username: ""  # Patched: spec.dbRoleName
                             password: "{{ .password }}"
-                            database: ""  # Patched dynamically from spec.databaseName
+                            database: ""  # Patched: spec.databaseName
                             host: "shared-cnpg-rw.platform-data.svc.cluster.local"
                             port: "5432"
-                            sslmode: "require"  # HARDENING (ADR-030): Explicit TLS enforcement
+                            sslmode: "require"
                       data:
-                        # ONE ENTRY. OpenBao holds the password (hub-operator draws
-                        # it once from a password policy) and nothing else about
-                        # this identity; username is patched into the template
-                        # above from spec.dbRoleName.
                         - secretKey: password
                           remoteRef:
-                            key: ""  # Patched: the application's scope
-                            property: db-password
+                            key: ""       # Patched: spokes/<cluster>/tenants/<app>
+                            property: ""  # Patched: spec.passwordKey (<dbKey>-db-password)
             readinessChecks:
               - type: MatchCondition
                 matchCondition:
                   type: Ready
                   status: "True"
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-db-credentials-restore"
                 toFieldPath: metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-db-credentials-restore"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.appId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-db-credentials-restore"
                 toFieldPath: spec.forProvider.manifest.metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-db-credentials-restore"
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.metadata.namespace
@@ -117,21 +100,14 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
               - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+                fromFieldPath: spec.credentialsSecretName
                 toFieldPath: spec.forProvider.manifest.spec.target.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-db-credentials"
-              # Patch database name into template
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.databaseName
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.database
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.dbRoleName
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.username
-              # The application's OpenBao scope: spokes/<cluster>/tenants/<app>
               - type: CombineFromComposite
                 combine:
                   variables:
@@ -141,6 +117,9 @@ spec:
                   string:
                     fmt: "spokes/%s/tenants/%s"
                 toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.key
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.passwordKey
+                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.property
 
           # Resource 2: CNPG Database CR
           - name: database
@@ -160,8 +139,13 @@ spec:
                     spec:
                       cluster:
                         name: shared-cnpg
-                      owner: ""  # Patched to spec.dbRoleName
+                      owner: ""  # Patched: spec.dbRoleName
                       ensure: present
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
             patches:
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.databaseName
@@ -177,26 +161,14 @@ spec:
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.databaseName
                 toFieldPath: spec.forProvider.manifest.spec.name
-              # appId, NOT scopeId, and ADR-088 already settled this (de2162c4):
-              # the credentials the workload holds name tenant-<appId>-user, and a
-              # renamed role is a NEW role that owns nothing -- the migration then
-              # connects successfully and is refused CREATE SCHEMA.
-              #
-              # scopeId is left building namespaces and cluster-scoped names, which
-              # are the things that would actually collide between two apps of one
-              # tenant. The db-user Role below must use appId for the same reason.
-              # The role the application connects as (ADR-099). It was the
-              # separate owner role under ADR-093, so that the baseline's
-              # row-level security would bind the application; the platform ships
-              # no baseline and no policies now, and the schema is the
-              # application's, so there is one role and it owns its database.
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.dbRoleName
                 toFieldPath: spec.forProvider.manifest.spec.owner
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.manifest.status.applied
+                toFieldPath: status.databaseReady
 
-          # Resource 3b: Pooler App Secret (for Workloads)
-          # Follows ADR-003: OpenBao as single source of truth (Pattern B: Application Secrets)
-          # Follows ADR-030: Discrete keys + urlquery-encoded DSN + readiness gate
+          # Resource 3: Pooler App Secret (for Workloads connecting via PgBouncer)
           - name: pooler-app-secret
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -210,72 +182,55 @@ spec:
                     apiVersion: external-secrets.io/v1
                     kind: ExternalSecret
                     metadata:
-                      namespace: ""  # Patched to tenant-<id>
+                      namespace: ""  # Patched: tenant-<scopeId>
                     spec:
-                      refreshInterval: 1h  # HARDENING (ADR-030): Drift correction and rotation support
+                      refreshInterval: 1h
                       secretStoreRef:
-                        name: tenant-secret-store  # ISOLATION: Explicitly scoped to the tenant
+                        name: tenant-secret-store
                         kind: SecretStore
                       target:
-                        name: ""  # Patched to <tenantId>-pooler-app
+                        name: ""  # Patched: spec.poolerSecretName (<appId>-<dbKey>-pooler-app)
                         creationPolicy: Owner
                         template:
                           type: Opaque
                           engineVersion: v2
                           data:
-                            # HARDENING (ADR-030): Discrete keys for poolers, sidecars, and audit tooling
-                            # PATCHED from spec.dbRoleName, not fetched.
-                            #
-                            # A username is not a secret. It is a derived NAME, and
-                            # it sat in the secret store only because it was
-                            # generated next to a password -- which made the secret
-                            # store a second source of truth for an identity the
-                            # composition already owns. database/host/port/sslmode
-                            # beside it are patched or literal for exactly this
-                            # reason; username was the one exception.
-                            #
-                            # That exception was the defect: the hub operator wrote
-                            # it from tenantId while this composition created the
-                            # role from appId, and nothing compared them. The only
-                            # symptom was a psql FATAL inside a migration Job.
-                            username: ""  # Patched from spec.dbRoleName
+                            username: ""  # Patched: spec.dbRoleName
                             password: "{{ .password }}"
-                            database: ""   # Patched dynamically
-                            host: ""       # Patched dynamically (pooler host)
+                            database: ""  # Patched: spec.databaseName
+                            host: ""      # Patched: <poolerName>.platform-data.svc.cluster.local
                             port: "5432"
                             sslmode: "require"
-                            url: ""        # Patched dynamically with urlquery-encoded DSN
+                            url: ""       # Patched: urlquery DSN pointing at spec.poolerName
                       data:
-                        # ONE ENTRY. OpenBao holds the password (hub-operator draws
-                        # it once from a password policy) and nothing else about
-                        # this identity; username is patched into the template
-                        # above from spec.dbRoleName.
                         - secretKey: password
                           remoteRef:
-                            key: ""  # Patched: the application's scope
-                            property: db-password
+                            key: ""       # Patched: spokes/<cluster>/tenants/<app>
+                            property: ""  # Patched: spec.passwordKey (<dbKey>-db-password)
             readinessChecks:
               - type: MatchCondition
                 matchCondition:
                   type: Ready
                   status: "True"
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-pooler-app-secret"
                 toFieldPath: metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-pooler-app-secret"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.appId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-pooler-app-externalsecret"
                 toFieldPath: spec.forProvider.manifest.metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-pooler-app-externalsecret"
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.metadata.namespace
@@ -285,14 +240,8 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
               - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+                fromFieldPath: spec.poolerSecretName
                 toFieldPath: spec.forProvider.manifest.spec.target.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-pooler-app"
-              # The application's OpenBao scope: spokes/<cluster>/tenants/<app>
               - type: CombineFromComposite
                 combine:
                   variables:
@@ -302,68 +251,42 @@ spec:
                   string:
                     fmt: "spokes/%s/tenants/%s"
                 toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.key
-              # Dynamic configuration values (not secrets)
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.passwordKey
+                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.property
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.databaseName
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.database
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.dbRoleName
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.username
-              # HARDENING (ADR-030): Pooler host as discrete key for sidecars and audit tooling
               - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+                fromFieldPath: spec.poolerName
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.host
                 transforms:
                   - type: string
                     string:
                       type: Format
-                      fmt: "%s-pooler.platform-data.svc.cluster.local"
-              # HARDENING (ADR-030): urlquery encodes high-entropy passwords (symbols) safely into DSN
+                      fmt: "%s.platform-data.svc.cluster.local"
               - type: CombineFromComposite
                 combine:
                   variables:
-                    # The pooler is app-named (<app>-pooler) -- it was before the
-                    # split too, when the field feeding it was called tenantId
-                    # and held a product. Renaming it would break every chart
-                    # that references waypoint-pooler-app.
-                    # dbRoleName first: the DSN used to interpolate ESO's
-                    # {{ .username }}, which no longer exists as a fetched key.
                     - fromFieldPath: spec.dbRoleName
-                    - fromFieldPath: spec.appId
+                    - fromFieldPath: spec.poolerName
                     - fromFieldPath: spec.databaseName
                   strategy: string
                   string:
-                    fmt: "postgresql://%s:{{ .password | urlquery }}@%s-pooler.platform-data.svc.cluster.local:5432/%s?sslmode=require"
+                    fmt: "postgresql://%s:{{ .password | urlquery }}@%s.platform-data.svc.cluster.local:5432/%s?sslmode=require"
                 toFieldPath: spec.forProvider.manifest.spec.target.template.data.url
 
-          # Resource 4: provider-sql Role (tenant user)
-          # NOT wrapped in Object, because it's already a Crossplane MR
+          # Resource 4: provider-sql Role (per-database login role and owner)
           - name: db-user
             base:
               apiVersion: postgresql.sql.crossplane.io/v1alpha1
               kind: Role
               metadata:
                 annotations:
-                  # THE POSTGRES ROLE NAME LIVES HERE, not in metadata.name.
-                  #
-                  # provider-sql reads the role name from this annotation and
-                  # nowhere else: `meta.GetExternalName(mg)` is the only source at
-                  # every site -- the pg_roles lookup in Observe, CREATE ROLE,
-                  # ALTER ROLE and DROP ROLE -- and Role.spec.forProvider carries
-                  # no name field at all. It is always wrapped in
-                  # pq.QuoteIdentifier, so '_' is safe and nothing is case-folded.
-                  # Verified against both the pinned v0.14.0 and the vendored
-                  # v0.16.1 in reference-projects/provider-sql; neither calls
-                  # SetExternalName, so the annotation is never rewritten.
-                  #
-                  # It has to be separate from metadata.name because a Kubernetes
-                  # object name is an RFC 1123 name, which forbids '_' -- and '_'
-                  # is exactly what makes the role name injective over
-                  # (tenantId, appId). Three namespaces, one job each:
-                  #   metadata.name  Kubernetes identity
-                  #   external-name  postgres identity
-                  #   spec.dbRoleName  the canonical platform value both derive from
-                  crossplane.io/external-name: ""  # Patched from spec.dbRoleName
+                  crossplane.io/external-name: ""  # Patched: spec.dbRoleName
               spec:
                 forProvider:
                   privileges:
@@ -371,42 +294,27 @@ spec:
                     createDb: false
                     superUser: false
                   passwordSecretRef:
-                    namespace: ""  # Patched to tenant-<id>
-                    name: ""  # Patched to tenant-<id>-db-credentials
+                    namespace: ""  # Patched: tenant-<scopeId>
+                    name: ""       # Patched: spec.credentialsSecretName
                     key: password
                 providerConfigRef:
                   name: default
                 deletionPolicy: Delete
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
             patches:
-              # appId, matching the database owner above and the credentials the
-              # workload actually holds (tenant-<appId>-user, from the secret
-              # store). de2162c4 moved the owner and this name to appId together
-              # for that reason; this one was left on scopeId, and the two only
-              # agreed because the pre-ADR-088 role of the old name still existed
-              # in PostgreSQL and satisfied both.
-              #
-              # Rebuilding the cluster from empty removed it and split them apart:
-              # the composition created tenant-nutgraf-waypoint-user while the SDK
-              # authenticated as tenant-waypoint-user and got
-              #   FATAL 28P01: password authentication failed for user
-              #   "tenant-waypoint-user"
-              # on every start, which reads like a rotated password and is not one.
-              #
-              # Only the ROLE NAME moves. passwordSecretRef.namespace below stays
-              # scopeId: that is a namespace (tenant-<tenantId>-<appId>), and
-              # namespaces are exactly what scopeId is still for.
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-user"
                 toFieldPath: metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-user"
-              # The postgres identity. metadata.name above is deliberately left on
-              # its legacy shape: repatching it deletes this composed resource and
-              # DROP ROLE fails on a role that owns a database. Renaming it belongs
-              # to the role migration, after ownership has moved.
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.dbRoleName
                 toFieldPath: metadata.annotations[crossplane.io/external-name]
@@ -419,59 +327,10 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
               - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+                fromFieldPath: spec.credentialsSecretName
                 toFieldPath: spec.forProvider.passwordSecretRef.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-db-credentials"
 
-          # The OWNER role was retired on 2026-10-01 (ADR-099).
-          #
-          # It existed for one consumer: the tenant-baseline migration Job, which
-          # created tables in the tenant's database on the platform's behalf and
-          # had to own them so that ADR-093's row-level security would bind the
-          # application. The platform no longer creates anything in a tenant's
-          # database -- it provisions a database and a role, and the schema is the
-          # application's -- so there is nothing for a second role to own.
-          #
-          # Removed rather than left in place: it is a LOGIN role with a password
-          # in a connection secret, and a standing credential that nothing uses is
-          # the hardest kind to notice the loss of.
-          #
-          # ITS DELETION IS NOT SAFE ON ITS OWN. deletionPolicy was Delete, so
-          # dropping this resource issues DROP ROLE -- which PostgreSQL refuses
-          # while the role owns any object, and on every database provisioned
-          # before today it owns the baseline tables and whatever the application's
-          # own libraries created while the Job was running. Ownership must be
-          # handed to the application's role FIRST:
-          #
-          #   docs/runbooks/retire-the-tenant-database-owner-role.md
-          #
-          # That runbook is a prerequisite to syncing this composition, in exactly
-          # the way tenant-database-role-cutover.md is for ADR-090.
-
-
-          # Resource 4b: give crossplane_admin ADMIN OPTION on the tenant role.
-          #
-          # PostgreSQL 16 narrowed CREATEROLE. Previously a CREATEROLE user could
-          # alter essentially any non-superuser role; from 16 it may only alter
-          # roles it created, or holds ADMIN OPTION on. When a tenant role ends up
-          # created by anything other than crossplane_admin — which is what happens
-          # after a database is rebuilt and the role is re-established outside this
-          # composition — provider-sql can observe the role and not touch it:
-          #
-          #   Synced=False ReconcileError
-          #     update failed: cannot update role: pq: permission denied to alter role
-          #
-          # The tenant's password can then never be reconciled, so its migrations
-          # fail authentication with nothing in the tenant's own resources
-          # indicating why.
-          #
-          # Granting membership WITH ADMIN OPTION restores the authority
-          # declaratively, and is idempotent: where crossplane_admin created the
-          # role it already holds this implicitly and the grant is a no-op.
+          # Resource 4b: grant crossplane_admin ADMIN OPTION on the role (PG 16+ CREATEROLE)
           - name: db-user-admin-option
             base:
               apiVersion: postgresql.sql.crossplane.io/v1alpha1
@@ -480,42 +339,139 @@ spec:
               spec:
                 forProvider:
                   role: crossplane_admin
-                  memberOf: ""  # Patched to tenant-<id>-user
+                  memberOf: ""  # Patched: spec.dbRoleName
                   withOption: ADMIN
                 providerConfigRef:
                   name: default
                 deletionPolicy: Delete
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
+            patches:
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-user-admin-option"
+                toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbRoleName
+                toFieldPath: spec.forProvider.memberOf
+
+          # Resource 4c: Isolate CONNECT to this database's own role and revoke PUBLIC (ADR-120 §3)
+          - name: db-connect-isolation
+            base:
+              apiVersion: postgresql.sql.crossplane.io/v1alpha1
+              kind: Grant
+              metadata: {}
+              spec:
+                forProvider:
+                  database: ""  # Patched: spec.databaseName
+                  role: ""      # Patched: spec.dbRoleName
+                  privileges:
+                    - CONNECT
+                  revokePublicOnDb: true
+                providerConfigRef:
+                  name: default
+                deletionPolicy: Delete
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
             patches:
               - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+                fromFieldPath: spec.databaseName
                 toFieldPath: metadata.name
                 transforms:
                   - type: string
                     string:
                       type: Format
-                      fmt: "tenant-%s-user-admin-option"
+                      fmt: "%s-connect"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.databaseName
+                toFieldPath: spec.forProvider.database
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.dbRoleName
-                toFieldPath: spec.forProvider.memberOf
+                toFieldPath: spec.forProvider.role
 
-          # Resources 5 and 6, the DefaultPrivileges, were removed on 2026-10-01
-          # (ADR-099).
-          #
-          # They granted the application DML on objects created by the OWNER role,
-          # which is what the two-role split required: the migration Job created
-          # tables as the owner and the application had to be let in afterwards.
-          #
-          # With one role there is nothing to grant. The application creates its
-          # own tables and owns them, and a default privilege from a role to
-          # itself is a no-op that still has to be reconciled, observed and
-          # explained.
+          # Resource 5: Per-database CNPG Pooler (always transaction mode, ADR-120 §2-3)
+          - name: pooler
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies: ["*"]
+                providerConfigRef:
+                  name: default
+                forProvider:
+                  manifest:
+                    apiVersion: postgresql.cnpg.io/v1
+                    kind: Pooler
+                    metadata:
+                      namespace: platform-data
+                    spec:
+                      cluster:
+                        name: shared-cnpg
+                      type: rw
+                      instances: 1
+                      pgbouncer:
+                        poolMode: transaction
+                        parameters:
+                          max_client_conn: "300"
+                          default_pool_size: ""  # Patched from spec.pooler.maxConnections
+                          ignore_startup_parameters: "search_path, extra_float_digits"
+                      template:
+                        spec:
+                          containers:
+                            - name: pgbouncer
+                              env:
+                                - name: PGDATABASE
+                                  value: ""  # Patched: spec.databaseName
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.poolerName
+                toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.poolerName
+                toFieldPath: spec.forProvider.manifest.metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.tenantId
+                toFieldPath: spec.forProvider.manifest.metadata.labels['tenant-id']
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.metadata.labels['app-id']
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.metadata.labels['db-key']
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.databaseName
+                toFieldPath: spec.forProvider.manifest.spec.template.spec.containers[0].env[0].value
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.pooler.maxConnections
+                toFieldPath: spec.forProvider.manifest.spec.pgbouncer.parameters.default_pool_size
+                transforms:
+                  - type: convert
+                    convert:
+                      toType: string
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.manifest.status.instances
+                toFieldPath: status.poolerReady
+                transforms:
+                  - type: math
+                    math:
+                      type: ClampMin
+                      clampMin: 1
+                  - type: convert
+                    convert:
+                      toType: bool
 
-          # Resource 7: ServiceAccount for CNPG CA cert reader
-          # ADR-035: CNPG manages its own TLS PKI. Consumers obtain the CA
-          # certificate from the CNPG-generated Secret. This ServiceAccount
-          # grants read-only access to shared-cnpg-ca in platform-data.
-          # ADR-031: Namespace-scoped SecretStore per tenant.
-          # ──────────────────────────────────────────────────────────────────
+          # Resource 7: ServiceAccount for CNPG CA cert reader (named by database)
           - name: cnpg-ca-serviceaccount
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -529,17 +485,26 @@ spec:
                     apiVersion: v1
                     kind: ServiceAccount
                     metadata:
-                      namespace: ""
-                      name: cnpg-ca-reader
+                      namespace: ""  # Patched: tenant-<scopeId>
+                      name: ""       # Patched: <dbKey>-cnpg-ca-reader
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-cnpg-ca-sa"
                 toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.metadata.name
                 transforms:
                   - type: string
                     string:
                       type: Format
-                      fmt: "%s-cnpg-ca-sa"
+                      fmt: "%s-cnpg-ca-reader"
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.metadata.namespace
@@ -549,10 +514,7 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
 
-          # ──────────────────────────────────────────────────────────────────
           # Resource 8: Role granting read-only access to shared-cnpg-ca
-          # Least-privilege: only get on the specific Secret in platform-data.
-          # ──────────────────────────────────────────────────────────────────
           - name: cnpg-ca-role
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -567,33 +529,33 @@ spec:
                     kind: Role
                     metadata:
                       namespace: platform-data
-                      name: ""  # Patched per tenant
+                      name: ""  # Patched: tenant-<scopeId>-<dbKey>-cnpg-ca-reader
                     rules:
                       - apiGroups: [""]
                         resources: ["secrets"]
                         resourceNames: ["shared-cnpg-ca"]
                         verbs: ["get"]
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-cnpg-ca-role"
                 toFieldPath: metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-cnpg-ca-role"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-cnpg-ca-reader"
                 toFieldPath: spec.forProvider.manifest.metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-cnpg-ca-reader"
 
-          # ──────────────────────────────────────────────────────────────────
           # Resource 9: RoleBinding linking ServiceAccount to Role
-          # ──────────────────────────────────────────────────────────────────
           - name: cnpg-ca-rolebinding
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -608,40 +570,51 @@ spec:
                     kind: RoleBinding
                     metadata:
                       namespace: platform-data
-                      name: ""  # Patched per tenant
+                      name: ""  # Patched: tenant-<scopeId>-<dbKey>-cnpg-ca-reader
                     roleRef:
                       apiGroup: rbac.authorization.k8s.io
                       kind: Role
-                      name: ""  # Patched per tenant
+                      name: ""  # Patched: tenant-<scopeId>-<dbKey>-cnpg-ca-reader
                     subjects:
                       - kind: ServiceAccount
-                        name: cnpg-ca-reader
-                        namespace: ""  # Patched to tenant-<id>
+                        name: ""       # Patched: <dbKey>-cnpg-ca-reader
+                        namespace: ""  # Patched: tenant-<scopeId>
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-cnpg-ca-rb"
                 toFieldPath: metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s-cnpg-ca-rb"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-cnpg-ca-reader"
                 toFieldPath: spec.forProvider.manifest.metadata.name
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s-cnpg-ca-reader"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.appId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "tenant-%s-%s-cnpg-ca-reader"
                 toFieldPath: spec.forProvider.manifest.roleRef.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.subjects[0].name
                 transforms:
                   - type: string
                     string:
                       type: Format
-                      fmt: "tenant-%s-cnpg-ca-reader"
+                      fmt: "%s-cnpg-ca-reader"
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.subjects[0].namespace
@@ -651,10 +624,7 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
 
-          # ──────────────────────────────────────────────────────────────────
           # Resource 10: Kubernetes SecretStore for CNPG CA cert
-          # ADR-031: Namespace-scoped SecretStore per tenant.
-          # ──────────────────────────────────────────────────────────────────
           - name: cnpg-ca-secretstore
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -668,8 +638,8 @@ spec:
                     apiVersion: external-secrets.io/v1
                     kind: SecretStore
                     metadata:
-                      namespace: ""
-                      name: cnpg-ca-store
+                      namespace: ""  # Patched: tenant-<scopeId>
+                      name: ""       # Patched: <dbKey>-cnpg-ca-store
                     spec:
                       provider:
                         kubernetes:
@@ -682,12 +652,21 @@ spec:
                               key: ca.crt
                           auth:
                             serviceAccount:
-                              name: cnpg-ca-reader
-                              namespace: ""
+                              name: ""       # Patched: <dbKey>-cnpg-ca-reader
+                              namespace: ""  # Patched: tenant-<scopeId>
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-cnpg-ca-store"
                 toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.metadata.name
                 transforms:
                   - type: string
                     string:
@@ -702,6 +681,14 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
               - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.spec.provider.kubernetes.auth.serviceAccount.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "%s-cnpg-ca-reader"
+              - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.spec.provider.kubernetes.auth.serviceAccount.namespace
                 transforms:
@@ -710,11 +697,7 @@ spec:
                       type: Format
                       fmt: "tenant-%s"
 
-          # ──────────────────────────────────────────────────────────────────
           # Resource 11: ExternalSecret syncing ca.crt from shared-cnpg-ca
-          # ADR-035: Consumers obtain the CA certificate from the CNPG-generated
-          # Secret. Only the public ca.crt is synced — never ca.key.
-          # ──────────────────────────────────────────────────────────────────
           - name: cnpg-ca-externalsecret
             base:
               apiVersion: kubernetes.crossplane.io/v1alpha2
@@ -728,30 +711,60 @@ spec:
                     apiVersion: external-secrets.io/v1
                     kind: ExternalSecret
                     metadata:
-                      namespace: ""
-                      name: shared-cnpg-ca
+                      namespace: ""  # Patched: tenant-<scopeId>
+                      name: ""       # Patched: shared-cnpg-ca-<dbKey>
                     spec:
                       refreshInterval: 1h
                       secretStoreRef:
-                        name: cnpg-ca-store
+                        name: ""     # Patched: <dbKey>-cnpg-ca-store
                         kind: SecretStore
                       target:
-                        name: shared-cnpg-ca
+                        name: ""     # Patched: shared-cnpg-ca-<dbKey>
                         creationPolicy: Owner
                       data:
                         - secretKey: ca.crt
                           remoteRef:
                             key: shared-cnpg-ca
                             property: ca.crt
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
             patches:
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.scopeId
+                    - fromFieldPath: spec.dbKey
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-shared-cnpg-ca"
                 toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.metadata.name
                 transforms:
                   - type: string
                     string:
                       type: Format
-                      fmt: "%s-shared-cnpg-ca"
+                      fmt: "shared-cnpg-ca-%s"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.spec.secretStoreRef.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "%s-cnpg-ca-store"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.dbKey
+                toFieldPath: spec.forProvider.manifest.spec.target.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "shared-cnpg-ca-%s"
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.scopeId
                 toFieldPath: spec.forProvider.manifest.metadata.namespace

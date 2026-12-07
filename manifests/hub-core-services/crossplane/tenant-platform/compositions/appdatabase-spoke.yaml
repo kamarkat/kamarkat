@@ -1,0 +1,130 @@
+---
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: appdatabase-spoke
+  labels:
+    resource-type: app-database
+spec:
+  compositeTypeRef:
+    apiVersion: nutgraf.in/v1alpha1
+    kind: AppDatabase
+
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          # Pushes one TenantDatabase CR per declared database to the target
+          # managed cluster. Every derived name is passed through verbatim.
+          - name: tenant-database-remote
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies:
+                  - "*"
+                forProvider:
+                  manifest:
+                    apiVersion: nutgraf.in/v1alpha1
+                    kind: TenantDatabase
+                    metadata:
+                      name: ""  # Patched: <scopeId>-<dbKey>
+                    spec:
+                      tenantId: ""
+                      appId: ""
+                      scopeId: ""
+                      clusterName: ""
+                      dbKey: ""
+                      databaseName: ""
+                      dbRoleName: ""
+                      poolerName: ""
+                      credentialsSecretName: ""
+                      poolerSecretName: ""
+                      passwordKey: ""
+                      pooler:
+                        maxConnections: 0  # Patched from spec.pooler.maxConnections
+                providerConfigRef:
+                  name: ""  # Patched: clusterName
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition:
+                  type: Ready
+                  status: "True"
+            patches:
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.clusterName
+              toFieldPath: spec.providerConfigRef.name
+            - type: CombineFromComposite
+              combine:
+                variables:
+                  - fromFieldPath: spec.scopeId
+                  - fromFieldPath: spec.dbKey
+                strategy: string
+                string:
+                  fmt: "%s-%s-tenant-database"
+              toFieldPath: metadata.name
+            - type: CombineFromComposite
+              combine:
+                variables:
+                  - fromFieldPath: spec.scopeId
+                  - fromFieldPath: spec.dbKey
+                strategy: string
+                string:
+                  fmt: "%s-%s"
+              toFieldPath: spec.forProvider.manifest.metadata.name
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.tenantId
+              toFieldPath: spec.forProvider.manifest.spec.tenantId
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.appId
+              toFieldPath: spec.forProvider.manifest.spec.appId
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.scopeId
+              toFieldPath: spec.forProvider.manifest.spec.scopeId
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.clusterName
+              toFieldPath: spec.forProvider.manifest.spec.clusterName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.dbKey
+              toFieldPath: spec.forProvider.manifest.spec.dbKey
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.databaseName
+              toFieldPath: spec.forProvider.manifest.spec.databaseName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.dbRoleName
+              toFieldPath: spec.forProvider.manifest.spec.dbRoleName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.poolerName
+              toFieldPath: spec.forProvider.manifest.spec.poolerName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.credentialsSecretName
+              toFieldPath: spec.forProvider.manifest.spec.credentialsSecretName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.poolerSecretName
+              toFieldPath: spec.forProvider.manifest.spec.poolerSecretName
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.passwordKey
+              toFieldPath: spec.forProvider.manifest.spec.passwordKey
+            - type: FromCompositeFieldPath
+              fromFieldPath: spec.pooler.maxConnections
+              toFieldPath: spec.forProvider.manifest.spec.pooler.maxConnections
+            - type: ToCompositeFieldPath
+              fromFieldPath: status.atProvider.manifest.status.databaseReady
+              toFieldPath: status.databaseReady
+            - type: ToCompositeFieldPath
+              fromFieldPath: status.atProvider.manifest.status.roleReady
+              toFieldPath: status.roleReady
+            - type: ToCompositeFieldPath
+              fromFieldPath: status.atProvider.manifest.status.grantsReady
+              toFieldPath: status.grantsReady
+            - type: ToCompositeFieldPath
+              fromFieldPath: status.atProvider.manifest.status.poolerReady
+              toFieldPath: status.poolerReady
+            - type: ToCompositeFieldPath
+              fromFieldPath: status.atProvider.manifest.status.credentialsBackedUp
+              toFieldPath: status.credentialsBackedUp
