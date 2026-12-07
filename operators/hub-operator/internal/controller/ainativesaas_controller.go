@@ -58,7 +58,7 @@ type TenantSecretStore interface {
 	UpdateSecret(ctx context.Context, secretPath, secretName, secretValue string) error
 	DeleteSecret(ctx context.Context, secretPath, secretName string) error
 	EnsureTenantFolderAndCredentials(ctx context.Context, clusterName, tenantId, appId string,
-		isFirstTime bool, oauthClients []secrets.OAuthClient,
+		databases []secrets.TenantDatabaseSpec, oauthClients []secrets.OAuthClient,
 		cacheEnabled, cacheIsFirstTime, gatewayEnabled, privateImages bool) (*secrets.EnsureTenantCredentialsResult, error)
 	// EnsureTenantAuth lets this application's namespace read its own scope and
 	// nothing else (ADR-117 §4): a JWT role on its cluster's mount, bound to the
@@ -132,18 +132,8 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
-	logger.Info("Reconciling TenantDatabase credentials", "tenant", tenantId, "cluster", clusterName)
-
-	// TODO(ADR-039): Move tenant credential generation to Kube-SBT
-	// ADR-031: Delegate to InfisicalClient for tenant secret provisioning.
-	//
-	// ADR-053: isFirstTime is derived from this resource's own observed status, not
-	// passed as a literal. It used to be a hardcoded true, which made the ADR-003
-	// protection unreachable: a credential lost after provisioning was silently
-	// regenerated rather than reported, invalidating whatever already held it.
-	// A tenant whose credentials have been seeded is not provisioning for the first
-	// time, and the seeded condition is that durable record.
-	isFirstTime := !r.isConditionTrue(ainativesaas, conditionTypeDBSeeded)
+	databases := declaredDatabases(ainativesaas)
+	logger.Info("Reconciling application credentials", "tenant", tenantId, "app", appId, "cluster", clusterName, "databases", len(databases))
 
 	// The fleet's declared OAuth clients, read from the tenant resource.
 	//
@@ -206,7 +196,7 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	result, err := r.Store.EnsureTenantFolderAndCredentials(ctx, clusterName, tenantId, appId, isFirstTime, nil, cacheEnabled, cacheIsFirstTime, gatewayEnabled, imagesVis == "private")
+	result, err := r.Store.EnsureTenantFolderAndCredentials(ctx, clusterName, tenantId, appId, databases, nil, cacheEnabled, cacheIsFirstTime, gatewayEnabled, imagesVis == "private")
 	// Whether every credential this application needs is in the store, stated
 	// for the openbao-db incarnation it was checked against: after a restore,
 	// `kakt openbao recover` waits for every application to say so (ADR-117 §7).
@@ -217,6 +207,12 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			_ = r.setCondition(ctx, ainativesaas, tenantId, conditionMissing)
 		}
 		return ctrl.Result{}, err
+	}
+	if result != nil && len(result.SeededDatabases) > 0 {
+		if err := r.recordProvisionedDatabases(ctx, ainativesaas, result.SeededDatabases); err != nil {
+			logger.Error(err, "Failed to record provisioned databases; will retry", "tenant", tenantId, "app", appId)
+			return ctrl.Result{}, err
+		}
 	}
 
 	// The GitOps engine's credential for this app's chart repository, only for
@@ -546,13 +542,16 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// EnsureSkipped is deliberately not recorded: a tenant with no cache has not
 	// seeded a cache credential, and saying otherwise would deadlock it the day
 	// it enables one.
-	if result.CacheOutcome == secrets.EnsureCreated || result.CacheOutcome == secrets.EnsureAlreadyExists {
+	if result != nil && result.CacheOutcome == secrets.EnsureCreated || result != nil && result.CacheOutcome == secrets.EnsureAlreadyExists {
 		if err := r.setCacheSeededCondition(ctx, ainativesaas, tenantId, result.CacheOutcome); err != nil {
 			logger.Error(err, "Failed to record cache credential condition; will retry", "tenant", tenantId)
 		}
 	}
 
-	switch result.Result {
+	if result == nil {
+		return ctrl.Result{RequeueAfter: requeue}, nil
+	}
+	switch result.DBOutcome {
 	case secrets.EnsureAlreadyExists:
 		return ctrl.Result{RequeueAfter: requeue}, r.setCondition(ctx, ainativesaas, tenantId, conditionAlreadyExists)
 	case secrets.EnsureCreated:
@@ -607,6 +606,67 @@ func (r *AINativeSaaSReconciler) recordSecretsPresent(ctx context.Context, obj *
 // The operator then refuses to create a key that never existed and reports
 // "manual recovery required" for which the platform ships no recovery path.
 const conditionTypeCacheSeeded = "TenantCacheCredentialSeeded"
+
+// declaredDatabases reads spec.databases[].key joined with status.provisionedDatabases
+// so each database key carries its own first-provisioning marker (ADR-120).
+func declaredDatabases(obj *unstructured.Unstructured) []secrets.TenantDatabaseSpec {
+	raw, found, err := unstructured.NestedSlice(obj.Object, "spec", "databases")
+	if err != nil || !found || len(raw) == 0 {
+		return nil
+	}
+	provRaw, _, _ := unstructured.NestedStringSlice(obj.Object, "status", "provisionedDatabases")
+	provisioned := make(map[string]bool, len(provRaw))
+	for _, k := range provRaw {
+		provisioned[k] = true
+	}
+	out := make([]secrets.TenantDatabaseSpec, 0, len(raw))
+	for _, entry := range raw {
+		m, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		key, _ := m["key"].(string)
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		out = append(out, secrets.TenantDatabaseSpec{
+			Key:                   key,
+			PreviouslyProvisioned: provisioned[key],
+		})
+	}
+	return out
+}
+
+func (r *AINativeSaaSReconciler) recordProvisionedDatabases(ctx context.Context, obj *unstructured.Unstructured, seeded []string) error {
+	latest := &unstructured.Unstructured{}
+	latest.SetGroupVersionKind(obj.GroupVersionKind())
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+		return err
+	}
+	existing, _, _ := unstructured.NestedStringSlice(latest.Object, "status", "provisionedDatabases")
+	seen := make(map[string]bool, len(existing)+len(seeded))
+	for _, k := range existing {
+		seen[k] = true
+	}
+	changed := false
+	merged := append([]string(nil), existing...)
+	for _, k := range seeded {
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	sort.Strings(merged)
+	if err := unstructured.SetNestedStringSlice(latest.Object, merged, "status", "provisionedDatabases"); err != nil {
+		return err
+	}
+	return r.Status().Update(ctx, latest)
+}
 
 // declaredOAuthClients reads the OAuth clients declared on the tenant resource
 // (ADR-053).

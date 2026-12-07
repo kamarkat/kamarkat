@@ -164,13 +164,21 @@ const (
 
 // EnsureTenantCredentialsResult is the outcome of EnsureTenantFolderAndCredentials.
 type EnsureTenantCredentialsResult struct {
-	Result       EnsureResult
-	OAuthOutcome EnsureResult
+	Result          EnsureResult
+	DBOutcome       EnsureResult
+	SeededDatabases []string
+	OAuthOutcome    EnsureResult
 	// CacheOutcome is reported separately so the controller can record that THIS
 	// credential has been seeded. Folding it into Result made the cache
 	// indistinguishable from the tenant's other credentials, which is what let a
 	// per-tenant marker stand in for a per-credential one.
 	CacheOutcome EnsureResult
+}
+
+// TenantDatabaseSpec is a declared database on AINativeSaaS.spec.databases[] (ADR-120).
+type TenantDatabaseSpec struct {
+	Key                   string
+	PreviouslyProvisioned bool
 }
 
 // OAuthClient is a declared OAuth client, reduced to what the credential producer
@@ -258,7 +266,7 @@ func (c *Store) EnsureCrossplaneAdminPassword(ctx context.Context, spokeName str
 //   - If the database password exists in the tenant scope → AlreadyExists.
 //   - If missing AND isFirstTime → generate it, write it, return Created.
 //   - If missing AND !isFirstTime → return Missing (manual intervention required).
-func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterName, tenantId, appId string, isFirstTime bool, oauthClients []OAuthClient, cacheEnabled, cacheIsFirstTime, gatewayEnabled, privateImages bool) (*EnsureTenantCredentialsResult, error) {
+func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterName, tenantId, appId string, databases []TenantDatabaseSpec, oauthClients []OAuthClient, cacheEnabled, cacheIsFirstTime, gatewayEnabled, privateImages bool) (*EnsureTenantCredentialsResult, error) {
 	logger := log.FromContext(ctx).WithValues("tenant", tenantId, "app", appId, "cluster", clusterName)
 	tenantPath := openbao.TenantScope(clusterName, appId)
 
@@ -283,67 +291,53 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 		return nil, fmt.Errorf("withdraw %s from tenant %s: %w", RegistryPullSecretKey, tenantId, err)
 	}
 
-	dbSecretName := TenantDBPasswordKey
-	dbExists, err := c.SecretExists(ctx, tenantPath, dbSecretName)
-	if err != nil {
-		logger.Error(err, "Failed to check OpenBao for db-credentials", "path", tenantPath)
-		return nil, fmt.Errorf("failed to check OpenBao for %s: %w", dbSecretName, err)
-	}
-
-	dbOutcome := EnsureAlreadyExists
-	switch {
-	case dbExists:
-		logger.Info("DB credentials already exist in OpenBao, skipping generation", "path", tenantPath, "secret", dbSecretName)
-
-	case !isFirstTime:
-		// Absence after first provisioning is a fault, never a trigger to
-		// regenerate: a credential that was never created cannot be told apart
-		// from one that was lost, and only the first is safe to replace.
-		logger.Error(nil, "CRITICAL: DB credentials missing from OpenBao for already-provisioned tenant. Manual intervention required.", "path", tenantPath)
-		return &EnsureTenantCredentialsResult{
-			Result:       EnsureMissing,
-			CacheOutcome: cacheOutcome,
-		}, fmt.Errorf("db-credentials missing from OpenBao for already-provisioned tenant %s — manual recovery required", tenantId)
-
-	default:
-		password, err := c.Password(ctx)
-		if err != nil {
-			logger.Error(err, "Failed to generate password for tenant")
-			return nil, fmt.Errorf("failed to generate %s/%s for tenant %s: %w", tenantPath, dbSecretName, tenantId, err)
+	// Step 2: per-database passwords (ADR-120).
+	// Zero databases -> no database password is checked or seeded.
+	// Each declared key gets its own password at <key>-db-password. Missing
+	// password on a previously provisioned database fails hard rather than
+	// silently regenerating and breaking live connections.
+	dbOutcome := EnsureSkipped
+	overallOutcome := EnsureAlreadyExists
+	var seededDatabases []string
+	if len(databases) > 0 {
+		dbOutcome = EnsureAlreadyExists
+		for _, db := range databases {
+			dbSecretName := TenantDBPasswordKeyFor(db.Key)
+			dbExists, err := c.SecretExists(ctx, tenantPath, dbSecretName)
+			if err != nil {
+				logger.Error(err, "Failed to check OpenBao for database password", "path", tenantPath, "secret", dbSecretName)
+				return nil, fmt.Errorf("failed to check OpenBao for %s: %w", dbSecretName, err)
+			}
+			switch {
+			case dbExists:
+				logger.Info("DB credentials already exist in OpenBao, skipping generation", "path", tenantPath, "secret", dbSecretName)
+				seededDatabases = append(seededDatabases, db.Key)
+			case db.PreviouslyProvisioned:
+				logger.Error(nil, "CRITICAL: DB credentials missing from OpenBao for already-provisioned database. Manual intervention required.",
+					"path", tenantPath, "database", db.Key, "secret", dbSecretName)
+				return &EnsureTenantCredentialsResult{
+					Result:          EnsureMissing,
+					DBOutcome:       EnsureMissing,
+					SeededDatabases: seededDatabases,
+					CacheOutcome:    cacheOutcome,
+				}, fmt.Errorf("%s missing from OpenBao for already-provisioned database %q of tenant %s — manual recovery required", dbSecretName, db.Key, tenantId)
+			default:
+				password, err := c.Password(ctx)
+				if err != nil {
+					logger.Error(err, "Failed to generate password for tenant database", "database", db.Key)
+					return nil, fmt.Errorf("failed to generate %s/%s for tenant %s: %w", tenantPath, dbSecretName, tenantId, err)
+				}
+				logger.Info("Generated database password for tenant", "database", db.Key, "passwordLength", len(password))
+				if err := c.CreateSecret(ctx, tenantPath, dbSecretName, password); err != nil {
+					logger.Error(err, "Failed to upload database password to OpenBao", "path", tenantPath, "secret", dbSecretName)
+					return nil, fmt.Errorf("failed to push %s for tenant %s: %w", dbSecretName, tenantId, err)
+				}
+				logger.Info("Tenant DB credentials seeded in OpenBao", "path", tenantPath, "database", db.Key, "secret", dbSecretName)
+				seededDatabases = append(seededDatabases, db.Key)
+				dbOutcome = EnsureCreated
+				overallOutcome = EnsureCreated
+			}
 		}
-
-		logger.Info("Generated database password for tenant", "passwordLength", len(password))
-
-		// THE PASSWORD, AND NOTHING ELSE.
-		//
-		// This used to write a username too, built as "tenant-<tenantId>-user".
-		// The role it named is created by the spoke composition from a DIFFERENT
-		// axis, and nothing compared the two, so the credential named a role that
-		// did not exist. The failure surfaced only as
-		//
-		//	psql: FATAL: password authentication failed for user "tenant-<tenant>-user"
-		//
-		// inside the tenant baseline migration Job, three systems away from either
-		// half of the name, and its visible effect was a fleet with no users table.
-		// It had passed for a year because the first tenant's tenantId WAS its
-		// appId; two apps of one tenant would additionally have COLLIDED on one
-		// role, since a postgres role is cluster-wide.
-		//
-		// The name now has exactly one definition -- spec.dbRoleName on the XR,
-		// composed by the chart -- and the composition patches it into the
-		// ExternalSecret's template. A username is a derived NAME, not a secret,
-		// and it only lived here because it was generated beside a password.
-		//
-		// A key left over from before is simply unread: nothing fetches
-		// `property: username` any more.
-		//
-		logger.Info("Uploading db-credentials to OpenBao", "path", tenantPath)
-		if err := c.CreateSecret(ctx, tenantPath, dbSecretName, password); err != nil {
-			logger.Error(err, "Failed to upload db-credentials to OpenBao", "path", tenantPath)
-			return nil, fmt.Errorf("failed to push db-credentials for tenant %s: %w", tenantId, err)
-		}
-		logger.Info("Tenant DB credentials seeded in OpenBao", "path", tenantPath, "secret", dbSecretName)
-		dbOutcome = EnsureCreated
 	}
 
 	// Step 3: cache credential.
@@ -408,8 +402,10 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 			if !cacheIsFirstTime {
 				logger.Error(nil, "CRITICAL: cache credential missing for a tenant whose cache credential was already seeded. Manual recovery required.", "path", tenantPath)
 				return &EnsureTenantCredentialsResult{
-					Result:       dbOutcome,
-					CacheOutcome: cacheOutcome,
+					Result:          overallOutcome,
+					DBOutcome:       dbOutcome,
+					SeededDatabases: seededDatabases,
+					CacheOutcome:    cacheOutcome,
 				}, fmt.Errorf("%s missing from OpenBao for already-provisioned tenant %s — manual recovery required", CachePasswordKey, tenantId)
 			}
 			value, err := c.Password(ctx)
@@ -421,7 +417,7 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 			}
 			logger.Info("Seeded tenant cache credential", "path", tenantPath,
 				"key", CachePasswordKey, "cacheEnabled", cacheEnabled)
-			dbOutcome = EnsureCreated
+			overallOutcome = EnsureCreated
 			cacheOutcome = EnsureCreated
 		}
 	}
@@ -450,7 +446,7 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 				return nil, fmt.Errorf("failed to write %s for tenant %s: %w", GatewayCookieSecretKey, tenantId, err)
 			}
 			logger.Info("Seeded tenant gateway cookie key", "path", tenantPath, "key", GatewayCookieSecretKey)
-			dbOutcome = EnsureCreated
+			overallOutcome = EnsureCreated
 		}
 	}
 
@@ -488,7 +484,7 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 			return nil, fmt.Errorf("failed to write %s for tenant %s: %w", internalTokenKey, tenantId, err)
 		}
 		logger.Info("Seeded application internal service token", "path", tenantPath, "key", internalTokenKey)
-		dbOutcome = EnsureCreated
+		overallOutcome = EnsureCreated
 	}
 
 	// Step 5: OAuth confidential client credentials (ADR-053).
@@ -500,16 +496,20 @@ func (c *Store) EnsureTenantFolderAndCredentials(ctx context.Context, clusterNam
 	oauthOutcome, err := c.ensureOAuthClientCredentials(ctx, tenantPath, tenantId, oauthClients)
 	if err != nil {
 		return &EnsureTenantCredentialsResult{
-			Result:       dbOutcome,
-			CacheOutcome: cacheOutcome,
-			OAuthOutcome: EnsureMissing,
+			Result:          overallOutcome,
+			DBOutcome:       dbOutcome,
+			SeededDatabases: seededDatabases,
+			CacheOutcome:    cacheOutcome,
+			OAuthOutcome:    EnsureMissing,
 		}, err
 	}
 
 	return &EnsureTenantCredentialsResult{
-		Result:       dbOutcome,
-		CacheOutcome: cacheOutcome,
-		OAuthOutcome: oauthOutcome,
+		Result:          overallOutcome,
+		DBOutcome:       dbOutcome,
+		SeededDatabases: seededDatabases,
+		CacheOutcome:    cacheOutcome,
+		OAuthOutcome:    oauthOutcome,
 	}, nil
 }
 
@@ -522,9 +522,10 @@ const CachePasswordKey = "CACHE_PASSWORD"
 // copied into every tenant scope.
 const RegistryPullSecretKey = "ghcr-pull-secret"
 
-// TenantDBPasswordKey is the tenant database role's password in the tenant
-// scope, read by the spoke's tenant-db composition (property db-password).
-const TenantDBPasswordKey = "db-password"
+// TenantDBPasswordKeyFor returns the OpenBao password field for database key (ADR-120).
+func TenantDBPasswordKeyFor(key string) string {
+	return key + "-db-password"
+}
 
 // CrossplaneAdminPasswordKey is the spoke's crossplane-admin role password in its
 // platform scope (openbao.SpokePlatformScope).

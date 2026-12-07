@@ -96,16 +96,17 @@ func TestEveryGeneratorRefusesDuringAnUnfinishedRestore(t *testing.T) {
 
 // A restore that brought every value back succeeds without generating anything.
 func TestRestoreWithEveryValuePresentGeneratesNothing(t *testing.T) {
-	s, srv := storeWith(t, map[string]any{TenantDBPasswordKey: "restored-db", CachePasswordKey: "restored-cache", internalKey: "restored-token"}, unfinished)
+	mainKey := TenantDBPasswordKeyFor("main")
+	s, srv := storeWith(t, map[string]any{mainKey: "restored-db", CachePasswordKey: "restored-cache", internalKey: "restored-token"}, unfinished)
 	res, err := s.EnsureTenantFolderAndCredentials(context.Background(), "c1", "acme", "shop",
-		false, nil, false, false, false, false)
+		[]TenantDatabaseSpec{{Key: "main", PreviouslyProvisioned: true}}, nil, false, false, false, false)
 	if err != nil {
 		t.Fatalf("a complete restore was refused: %v", err)
 	}
 	if res.Result != EnsureAlreadyExists || srv.generated != 0 {
 		t.Fatalf("result %v, generated %d; want AlreadyExists and nothing generated", res.Result, srv.generated)
 	}
-	if srv.kv[tenantScope][TenantDBPasswordKey] != "restored-db" {
+	if srv.kv[tenantScope][mainKey] != "restored-db" {
 		t.Fatal("a restored value was replaced")
 	}
 }
@@ -113,9 +114,10 @@ func TestRestoreWithEveryValuePresentGeneratesNothing(t *testing.T) {
 // A restore missing an authoritative credential fails, names it, and writes
 // nothing in its place -- even for a tenant whose first-time flag says generate.
 func TestRestoreMissingACredentialFailsAndNamesIt(t *testing.T) {
-	s, srv := storeWith(t, map[string]any{TenantDBPasswordKey: "restored-db", CachePasswordKey: "restored-cache"}, unfinished)
+	mainKey := TenantDBPasswordKeyFor("main")
+	s, srv := storeWith(t, map[string]any{mainKey: "restored-db", CachePasswordKey: "restored-cache"}, unfinished)
 	_, err := s.EnsureTenantFolderAndCredentials(context.Background(), "c1", "acme", "shop",
-		true, nil, false, false, false, false)
+		[]TenantDatabaseSpec{{Key: "main", PreviouslyProvisioned: false}}, nil, false, false, false, false)
 	if err == nil {
 		t.Fatal("a missing credential was regenerated during an unfinished restore")
 	}
@@ -129,9 +131,10 @@ func TestRestoreMissingACredentialFailsAndNamesIt(t *testing.T) {
 
 // Once recovery is complete, a genuinely new value is generated as usual.
 func TestGenerationResumesOnceRecoveryIsComplete(t *testing.T) {
-	s, srv := storeWith(t, map[string]any{TenantDBPasswordKey: "restored-db", CachePasswordKey: "restored-cache"}, nil)
+	mainKey := TenantDBPasswordKeyFor("main")
+	s, srv := storeWith(t, map[string]any{mainKey: "restored-db", CachePasswordKey: "restored-cache"}, nil)
 	if _, err := s.EnsureTenantFolderAndCredentials(context.Background(), "c1", "acme", "shop",
-		true, nil, false, false, false, false); err != nil {
+		[]TenantDatabaseSpec{{Key: "main", PreviouslyProvisioned: true}}, nil, false, false, false, false); err != nil {
 		t.Fatalf("ordinary generation refused: %v", err)
 	}
 	if srv.kv[tenantScope][internalKey] != "fresh-value" || srv.generated != 1 {

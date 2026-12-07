@@ -16,14 +16,14 @@ func TestRegistryCredentialReachesOnlyPrivateImageApplications(t *testing.T) {
 	ctx := context.Background()
 
 	// shop starts with private images and receives the credential...
-	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "shop", true, nil, false, true, false, true); err != nil {
+	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "shop", nil, nil, false, true, false, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := srv.kv[tenantScope][RegistryPullSecretKey]; !ok {
 		t.Fatal("a private-image application did not receive the registry credential")
 	}
 	// ...then declares them public: the copy it held is withdrawn.
-	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "shop", false, nil, false, false, false, false); err != nil {
+	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "shop", nil, nil, false, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := srv.kv[tenantScope][RegistryPullSecretKey]; ok {
@@ -31,7 +31,7 @@ func TestRegistryCredentialReachesOnlyPrivateImageApplications(t *testing.T) {
 	}
 
 	// web declares private images: it receives the hub's value, in its own scope.
-	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "web", true, nil, false, true, false, true); err != nil {
+	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "acme", "web", nil, nil, false, true, false, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := srv.kv["spokes/c1/tenants/web"][RegistryPullSecretKey]; got != `{"auths":{"ghcr.io":{}}}` {
@@ -42,7 +42,7 @@ func TestRegistryCredentialReachesOnlyPrivateImageApplications(t *testing.T) {
 	}
 
 	// another tenant's public application on the same cluster: nothing.
-	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "other", "api", true, nil, false, true, false, false); err != nil {
+	if _, err := s.EnsureTenantFolderAndCredentials(ctx, "c1", "other", "api", nil, nil, false, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := srv.kv["spokes/c1/tenants/api"][RegistryPullSecretKey]; ok {
