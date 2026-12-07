@@ -1,7 +1,7 @@
 # ADR-118: A Governed Iceberg Lakehouse: Catalog on the Hub, Data on Each Spoke
 
 **Date:** 2026-11-30
-**Status:** Accepted (2026-12-04). Revision 4 accepted as design on 2026-12-07. **Revision 4 was not approved at the architecture review of 2026-12-07:** its components and patterns are retained, and approval waits on the five evidence findings in §12. No implementation of revision 4 is authorised until then.
+**Status:** Accepted (2026-12-04). Revision 4 accepted as design on 2026-12-07. Revision 4 was not approved at the architecture review of 2026-12-07, which retained its components and patterns and required the five findings in §12. **The platform owner approved revision 4 for implementation on 2026-12-07,** on condition that §12's findings are proven by reproducible validation, together with §11, before tenant data is enabled. A finding that fails stops delivery and returns this ADR for revision. §9's limit of two data-enabled applications per spoke stands until §12 finding 4's measured formula replaces it.
 **Revision 4 (2026-12-07)** places the lakehouse in the platform's capability pattern (ADR-066, ADR-078, ADR-109, ADR-113):
 - the lakehouse is a selectable box capability, `capabilities.lakehouse`, off by default;
 - Lakekeeper, its OpenFGA and their database `lakekeeper-db` run on the hub, and exist only while the capability is enabled;
@@ -503,7 +503,7 @@ It requires evidence from the pinned versions' documentation, their upstream imp
    - Prove bucket-policy enforcement against Hetzner Object Storage before any tenant data is enabled there.
    - Cover both directions: the lakehouse key is refused by every other bucket, and other keys are refused by the lakehouse bucket. Cover rotation, revocation and teardown as well.
 
-When the evidence is accepted, the findings' results amend §6, §9 and §11, and the status records the approval.
+Each finding is proven by the validation that ships with the implementation, against initial targets set in the delivery brief. The results amend §6 (the bridge's grant), §9 (the per-spoke limits and hub sizing) and §11, and a finding that misses its target returns this ADR for revision; the target is not relaxed to pass. Finding 5 is proven on the first cloud spoke, before tenant data is enabled there.
 
 ### Phasing
 
