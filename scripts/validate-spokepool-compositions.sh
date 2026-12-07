@@ -26,6 +26,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compositions=(
   "$repo_root/manifests/providers/hybrid/k8s/spokepool-hybrid-composition.yaml"
   "$repo_root/manifests/providers/hetzner/spokepool/spokepool-hetzner-composition.yaml"
+  "$repo_root/manifests/providers/local/spokepool/spokepool-docker-composition.yaml"
 )
 
 TEST_CLAIM="test-spokepool"
@@ -233,6 +234,10 @@ validate_composition() {
   # 4. Dynamic suffixes render to {claim}-<suffix> exactly once.
   local d expected hits
   local -a comp_dynamic_suffixes=("${dynamic_suffixes[@]}")
+  if [[ "$(basename "$file")" == "spokepool-docker-composition.yaml" ]]; then
+    # CAPD runs locally against the Docker socket without cloud API credentials.
+    comp_dynamic_suffixes=("observability-namespace" "argocd-agent-params" "bootstrap-cert" "agent-ca" "cilium-config")
+  fi
   for d in "${comp_dynamic_suffixes[@]}"; do
     expected="$TEST_CLAIM-$d"
     hits="$(echo "$rendered_all" | grep -cx "$expected" || true)"

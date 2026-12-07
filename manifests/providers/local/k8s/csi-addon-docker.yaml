@@ -1,0 +1,179 @@
+---
+# Local-Path Storage Addon for CAPD (docker) managed clusters (ADR-122).
+# Delivered via ClusterResourceSet so managed clusters expose `local-path`
+# (default) and the `home` placement alias identically to local parity mode.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: csi-addon-docker
+  namespace: platform-capi
+  labels:
+    app.kubernetes.io/name: local-path-provisioner
+    app.kubernetes.io/component: storage
+    app.kubernetes.io/part-of: cluster-bios
+    platform.soloz.io/provider: docker
+type: addons.cluster.x-k8s.io/resource-set
+stringData:
+  storage.yaml: |
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: local-path-provisioner-service-account
+      namespace: kube-system
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: local-path-provisioner-role
+    rules:
+      - apiGroups: [""]
+        resources: ["nodes", "persistentvolumeclaims", "configmaps", "pods", "pods/log"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: [""]
+        resources: ["persistentvolumes"]
+        verbs: ["get", "list", "watch", "create", "delete", "patch"]
+      - apiGroups: [""]
+        resources: ["events"]
+        verbs: ["create", "patch"]
+      - apiGroups: ["storage.k8s.io"]
+        resources: ["storageclasses"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: [""]
+        resources: ["pods"]
+        verbs: ["get", "list", "watch", "create", "delete"]
+      - apiGroups: ["coordination.k8s.io"]
+        resources: ["leases"]
+        verbs: ["get", "watch", "list", "delete", "update", "create"]
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: local-path-provisioner-bind
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: local-path-provisioner-role
+    subjects:
+      - kind: ServiceAccount
+        name: local-path-provisioner-service-account
+        namespace: kube-system
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: local-path-config
+      namespace: kube-system
+    data:
+      config.json: |
+        {
+          "nodePathMap": [
+            {
+              "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES",
+              "paths": ["/var/local-path-provisioner"]
+            }
+          ]
+        }
+      setup: |-
+        #!/bin/sh
+        set -eu
+        mkdir -m 0777 -p "$VOL_DIR"
+      teardown: |-
+        #!/bin/sh
+        set -eu
+        rm -rf "$VOL_DIR"
+      helperPod.yaml: |
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: helper-pod
+        spec:
+          priorityClassName: system-node-critical
+          tolerations:
+            - key: node.kubernetes.io/disk-pressure
+              operator: Exists
+              effect: NoSchedule
+          containers:
+            - name: helper-pod
+              image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+              imagePullPolicy: IfNotPresent
+          restartPolicy: Never
+    ---
+    apiVersion: apps/v1
+    kind: DaemonSet
+    metadata:
+      name: local-path-provisioner
+      namespace: kube-system
+      labels:
+        app: local-path-provisioner
+    spec:
+      selector:
+        matchLabels:
+          app: local-path-provisioner
+      template:
+        metadata:
+          labels:
+            app: local-path-provisioner
+        spec:
+          serviceAccountName: local-path-provisioner-service-account
+          priorityClassName: system-node-critical
+          tolerations:
+            - operator: Exists
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: workload-location
+                        operator: In
+                        values: ["on-prem"]
+          containers:
+            - name: local-path-provisioner
+              image: rancher/local-path-provisioner:v0.0.37
+              imagePullPolicy: IfNotPresent
+              command:
+                - local-path-provisioner
+                - --debug
+                - start
+                - --config
+                - /etc/config/config.json
+              volumeMounts:
+                - name: config-volume
+                  mountPath: /etc/config/
+                - name: data
+                  mountPath: /var/local-path-provisioner
+              env:
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: POD_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+          volumes:
+            - name: config-volume
+              configMap:
+                name: local-path-config
+            - name: data
+              hostPath:
+                path: /var/local-path-provisioner
+                type: DirectoryOrCreate
+    ---
+    apiVersion: storage.k8s.io/v1
+    kind: StorageClass
+    metadata:
+      name: local-path
+      annotations:
+        storageclass.kubernetes.io/is-default-class: "true"
+    provisioner: rancher.io/local-path
+    volumeBindingMode: WaitForFirstConsumer
+    reclaimPolicy: Delete
+    ---
+    apiVersion: storage.k8s.io/v1
+    kind: StorageClass
+    metadata:
+      name: home
+    provisioner: rancher.io/local-path
+    volumeBindingMode: WaitForFirstConsumer
+    reclaimPolicy: Delete

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/capi"
+	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/state"
 )
 
@@ -33,8 +34,8 @@ func (o *Orchestrator) recordInfrastructureName(ctx context.Context, stateMgr *s
 	if bs.Metadata[state.MetadataInfrastructureName] != "" {
 		return nil
 	}
-	if o.Provider != nil && !hasInfraProvider(o.Provider.CAPIProviders()) {
-		return nil // no CAPI infrastructure installed (e.g. local parity core-only CAPI)
+	if o.Provider != nil && (o.Provider.Name() == constants.ProviderLocal || !hasInfraProvider(o.Provider.CAPIProviders())) {
+		return nil // kind hub itself has no CAPI Infrastructure cluster (CAPD manages spoke clusters only)
 	}
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

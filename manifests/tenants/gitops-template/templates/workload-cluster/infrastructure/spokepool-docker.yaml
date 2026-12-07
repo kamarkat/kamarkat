@@ -1,0 +1,23 @@
+---
+# The workload cluster this claim provisions, on the CAPD (docker) provider.
+# Hydrated into registry/clusters/<name>/infrastructure/spokepool.yaml by
+# `kakt tenant add-cluster` on a local parity box (ADR-122).
+apiVersion: nutgraf.in/v1alpha1
+kind: SpokePool
+metadata:
+  name: <CLUSTER_NAME>
+  labels:
+    spoke-type: pool
+    environment: <ENVIRONMENT>
+    provider: <CLOUD_PROVIDER>
+  annotations:
+    control-plane-replicas: "1"
+    home-workers: '[]'
+    home-worker-ttl: "24h"
+spec:
+  provider: <CLOUD_PROVIDER>
+  region: <CLOUD_REGION>
+  nodePool:
+    count: <WORKER_COUNT>
+    instanceType: docker
+  maxTenantCapacity: 20

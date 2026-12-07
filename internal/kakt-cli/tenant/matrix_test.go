@@ -85,6 +85,17 @@ func TestSupportedCombinationJudgesTheProviderAndNotTheName(t *testing.T) {
 	if err := supportedCombination("prod", "hetzner", "hybrid"); err != nil {
 		t.Errorf("a cloud cluster on a hybrid box was refused, and cloud burst is the point: %v", err)
 	}
+
+	// docker belongs to a local box only, and local boxes run docker spokes only.
+	if err := supportedCombination("dev", "docker", "local"); err != nil {
+		t.Errorf("docker on a local box was refused: %v", err)
+	}
+	if err := supportedCombination("dev", "docker", "hetzner"); err == nil {
+		t.Error("a docker cluster was accepted on a hetzner box")
+	}
+	if err := supportedCombination("dev", "hetzner", "local"); err == nil {
+		t.Error("a hetzner cluster was accepted on a local box")
+	}
 }
 
 func contains(haystack []string, needle string) bool {

@@ -37,7 +37,8 @@ spec:
             'apiVersion': dyn('v1'),
             'kind': dyn('ConfigMap'),
             'metadata': dyn({'name': '{{ $cmName }}'}),
-            'data': dyn(variables.sourceConfigMap.data)
+            'data': dyn(variables.sourceConfigMap.?data.orValue({})),
+            'binaryData': dyn(variables.sourceConfigMap.?binaryData.orValue({}))
           }
         ])
 ---

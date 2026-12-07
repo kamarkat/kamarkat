@@ -7,7 +7,11 @@ kind: Kustomization
 # pinned API server endpoint), local-path default StorageClass + home alias, and
 # the gVisor sandboxed RuntimeClass + Cilium socket-LB bypass.
 resources:
+  - base
   - k8s/cilium-config-base.yaml
+  - k8s/cilium-config-base-docker.yaml
+  - k8s/csi-addon-docker.yaml
   - k8s/storage-local-path.yaml
   - ../../spoke/spoke-catalog/infra/sandbox-runtime
   - k8s/sandbox-runtime-cilium.yaml
+  - spokepool

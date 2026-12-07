@@ -274,6 +274,9 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if err := EnsureSeaweedFS(ctx, st.KubeconfigPath, st.S3AccessKey, st.S3SecretKey, st.Ports.SeaweedS3NodePort); err != nil {
 		return nil, err
 	}
+	if err := ReconcileLocalSpokeBridgeCRS(ctx, st.KubeconfigPath, st.Name, st.ClusterName, st.Ports.SeaweedS3NodePort); err != nil {
+		return nil, err
+	}
 
 	env := BuildInstanceEnv(st)
 

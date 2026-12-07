@@ -463,7 +463,7 @@ validate_placement_class() {
 import glob, os, subprocess, sys, yaml
 
 # The location a provider's workers live in, and the only class they can bind.
-EXPECTED = {"hybrid": ("on-prem", "local-path"), "hetzner": ("hetzner", "hcloud-volumes")}
+EXPECTED = {"hybrid": ("on-prem", "local-path"), "hetzner": ("hetzner", "hcloud-volumes"), "docker": ("on-prem", "local-path")}
 
 # Hub provider overlays AND spoke-catalog environment overlays. The spoke tree was
 # missing here, and that is the whole reason this check passed while every hybrid

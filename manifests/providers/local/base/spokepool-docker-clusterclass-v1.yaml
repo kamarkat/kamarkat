@@ -1,0 +1,164 @@
+# CAPD (docker) ClusterClass for local parity managed clusters (ADR-122).
+#
+# Mirrors manifests/providers/hetzner/base/spokepool-clusterclass-v1.yaml with
+# DockerClusterTemplate/DockerMachineTemplate and the kubelet/kube-proxy settings
+# required by kindest/node containers + Cilium kube-proxy-replacement.
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: ClusterClass
+metadata:
+  name: spokepool-docker-v1
+  namespace: platform-capi
+spec:
+  controlPlane:
+    metadata: {}
+    ref:
+      apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+      kind: KubeadmControlPlaneTemplate
+      name: spokepool-docker-control-plane
+      namespace: platform-capi
+    machineInfrastructure:
+      ref:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: DockerMachineTemplate
+        name: spokepool-docker-control-plane-machine
+        namespace: platform-capi
+  infrastructure:
+    ref:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+      kind: DockerClusterTemplate
+      name: spokepool-docker-cluster
+      namespace: platform-capi
+  workers:
+    machineDeployments:
+    - class: default-worker
+      template:
+        metadata: {}
+        bootstrap:
+          ref:
+            apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+            kind: KubeadmConfigTemplate
+            name: spokepool-docker-worker-bootstrap
+            namespace: platform-capi
+        infrastructure:
+          ref:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+            kind: DockerMachineTemplate
+            name: spokepool-docker-worker-machine
+            namespace: platform-capi
+  patches:
+  - name: secretEncryptionConfig
+    definitions:
+    - selector:
+        apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+        kind: KubeadmControlPlaneTemplate
+        matchResources:
+          controlPlane: true
+      jsonPatches:
+      - op: add
+        path: /spec/template/spec/kubeadmConfigSpec/files/-
+        valueFrom:
+          template: |
+            {
+              "path": "/etc/kubernetes/enc/enc.yaml",
+              "owner": "root",
+              "permissions": "0600",
+              "contentFrom": {
+                "secret": {
+                  "name": "{{ .builtin.cluster.name }}-encryption-config",
+                  "key": "enc.yaml"
+                }
+              }
+            }
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: KubeadmControlPlaneTemplate
+metadata:
+  name: spokepool-docker-control-plane
+  namespace: platform-capi
+spec:
+  template:
+    spec:
+      kubeadmConfigSpec:
+        clusterConfiguration:
+          networking:
+            podSubnet: 10.244.0.0/16
+            serviceSubnet: 10.96.0.0/12
+          apiServer:
+            certSANs:
+              - localhost
+              - 127.0.0.1
+              - 0.0.0.0
+              - host.docker.internal
+            extraArgs:
+              encryption-provider-config: /etc/kubernetes/enc/enc.yaml
+              service-account-max-token-expiration: 1h
+              service-account-extend-token-expiration: "false"
+            extraVolumes:
+              - name: secret-encryption-config
+                hostPath: /etc/kubernetes/enc
+                mountPath: /etc/kubernetes/enc
+                readOnly: true
+                pathType: DirectoryOrCreate
+          controllerManager:
+            extraArgs:
+              allocate-node-cidrs: "true"
+        initConfiguration:
+          nodeRegistration:
+            kubeletExtraArgs:
+              eviction-hard: "nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%"
+        joinConfiguration:
+          nodeRegistration:
+            kubeletExtraArgs:
+              eviction-hard: "nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%"
+        files:
+        - path: /etc/kamarkat/capd-node-marker
+          owner: root
+          permissions: "0644"
+          content: "capd-control-plane\n"
+        postKubeadmCommands:
+        - 'kubectl --kubeconfig=/etc/kubernetes/admin.conf delete daemonset -n kube-system kube-proxy || true'
+        - 'kubectl --kubeconfig=/etc/kubernetes/admin.conf delete configmap -n kube-system kube-proxy || true'
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: DockerMachineTemplate
+metadata:
+  name: spokepool-docker-control-plane-machine
+  namespace: platform-capi
+spec:
+  template:
+    spec:
+      customImage: "kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: DockerMachineTemplate
+metadata:
+  name: spokepool-docker-worker-machine
+  namespace: platform-capi
+spec:
+  template:
+    spec:
+      customImage: "kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: spokepool-docker-worker-bootstrap
+  namespace: platform-capi
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            eviction-hard: "nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%"
+            node-labels: "workload-location=on-prem,sandbox.kamarkat.io/runtime=sandboxed"
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: DockerClusterTemplate
+metadata:
+  name: spokepool-docker-cluster
+  namespace: platform-capi
+spec:
+  template:
+    spec: {}

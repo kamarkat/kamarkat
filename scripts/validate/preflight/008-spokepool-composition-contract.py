@@ -237,9 +237,14 @@ def main():
     xr_api_version = f"{xrd['spec']['group']}/{version['name']}"
     xr_kind = xrd["spec"]["names"]["kind"]
 
+    # Map workload-cluster provider -> manifests/providers/<cell> directory when
+    # the box provider differs from the workload provider (`docker` lives under
+    # manifests/providers/local alongside the local parity box cell).
+    CELL_FOR_WORKLOAD = {"docker": "local"}
+
     cells = {}
-    for provider in sorted(set(registry) | {p.name for p in Path(PROVIDER_CELL).iterdir() if p.is_dir()}):
-        cell = Path(PROVIDER_CELL) / provider
+    for provider in sorted(set(registry) | set(CELL_FOR_WORKLOAD.values()) | {p.name for p in Path(PROVIDER_CELL).iterdir() if p.is_dir()}):
+        cell = Path(PROVIDER_CELL) / CELL_FOR_WORKLOAD.get(provider, provider)
         if not cell.is_dir():
             continue
         docs = render(cell)
@@ -252,13 +257,15 @@ def main():
     for provider, composition in sorted(registry.items()):
         home = cells.get(provider)
         if home is None:
+            cell_dir = CELL_FOR_WORKLOAD.get(provider, provider)
             bad(f"the registry maps provider {provider!r} to {composition!r} and there "
-                f"is no {PROVIDER_CELL}/{provider} cell to deliver it")
+                f"is no {PROVIDER_CELL}/{cell_dir} cell to deliver it")
             continue
         comp = home.get(composition)
         if comp is None:
+            cell_dir = CELL_FOR_WORKLOAD.get(provider, provider)
             bad(f"the registry maps provider {provider!r} to composition "
-                f"{composition!r}, which {PROVIDER_CELL}/{provider} does not deliver. "
+                f"{composition!r}, which {PROVIDER_CELL}/{cell_dir} does not deliver. "
                 f"hub-operator would inject a reference to a composition the box does "
                 f"not carry and the cluster would never be built")
             continue
@@ -327,12 +334,30 @@ def main():
             f"so premises-bound providers cannot be checked")
         return
 
-    for box in sorted(supported):
+    # local boxes run CAPD (docker) workload clusters exclusively; cloud/hybrid
+    # boxes refuse docker because they lack the host Docker engine bridge.
+    allowed_workloads_for_box = {
+        "hetzner": {"hetzner"},
+        "hybrid": {"hetzner", "hybrid"},
+        "local": {"docker"},
+    }
+    local_restricted = (
+        "boxProvider == constants.ProviderLocal && provider != constants.ProviderDocker"
+        in rule_src
+        and "provider == constants.ProviderDocker && boxProvider != constants.ProviderLocal"
+        in rule_src
+    )
+    if not local_restricted:
+        bad(f"{RULE_SOURCE} must restrict docker to local boxes and local boxes to docker workloads")
+
+    for box in sorted(allowed_workloads_for_box):
         if box not in cells:
             continue
         for workload in sorted(supported):
-            if premises_bound and workload in premises_bound and workload != box:
-                continue  # add-cluster refuses it: the box has no premises
+            if workload not in allowed_workloads_for_box[box]:
+                if box != "local" and workload not in premises_bound:
+                    bad(f"developmentOnlyProviders in {RULE_SOURCE} must restrict {workload!r} from {box!r} boxes")
+                continue
             composition = registry.get(workload)
             if composition and composition not in cells[box]:
                 bad(f"a {box} box may declare a {workload} workload cluster and does "

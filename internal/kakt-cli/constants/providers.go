@@ -6,4 +6,5 @@ const (
 	ProviderHetzner = "hetzner"
 	ProviderHybrid  = "hybrid"
 	ProviderLocal   = "local"
+	ProviderDocker  = "docker"
 )

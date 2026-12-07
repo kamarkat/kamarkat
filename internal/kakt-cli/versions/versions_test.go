@@ -66,6 +66,11 @@ func TestProviderManifestVersionParity(t *testing.T) {
 			manifest: "core/capi-operator/providers/infrastructure-provider-hetzner.yaml",
 			constant: HetznerInfraProviderVersion,
 		},
+		{
+			name:     "Docker Infrastructure Provider (CAPD)",
+			manifest: "core/capi-operator/providers/infrastructure-provider-docker.yaml",
+			constant: DockerInfraProviderVersion,
+		},
 	}
 
 	for _, tc := range cases {
@@ -99,6 +104,7 @@ func TestProviderVersionsAreWellFormed(t *testing.T) {
 		"KubeadmBootstrapProviderVersion":    KubeadmBootstrapProviderVersion,
 		"KubeadmControlPlaneProviderVersion": KubeadmControlPlaneProviderVersion,
 		"HetznerInfraProviderVersion":        HetznerInfraProviderVersion,
+		"DockerInfraProviderVersion":         DockerInfraProviderVersion,
 		"CertManagerVersion":                 CertManagerVersion,
 	} {
 		if !semver.MatchString(got) {

@@ -337,7 +337,11 @@ def main() -> int:
     # kind/name -> the Helm expression the object is gated on, if any.
     guards = {}
     conflicts = []
+    chart_prov = os.path.basename(chart).rsplit("-", 1)[-1]
     for spec in wanted:
+        only_providers = spec.get("onlyProviders")
+        if only_providers and chart_prov not in only_providers:
+            continue
         key = (spec["kind"], spec["name"])
         doc = index.get(key)
         if doc is None:

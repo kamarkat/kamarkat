@@ -161,6 +161,7 @@ dns:
   provider: hetzner
   ownerId: ""
   internalGatewayHost: ""
+  spokeInternalGatewayHost: ""
   externalDnsEnabled: true
 
 ingress:
@@ -465,3 +466,4 @@ burstSpokePool: ""
 supportedProviders:
   - hetzner
   - hybrid
+  - docker

@@ -372,7 +372,7 @@ func setEnvFor(key, value string) (func(), error) {
 // on a provider the platform ships a topology for -- and hybrid only where the
 // box itself is hybrid, because a cloud box declaring a hybrid cluster has no
 // premises to run it on.
-var supportedProviders = []string{constants.ProviderHetzner, constants.ProviderHybrid}
+var supportedProviders = []string{constants.ProviderHetzner, constants.ProviderHybrid, constants.ProviderDocker}
 
 // boxProviders lists every provider accepted at box initialization / management bootstrap.
 var boxProviders = []string{constants.ProviderHetzner, constants.ProviderHybrid, constants.ProviderLocal}
@@ -387,8 +387,8 @@ func IsSupportedBoxProvider(provider string) bool {
 	return false
 }
 
-// developmentOnlyProviders may be declared only by a box of the same provider.
-var developmentOnlyProviders = map[string]bool{constants.ProviderHybrid: true, constants.ProviderLocal: true}
+// developmentOnlyProviders may be declared only by a box whose provider supplies their premises.
+var developmentOnlyProviders = map[string]bool{constants.ProviderHybrid: true, constants.ProviderLocal: true, constants.ProviderDocker: true}
 
 // environmentName is the label an environment may be. It becomes a directory in
 // the tenant's repository, a Kubernetes label value the ApplicationSets select
@@ -428,11 +428,24 @@ func supportedCombination(environment, provider, boxProvider string) error {
 			provider, strings.Join(supportedProviders, ", "))
 	}
 
+	if provider == constants.ProviderDocker && boxProvider != constants.ProviderLocal {
+		return fmt.Errorf("a %s cluster cannot be declared on a %s box.\n\n"+
+			"CAPD (docker) runs managed clusters as containers against the local provider's Docker engine.\n\n"+
+			"Declare it as %s, or declare it on a local box.",
+			provider, boxProvider, boxProvider)
+	}
+	if boxProvider == constants.ProviderLocal && provider != constants.ProviderDocker {
+		return fmt.Errorf("a %s cluster cannot be declared on a local box.\n\n"+
+			"Local parity boxes run managed clusters on CAPD (docker) only.\n\n"+
+			"Pass --provider docker.",
+			provider)
+	}
+
 	// hybrid on a cloud box has nowhere to run. Checked against the BOX's
 	// provider rather than against the environment's name: what makes hybrid
 	// development-only is where its capacity comes from, and a box that is not
 	// hybrid has none of it.
-	if developmentOnlyProviders[provider] && boxProvider != provider {
+	if provider != constants.ProviderDocker && developmentOnlyProviders[provider] && boxProvider != provider {
 		return fmt.Errorf("a %s cluster cannot be declared on a %s box.\n\n"+
 			"%s capacity is the hardware on your own premises -- nodes that join over your\n"+
 			"tailnet, with their own placement rules and node-local storage. This box is %s,\n"+
@@ -586,9 +599,10 @@ func (s Spec) clusterTokens() map[string]string {
 	envRevision := s.BundleVersion
 	return map[string]string{
 		"<BUNDLE_VERSION>":        envRevision,
-		"<PUBLIC_TLS_ISSUER>":        s.publicTLSIssuer(),
-		"<INTERNAL_GATEWAY_HOST>":    s.internalGatewayHost(),
-		"<CA_TRUST_CONFIGMAP>":       s.caTrustConfigMap(),
+		"<PUBLIC_TLS_ISSUER>":         s.publicTLSIssuer(),
+		"<INTERNAL_GATEWAY_HOST>":     s.internalGatewayHost(),
+		"<SPOKE_INTERNAL_GATEWAY_HOST>": s.spokeInternalGatewayHost(),
+		"<CA_TRUST_CONFIGMAP>":        s.caTrustConfigMap(),
 		"<PLACEMENT_CLASS>":          s.placementClass(),
 		"<EXTERNAL_DNS_ENABLED>":     s.externalDnsEnabled(),
 		"<LOCAL_INGRESS>":            s.localIngress(),
@@ -779,6 +793,13 @@ func (s Spec) publicTLSIssuer() string {
 func (s Spec) internalGatewayHost() string {
 	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
 		return constants.HubGatewayServiceHost
+	}
+	return ""
+}
+
+func (s Spec) spokeInternalGatewayHost() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return constants.SpokeHubGatewayServiceHost
 	}
 	return ""
 }

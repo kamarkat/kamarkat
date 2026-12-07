@@ -13,3 +13,4 @@ metadata:
 data:
   hetzner: "spokepool-hetzner"
   hybrid: "spokepool-hybrid"
+  docker: "spokepool-docker"

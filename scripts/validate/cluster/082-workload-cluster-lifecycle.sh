@@ -61,12 +61,22 @@ validate_adr082_workload_cluster_lifecycle() {
     done
     [[ "$sets_missing" -eq 1 ]] && return 0
 
+    local declared="" d
+    if [[ -n "${ZERO_OPS_DIR:-}" ]]; then
+        for d in "$ZERO_OPS_DIR"/registry/clusters/*/infrastructure/spokepool.yaml; do
+            [[ -e "$d" ]] || continue
+            d="${d%/infrastructure/spokepool.yaml}"
+            declared="${declared}${declared:+,}$(basename "$d")"
+        done
+    fi
+
     local out
-    out=$(HUB_KUBECONFIG="$HUB_KUBECONFIG" MGMT="$mgmt" python3 - <<'PYCHECK'
+    out=$(HUB_KUBECONFIG="$HUB_KUBECONFIG" MGMT="$mgmt" DECLARED="$declared" python3 - <<'PYCHECK'
 import json, os, subprocess
 
 KC = ["kubectl", "--kubeconfig", os.environ["HUB_KUBECONFIG"], "-n", "platform-ops"]
 MGMT = os.environ["MGMT"]
+DECLARED = [c for c in os.environ.get("DECLARED", "").split(",") if c]
 FINALIZER = "resources-finalizer.argocd.argoproj.io"
 OWNER = {"infrastructure": MGMT + "-workload-clusters", "generated": MGMT + "-workload-generated"}
 
@@ -76,6 +86,13 @@ if r.returncode != 0:
     raise SystemExit
 
 apps = json.loads(r.stdout).get("items", [])
+by_name = {a["metadata"]["name"]: a for a in apps}
+for cluster in DECLARED:
+    for kind in ("infrastructure", "generated"):
+        app_name = f"{cluster}-{kind}"
+        if app_name not in by_name:
+            print(f"FAIL {cluster} has a spokepool.yaml claim in the repo, but generated Application {app_name} is missing in platform-ops")
+
 seen = 0
 for app in apps:
     meta = app["metadata"]

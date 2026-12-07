@@ -53,11 +53,11 @@ validate_managed_cluster_registered() {
         # The generator selects on this label. A Secret without it is invisible
         # to the generator, which is the same outcome as no Secret at all, so the
         # label is part of what is asserted rather than a detail of it.
-        secret=$(kc get secrets -n platform-argocd \
+        secret=$(kc get secrets -n platform-ops \
             -l "argocd.argoproj.io/secret-type=cluster,spoke-type=pool" \
             -o jsonpath="{.items[?(@.metadata.name==\"$pool\")].metadata.name}" 2>/dev/null)
         if [[ -z "$secret" ]]; then
-            hard_fail "$pool is provisioned and NOT REGISTERED: no ArgoCD cluster Secret labelled spoke-type=pool exists for it in platform-argocd, so the platform's generator selects it for nothing and no Application will ever be created for this cluster"
+            hard_fail "$pool is provisioned and NOT REGISTERED: no ArgoCD cluster Secret labelled spoke-type=pool exists for it in platform-ops, so the platform's generator selects it for nothing and no Application will ever be created for this cluster"
             continue
         fi
         pass "$pool is registered, so the platform's generator can target it"

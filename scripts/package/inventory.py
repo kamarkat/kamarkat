@@ -87,6 +87,7 @@ VERSIONS_GO = "internal/kakt-cli/versions/versions.go"
 TOPOLOGY_COMPOSITIONS = (
     "manifests/providers/hetzner/spokepool/spokepool-hetzner-composition.yaml",
     "manifests/providers/hybrid/k8s/spokepool-hybrid-composition.yaml",
+    "manifests/providers/local/spokepool/spokepool-docker-composition.yaml",
 )
 
 # What the CLI applies to the hetzner management cluster itself, outside GitOps
@@ -111,6 +112,7 @@ CAPI_PROVIDERS = [
     ("bootstrap-provider-kubeadm.yaml", "kubernetes-sigs/cluster-api", "bootstrap-components.yaml"),
     ("controlplane-provider-kubeadm.yaml", "kubernetes-sigs/cluster-api", "control-plane-components.yaml"),
     ("infrastructure-provider-hetzner.yaml", "syself/cluster-api-provider-hetzner", "infrastructure-components.yaml"),
+    ("infrastructure-provider-docker.yaml", "kubernetes-sigs/cluster-api", "infrastructure-components-development.yaml"),
 ]
 CAPI_PROVIDER_DIR = "internal/assets/manifests/core/capi-operator/providers"
 

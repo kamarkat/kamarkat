@@ -40,7 +40,7 @@
     - path: [spec, backup, barmanObjectStore, destinationPath]
       value: 's3://{{ .Values.global.boxId }}/spokes/{{ .Values.spokeName }}/'
     - path: [spec, backup, barmanObjectStore, endpointURL]
-      value: 'https://{{ .Values.global.region }}.your-objectstorage.com'
+      value: '{{ if eq .Values.global.region "local" }}http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333{{ else }}https://{{ .Values.global.region }}.your-objectstorage.com{{ end }}'
     # The SAME prefix on the RECOVERY source, and it is a SECOND, independent
     # copy of the object-store configuration: externalClusters inherits nothing
     # from spec.backup above. Templating only the backup path leaves recovery
@@ -63,7 +63,21 @@
     - path: [spec, externalClusters, 0, barmanObjectStore, destinationPath]
       value: 's3://{{ .Values.global.boxId }}/spokes/{{ .Values.spokeName }}/'
     - path: [spec, externalClusters, 0, barmanObjectStore, endpointURL]
-      value: 'https://{{ .Values.global.region }}.your-objectstorage.com'
+      value: '{{ if eq .Values.global.region "local" }}http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333{{ else }}https://{{ .Values.global.region }}.your-objectstorage.com{{ end }}'
+
+- kind: ConfigMap
+  name: coredns
+  fields:
+    - path: [data, Corefile]
+      replace:
+        from: "# PLACEHOLDER_INTERNAL_GATEWAY_REWRITE"
+        with: '{{ $gw := dig "dns" "spokeInternalGatewayHost" "" .Values.global -}}{{- if $gw }}rewrite stop name regex ^(.*)\.{{ replace "." "\\." .Values.global.hubDomain }}\.?$ {{ $gw }} answer auto{{- else }}# external-dns resolves public ingress{{- end }}'
+
+- kind: GeneratingPolicy
+  name: spoke-replicate-public-tls-trust
+  when: 'dig "tls" "caTrustConfigMap" "" .Values.global'
+  fields:
+    - replaceAll: {from: PLACEHOLDER_CA_TRUST_CONFIGMAP, with: '{{ dig "tls" "caTrustConfigMap" "" .Values.global }}'}
 
 - kind: ExternalSecret
   name: s3-credentials
@@ -110,16 +124,17 @@
       value: '{{ if .Values.global.previewDomain }}1{{ else }}0{{ end }}'
 
     - path: [spec, template, spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
 
 - kind: Deployment
   name: ephemeral-job-operator
   fields:
     - path: [spec, template, spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
 
 - kind: Deployment
   name: external-dns
+  when: 'ne (index (dig "dns" dict .Values.global) "externalDnsEnabled" | toString) "false"'
   # WS3 blast radius and record ownership. --domain-filter scopes which zone a
   # spoke may write, so a dev spoke can never touch prod records; --txt-owner-id
   # keys the TXT registry, and two spokes sharing an owner id fight over records.
@@ -200,6 +215,7 @@
 
 - kind: ExternalSecret
   name: hetzner-dns-credentials
+  when: 'ne (index (dig "dns" dict .Values.global) "externalDnsEnabled" | toString) "false"'
   # THIS CLUSTER'S COPY, not the project root (ADR-031). It read `hcloud-token`
   # at the root, which resolved while the spoke identity could read the whole
   # shared project. A viewer of its own project reads what hub-operator
@@ -213,6 +229,8 @@
 
 - kind: ExternalSecret
   name: hetzner-dns-cert-manager
+  onlyProviders: [hetzner, hybrid]
+  when: 'ne (index (dig "dns" dict .Values.global) "externalDnsEnabled" | toString) "false"'
   # THE SECOND READER OF THE SAME CREDENTIAL, and the one that blocks public TLS.
   #
   # cert-manager's DNS-01 solver reads Secret cert-manager/hetzner-dns, which this
@@ -229,6 +247,7 @@
 
 - kind: ClusterIssuer
   name: letsencrypt-prod
+  when: 'ne (index (dig "dns" dict .Values.global) "externalDnsEnabled" | toString) "false"'
   # Set rather than substituted: the zone list named all three of the
   # platform's environments, and a box has exactly one.
   fields:
@@ -245,6 +264,7 @@
 
 - kind: ClusterIssuer
   name: letsencrypt-staging
+  when: 'ne (index (dig "dns" dict .Values.global) "externalDnsEnabled" | toString) "false"'
   # The staging issuer alongside the production one. Declared separately rather
   # than by kind: an unlisted object is left verbatim, so a second issuer that
   # nobody named kept the platform's account and zones while its sibling was
@@ -296,12 +316,12 @@
   name: grafana-alloy-cluster
   fields:
     - path: [spec, template, spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, replicas]
       type: int
       value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
     - path: [spec, volumeClaimTemplates, 0, spec, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}local-path{{ else }}hcloud-volumes{{ end }}'
     - path: [spec, template, spec, containers, 0, env, 0, value]
       value: '{{ .Values.spokeName }}'
     - path: [spec, template, spec, containers, 0, env, 1, value]
@@ -314,9 +334,9 @@
   name: platform-a
   fields:
     - path: [spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, storage, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}local-path{{ else }}hcloud-volumes{{ end }}'
     - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
       value: '{{ if eq .Values.global.environmentSlug "dev" }}ScheduleAnyway{{ else }}DoNotSchedule{{ end }}'
 
@@ -324,9 +344,9 @@
   name: platform-b
   fields:
     - path: [spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, storage, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}local-path{{ else }}hcloud-volumes{{ end }}'
     - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
       value: '{{ if eq .Values.global.environmentSlug "dev" }}ScheduleAnyway{{ else }}DoNotSchedule{{ end }}'
 
@@ -425,6 +445,16 @@
       type: int
       value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
 
+# ADR-078 add.12 §4: the application route, on the same replica ladder.
+- kind: VMAuth
+  name: application
+  fields:
+    - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
+      value: '{{ if eq .Values.global.environmentSlug "dev" }}ScheduleAnyway{{ else }}DoNotSchedule{{ end }}'
+    - path: [spec, replicaCount]
+      type: int
+      value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
+
 - kind: VMAlert
   name: platform
   fields:
@@ -479,6 +509,18 @@
       replace:
         from: PLACEHOLDER_LOGS_BUCKET
         with: '{{ .Values.spokeName }}-logs'
+    - path: [data, config.yaml]
+      replace:
+        from: 'https://PLACEHOLDER_REGION.your-objectstorage.com'
+        with: '{{ if eq .Values.global.region "local" }}http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333{{ else }}https://{{ .Values.global.region }}.your-objectstorage.com{{ end }}'
+    - path: [data, config.yaml]
+      replace:
+        from: 'insecure: false'
+        with: '{{ if eq .Values.global.region "local" }}insecure: true{{ else }}insecure: false{{ end }}'
+    - path: [data, config.yaml]
+      replace:
+        from: 's3forcepathstyle: false'
+        with: '{{ if eq .Values.global.region "local" }}s3forcepathstyle: true{{ else }}s3forcepathstyle: false{{ end }}'
     # The box's region: hub-operator creates every cluster's log bucket there.
     - path: [data, config.yaml]
       replace:
@@ -493,12 +535,12 @@
   name: loki
   fields:
     - path: [spec, template, spec, nodeSelector, workload-location]
-      value: '{{ if eq .Values.global.provider "hybrid" }}on-prem{{ else }}hetzner{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}on-prem{{ else }}hetzner{{ end }}'
     - path: [spec, replicas]
       type: int
       value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
     - path: [spec, volumeClaimTemplates, 0, spec, storageClassName]
-      value: '{{ if eq .Values.global.provider "hybrid" }}local-path{{ else }}hcloud-volumes{{ end }}'
+      value: '{{ if or (eq .Values.global.provider "hybrid") (eq .Values.global.provider "docker") }}local-path{{ else }}hcloud-volumes{{ end }}'
 
 - kind: ExternalSecret
   name: loki-object-storage

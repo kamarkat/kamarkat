@@ -1,0 +1,42 @@
+# Replicate a box-supplied public TLS trust ConfigMap (both PEM ca-certificates.crt
+# and pure-Go Java JKS cacerts) from cert-manager into platform and tenant
+# namespaces on boxes declaring global.tls.caTrustConfigMap (ADR-122).
+# Gated on global.tls.caTrustConfigMap in spoke-catalog/templated-fields.yaml;
+# inert and absent on cloud boxes where public roots suffice.
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: spoke-replicate-public-tls-trust
+  annotations:
+    policies.kyverno.io/title: Replicate spoke public TLS trust ConfigMap
+    policies.kyverno.io/subject: Namespace
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  evaluation:
+    generateExisting:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: tls-consumer-namespace
+      expression: >-
+        object.metadata.name in ['platform-ops', 'platform-observability'] ||
+        (has(object.metadata.labels) && 'tenant-id' in object.metadata.labels)
+  variables:
+    - name: sourceConfigMap
+      expression: "resource.Get('v1', 'configmaps', 'cert-manager', 'PLACEHOLDER_CA_TRUST_CONFIGMAP')"
+  generate:
+    - expression: >-
+        generator.Apply(object.metadata.name, [
+          {
+            'apiVersion': dyn('v1'),
+            'kind': dyn('ConfigMap'),
+            'metadata': dyn({'name': 'PLACEHOLDER_CA_TRUST_CONFIGMAP'}),
+            'data': dyn(variables.sourceConfigMap.?data.orValue({})),
+            'binaryData': dyn(variables.sourceConfigMap.?binaryData.orValue({}))
+          }
+        ])

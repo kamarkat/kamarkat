@@ -59,6 +59,11 @@ const HubGatewayName = "hub-gateway"
 // the Gateway's namespace.
 const HubGatewayServiceHost = "cilium-gateway-" + HubGatewayName + "." + NamespaceOps + ".svc.cluster.local"
 
+// SpokeHubGatewayServiceHost is the Service DNS name on CAPD managed clusters
+// (delivered into platform-local-infra via ClusterResourceSet) that bridges
+// `*.hubDomain` traffic to the hub Gateway's container IP on the kind network.
+const SpokeHubGatewayServiceHost = "kakt-local-hub-gateway.platform-local-infra.svc.cluster.local"
+
 // PublicTLSTrustConfigMap is the ConfigMap holding the combined public root CAs
 // plus a box-local CA certificate when a box injects a custom trust bundle.
 const PublicTLSTrustConfigMap = "public-tls-trust"

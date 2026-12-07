@@ -245,14 +245,14 @@ func (p *LocalProvider) applyLocalStorageAndRuntime(ctx context.Context, kubecon
 	return nil
 }
 
-// CAPIProviders returns the core CAPI, kubeadm bootstrap, and kubeadm
-// control-plane providers with the same pinned versions as cloud hubs
-// (no infrastructure provider until Phase 3 adds CAPD).
+// CAPIProviders returns the core CAPI, kubeadm bootstrap, kubeadm control-plane,
+// and CAPD docker infrastructure providers at Kamarkat's pinned versions.
 func (p *LocalProvider) CAPIProviders() []capi.CAPIProvider {
 	return []capi.CAPIProvider{
 		{Kind: "CoreProvider", Name: "cluster-api", Version: versions.CAPIVersion, Manifest: "core/capi-operator/providers/core-provider.yaml"},
 		{Kind: "BootstrapProvider", Name: "kubeadm", Version: versions.KubeadmBootstrapProviderVersion, Manifest: "core/capi-operator/providers/bootstrap-provider-kubeadm.yaml"},
 		{Kind: "ControlPlaneProvider", Name: "kubeadm", Version: versions.KubeadmControlPlaneProviderVersion, Manifest: "core/capi-operator/providers/controlplane-provider-kubeadm.yaml"},
+		{Kind: "InfrastructureProvider", Name: constants.ProviderDocker, Version: versions.DockerInfraProviderVersion, Manifest: "core/capi-operator/providers/infrastructure-provider-docker.yaml"},
 	}
 }
 
@@ -413,7 +413,7 @@ data:
 	return nil
 }
 
-func (p *LocalProvider) OperatorWebhookPatterns() []string { return nil }
+func (p *LocalProvider) OperatorWebhookPatterns() []string { return []string{"capd"} }
 
 func applyManifestServerSide(ctx context.Context, kubeconfig, manifest string) error {
 	cmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig,

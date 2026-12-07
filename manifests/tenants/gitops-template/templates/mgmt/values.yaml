@@ -244,6 +244,7 @@ dns:
   provider: hetzner
   ownerId: "<BOX_ID>"
   internalGatewayHost: "<INTERNAL_GATEWAY_HOST>"
+  spokeInternalGatewayHost: "<SPOKE_INTERNAL_GATEWAY_HOST>"
   externalDnsEnabled: <EXTERNAL_DNS_ENABLED>
 
 ingress:

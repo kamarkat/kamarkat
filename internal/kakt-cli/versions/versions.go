@@ -39,6 +39,7 @@ const (
 
 	// Infrastructure Providers
 	HetznerInfraProviderVersion = "v1.1.12"
+	DockerInfraProviderVersion  = "v1.13.7"
 
 	// Binaries the CLI downloads are NOT declared here.
 	//

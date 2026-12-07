@@ -71,6 +71,7 @@ readonly TAKE_ALONG_PREFIX="take-along-label.capi-to-argocd"
 compositions=(
   "$repo_root/manifests/providers/hetzner/spokepool/spokepool-hetzner-composition.yaml"
   "$repo_root/manifests/providers/hybrid/k8s/spokepool-hybrid-composition.yaml"
+  "$repo_root/manifests/providers/local/spokepool/spokepool-docker-composition.yaml"
 )
 
 appset_dir="$repo_root/manifests/argocd/environment-manager/templates"

@@ -124,6 +124,8 @@ func RenderKindConfig(p ClusterConfigParams) (string, error) {
 	b.WriteString("    containerPath: /var/local-path-provisioner\n")
 	fmt.Fprintf(&b, "  - hostPath: %s\n", p.EscrowHostDir)
 	fmt.Fprintf(&b, "    containerPath: %s\n", escrow.NodeEscrowDir)
+	b.WriteString("  - hostPath: /var/run/docker.sock\n")
+	b.WriteString("    containerPath: /var/run/docker.sock\n")
 	b.WriteString("  extraPortMappings:\n")
 	fmt.Fprintf(&b, "  - containerPort: 80\n    hostPort: %d\n    listenAddress: \"127.0.0.1\"\n    protocol: TCP\n", httpPort)
 	fmt.Fprintf(&b, "  - containerPort: 443\n    hostPort: %d\n    listenAddress: \"127.0.0.1\"\n    protocol: TCP\n", httpsPort)

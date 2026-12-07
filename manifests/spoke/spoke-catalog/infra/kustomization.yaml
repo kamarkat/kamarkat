@@ -97,6 +97,7 @@ resources:
   # so a tenant cannot author a route that bypasses it.
   - tenant-gateway.yaml
   - certificates.yaml
+  - public-tls-trust.yaml
   # ADR-077: one Support Agent per cluster, and this is the spoke's own. It
   # reports about this spoke under this spoke's identity; a single hub-side
   # collector reaching into every spoke is the coupling argocd-agent exists to
@@ -125,6 +126,8 @@ resources:
   # declared by each workload chart. Listed after the anchor above because it
   # adds an allowance to the set that file places under enforcement.
   - tenant-dns-egress.yaml
+  # An application's own telemetry paths (ADR-078 add.12 §3, §4).
+  - tenant-telemetry-egress.yaml
   # IPv4-only CoreDNS upstreams (spoke nodes have no working IPv6 default
   # route; AAAA-first resolution broke ESO/ExternalSecrets). See coredns.yaml.
   - coredns.yaml

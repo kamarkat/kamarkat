@@ -52,6 +52,7 @@ rendered=$(sed \
     -e 's|<PUBLIC_TLS_ISSUER>|letsencrypt-prod|g' \
     -e 's|<PREVIEW_DOMAIN>|example-preview.test|g' \
     -e 's|<INTERNAL_GATEWAY_HOST>||g' \
+    -e 's|<SPOKE_INTERNAL_GATEWAY_HOST>||g' \
     -e 's|<CA_TRUST_CONFIGMAP>||g' \
     -e 's|<PLACEMENT_CLASS>||g' \
     -e 's|<EXTERNAL_DNS_ENABLED>|true|g' \

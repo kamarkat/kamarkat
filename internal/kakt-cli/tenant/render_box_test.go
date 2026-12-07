@@ -431,6 +431,9 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	if got := cloudTokens["<INTERNAL_GATEWAY_HOST>"]; got != "" {
 		t.Fatalf("cloud <INTERNAL_GATEWAY_HOST> = %q, want empty", got)
 	}
+	if got := cloudTokens["<SPOKE_INTERNAL_GATEWAY_HOST>"]; got != "" {
+		t.Fatalf("cloud <SPOKE_INTERNAL_GATEWAY_HOST> = %q, want empty", got)
+	}
 	if got := cloudTokens["<CA_TRUST_CONFIGMAP>"]; got != "" {
 		t.Fatalf("cloud <CA_TRUST_CONFIGMAP> = %q, want empty", got)
 	}
@@ -441,6 +444,9 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	localTokens := localSpec.clusterTokens()
 	if got := localTokens["<INTERNAL_GATEWAY_HOST>"]; got != constants.HubGatewayServiceHost {
 		t.Fatalf("local <INTERNAL_GATEWAY_HOST> = %q, want %q", got, constants.HubGatewayServiceHost)
+	}
+	if got := localTokens["<SPOKE_INTERNAL_GATEWAY_HOST>"]; got != constants.SpokeHubGatewayServiceHost {
+		t.Fatalf("local <SPOKE_INTERNAL_GATEWAY_HOST> = %q, want %q", got, constants.SpokeHubGatewayServiceHost)
 	}
 	if got := localTokens["<CA_TRUST_CONFIGMAP>"]; got != constants.PublicTLSTrustConfigMap {
 		t.Fatalf("local <CA_TRUST_CONFIGMAP> = %q, want %q", got, constants.PublicTLSTrustConfigMap)
@@ -455,8 +461,9 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 			Class string `yaml:"class"`
 		} `yaml:"placement"`
 		DNS struct {
-			InternalGatewayHost string `yaml:"internalGatewayHost"`
-			ExternalDNSEnabled  bool   `yaml:"externalDnsEnabled"`
+			InternalGatewayHost      string `yaml:"internalGatewayHost"`
+			SpokeInternalGatewayHost string `yaml:"spokeInternalGatewayHost"`
+			ExternalDNSEnabled       bool   `yaml:"externalDnsEnabled"`
 		} `yaml:"dns"`
 		Ingress struct {
 			Local bool `yaml:"local"`
@@ -482,7 +489,7 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	}
 
 	cmv := parseValues(cloudDir, testMgmt)
-	if cmv.DNS.InternalGatewayHost != "" || cmv.TLS.CATrustConfigMap != "" ||
+	if cmv.DNS.InternalGatewayHost != "" || cmv.DNS.SpokeInternalGatewayHost != "" || cmv.TLS.CATrustConfigMap != "" ||
 		cmv.Placement.Class != "" || !cmv.DNS.ExternalDNSEnabled || cmv.Ingress.Local ||
 		cmv.HubOperator.ConfigPath != "operators/hub-operator/config/default" {
 		t.Fatalf("cloud mgmt values unexpectedly set local fields: %+v", cmv)
@@ -491,6 +498,10 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	if lmv.DNS.InternalGatewayHost != constants.HubGatewayServiceHost {
 		t.Fatalf("local mgmt dns.internalGatewayHost = %q, want %q",
 			lmv.DNS.InternalGatewayHost, constants.HubGatewayServiceHost)
+	}
+	if lmv.DNS.SpokeInternalGatewayHost != constants.SpokeHubGatewayServiceHost {
+		t.Fatalf("local mgmt dns.spokeInternalGatewayHost = %q, want %q",
+			lmv.DNS.SpokeInternalGatewayHost, constants.SpokeHubGatewayServiceHost)
 	}
 	if lmv.TLS.CATrustConfigMap != constants.PublicTLSTrustConfigMap {
 		t.Fatalf("local mgmt tls.caTrustConfigMap = %q, want %q",

@@ -323,13 +323,22 @@ func fillFromBox(cmd *cobra.Command) error {
 
 	set("mgmt-cluster", &workloadCluster.MgmtCluster, box.ManagementCluster)
 	set("tenant", &workloadCluster.TenantID, box.TenantID)
-	set("provider", &workloadCluster.Provider, box.Provider)
+	workloadProvider := box.Provider
+	if workloadProvider == constants.ProviderLocal {
+		workloadProvider = constants.ProviderDocker
+		set("public-tls-issuer", &workloadCluster.PublicTLSIssuer, "mkcert-ca")
+	}
+	set("provider", &workloadCluster.Provider, workloadProvider)
 	set("region", &workloadCluster.Region, box.Region)
 	set("bundle-version", &workloadCluster.BundleVersion, box.BundleVersion)
 	set("bundle-registry", &workloadCluster.BundleRegistry, box.BundleRegistry)
 	set("platform-repo-url", &workloadCluster.PlatformRepoURL, box.PlatformRepoURL)
 	if !cmd.Flags().Changed("gitops-repo-url") && box.GitOrg != "" && box.GitopsRepo != "" {
-		workloadCluster.GitopsRepoURL = fmt.Sprintf("https://github.com/%s/%s", box.GitOrg, box.GitopsRepo)
+		if box.Provider == constants.ProviderLocal {
+			workloadCluster.GitopsRepoURL = fmt.Sprintf("http://kakt-local-gitea.platform-local-infra.svc.cluster.local:3000/%s/%s", box.GitOrg, box.GitopsRepo)
+		} else {
+			workloadCluster.GitopsRepoURL = fmt.Sprintf("https://github.com/%s/%s", box.GitOrg, box.GitopsRepo)
+		}
 		filled["gitops-repo-url"] = workloadCluster.GitopsRepoURL
 	}
 
@@ -389,6 +398,8 @@ func runAddWorkloadCluster(cmd *cobra.Command, args []string) error {
 			"Re-run without --workers, then edit that list", workloadClusterWorkers, workloadCluster.Name)
 	case workloadCluster.Provider == constants.ProviderHybrid:
 		workloadCluster.Workers = 0
+	case workloadClusterWorkers < 0 && workloadCluster.Provider == constants.ProviderDocker:
+		workloadCluster.Workers = 1
 	case workloadClusterWorkers < 0:
 		workloadCluster.Workers = 2
 	default:
@@ -507,7 +518,7 @@ func finalizeCluster(ctx context.Context, gitopsDir, mgmtCluster, name, provider
 	id := hubaccess.Identity{BoxID: coords.BoxID, ClusterName: coords.ClusterName}
 
 	// Preflight 4: Target provider configuration exists
-	if provider != constants.ProviderHybrid {
+	if provider != constants.ProviderHybrid && provider != constants.ProviderDocker {
 		if _, err := access.Provider(ctx, id, provider); err != nil {
 			return fmt.Errorf("preflight check failed: provider credentials for %q absent in escrow: %w",
 				provider, err)

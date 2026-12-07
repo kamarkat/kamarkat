@@ -513,6 +513,10 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 		return fmt.Errorf("read system CA bundle from %s: %w", nodeContainer, sysErr)
 	}
 	bundlePEM := CombineCABundles(sysPEM, caCert)
+	cacertsJKS, jksErr := BuildJavaTruststore(bundlePEM, "changeit")
+	if jksErr != nil {
+		return fmt.Errorf("build Java truststore: %w", jksErr)
+	}
 	nsObj := func(ns string) map[string]any {
 		return map[string]any{
 			"apiVersion": "v1",
@@ -537,7 +541,27 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 			"data": map[string]string{
 				"ca-certificates.crt": string(bundlePEM),
 			},
+			"binaryData": map[string][]byte{
+				"cacerts": cacertsJKS,
+			},
 		}
+	}
+	spokeTrustYAML, cerr := yaml.Marshal(trustConfigMap(constants.NamespaceCertManager))
+	if cerr != nil {
+		return fmt.Errorf("marshal spoke public-tls-trust ConfigMap: %w", cerr)
+	}
+	spokeTrustCRS := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      "local-public-tls-trust",
+			"namespace": constants.NamespaceCAPI,
+		},
+		"type": "addons.cluster.x-k8s.io/resource-set",
+		"stringData": map[string]string{
+			"00-cert-manager-namespace.yaml": "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: cert-manager\n  labels:\n    topology.platform.io/role: spoke\n",
+			"10-public-tls-trust.yaml":       string(spokeTrustYAML),
+		},
 	}
 	var docs []string
 	for _, obj := range []any{
@@ -545,9 +569,11 @@ func EnsureMkcertCA(ctx context.Context, mkcertBin, instanceDir, clusterName, ku
 		issuerObj,
 		nsObj(constants.NamespaceOps),
 		nsObj(constants.NamespaceEdge),
+		nsObj(constants.NamespaceCAPI),
 		trustConfigMap(constants.NamespaceCertManager),
 		trustConfigMap(constants.NamespaceOps),
 		trustConfigMap(constants.NamespaceEdge),
+		spokeTrustCRS,
 	} {
 		raw, merr := yaml.Marshal(obj)
 		if merr != nil {

@@ -25,17 +25,18 @@ func TestLocalProviderContract(t *testing.T) {
 		t.Fatal("expected SingleNodeSchedulable() = true")
 	}
 	provs := p.CAPIProviders()
-	if len(provs) != 3 {
-		t.Fatalf("expected 3 core CAPI providers on local, got %v", provs)
+	if len(provs) != 4 {
+		t.Fatalf("expected 4 CAPI providers on local (including CAPD docker), got %v", provs)
 	}
 	wantKinds := map[string]string{
-		"CoreProvider":         versions.CAPIVersion,
-		"BootstrapProvider":    versions.KubeadmBootstrapProviderVersion,
-		"ControlPlaneProvider": versions.KubeadmControlPlaneProviderVersion,
+		"CoreProvider":           versions.CAPIVersion,
+		"BootstrapProvider":      versions.KubeadmBootstrapProviderVersion,
+		"ControlPlaneProvider":   versions.KubeadmControlPlaneProviderVersion,
+		"InfrastructureProvider": versions.DockerInfraProviderVersion,
 	}
 	for _, pr := range provs {
 		if wantVer, ok := wantKinds[pr.Kind]; !ok {
-			t.Fatalf("unexpected CAPI provider %+v on local (no infra provider in Phase 1)", pr)
+			t.Fatalf("unexpected CAPI provider %+v on local", pr)
 		} else if pr.Version != wantVer {
 			t.Fatalf("%s version = %q, want %q", pr.Kind, pr.Version, wantVer)
 		}
@@ -47,8 +48,9 @@ func TestLocalProviderContract(t *testing.T) {
 	if paths := p.ClusterClassPaths(); len(paths) != 0 {
 		t.Fatalf("expected no ClusterClassPaths in Phase 1 (C7), got %v", paths)
 	}
-	if patterns := p.OperatorWebhookPatterns(); len(patterns) != 0 {
-		t.Fatalf("expected no extra webhook patterns, got %v", patterns)
+	patterns := p.OperatorWebhookPatterns()
+	if len(patterns) != 1 || patterns[0] != "capd" {
+		t.Fatalf("expected [capd] webhook pattern, got %v", patterns)
 	}
 	caps := p.Capabilities()
 	if caps.MaxNodes != 1 || caps.StorageClass != "local-path" {

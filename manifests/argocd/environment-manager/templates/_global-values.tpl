@@ -187,6 +187,8 @@ global:
            delete each other's. */}}
     ownerId: {{ $root.Values.dns.ownerId | default (include "environment-manager.clusterName" $root) | quote }}
     internalGatewayHost: {{ dig "internalGatewayHost" "" ($root.Values.dns | default dict) | quote }}
+    spokeInternalGatewayHost: {{ dig "spokeInternalGatewayHost" "" ($root.Values.dns | default dict) | quote }}
+    externalDnsEnabled: {{ $root.Values.dns.externalDnsEnabled }}
   tls:
     caTrustConfigMap: {{ dig "caTrustConfigMap" "" ($root.Values.tls | default dict) | quote }}
   {{- /* The box's OIDC issuer. ONE producer, because three things must agree

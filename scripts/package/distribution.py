@@ -178,7 +178,7 @@ def main() -> int:
     provider_charts = {}
     name_set = set(names)
     for name in names:
-        for provider in ("hetzner", "hybrid", "local"):
+        for provider in ("hetzner", "hybrid", "local", "docker"):
             if name.endswith("-" + provider):
                 base = name[: -(len(provider) + 1)]
                 # Only treat `<component>-<provider>` as a provider variant when there is

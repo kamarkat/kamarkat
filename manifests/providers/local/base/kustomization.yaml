@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# CAPD (docker) workload cluster base: ClusterClass spokepool-docker-v1 and its
+# Docker/Kubeadm templates (ADR-122).
+resources:
+  - spokepool-docker-clusterclass-v1.yaml
