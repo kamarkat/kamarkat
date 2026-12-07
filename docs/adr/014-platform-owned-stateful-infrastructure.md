@@ -2,6 +2,7 @@
 
 **Date:** 2026-05-02  
 **Status:** Accepted  
+**Amended by:** ADR-120 (2026-12-07): a tenant application declares its databases as keys in `databases`; each gets its own database, role and pooler in `shared-cnpg`. The `_owner` role in the tenant layout no longer exists (ADR-099).
 **Authors:** Platform Engineering Team  
 **Related ADRs:**
 - [ADR 002: Hub CNPG Database Migration Pattern](./002-hub-cnpg-database-migration-pattern.md)

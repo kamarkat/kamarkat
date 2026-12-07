@@ -404,9 +404,9 @@ check_secret() {
         capture_ns_events "$ns"
 
         # Deep traces for known producer chain of DB credentials.
-        if [[ "$name" == *"pooler-app" ]]; then
-            capture_trace "TenantDatabase list: $ns" kc_spoke get tenantdatabase -n "$ns" -o yaml
-            capture_trace "Pooler list: $ns" kc_spoke get pooler -n "$ns" -o yaml
+        if [[ "$name" == *"pooler-app" || "$name" == *"-db-credentials" ]]; then
+            capture_trace "TenantDatabase list" kc_spoke get tenantdatabases.nutgraf.in -o yaml
+            capture_trace "Pooler list (platform-data)" kc_spoke get poolers.postgresql.cnpg.io -n platform-data -o yaml
             capture_trace "Spoke infrastructure app describe" kc_hub describe application "${SPOKE_NAME}-infrastructure" -n "$ARGOCD_NS"
         fi
     fi
@@ -512,8 +512,22 @@ check_data_layer() {
     # AINativeSaaS XR on hub
     check_ainativesaas_xr "$TENANT_ID"
 
-    # Database credentials secret (created by TenantDatabase XR on spoke)
-    check_secret "$TENANT_NS" "${TENANT_ID}-pooler-app"
+    # Per-database credential Secrets (ADR-120): pass APP_DATABASES="main authz"
+    # or discover declared AppDatabases for this app on the hub.
+    local db_keys="${APP_DATABASES:-}"
+    if [[ -z "$db_keys" ]]; then
+        db_keys=$(kc_hub get appdatabases.nutgraf.in -l "app-id=${TENANT_ID}" \
+            -o jsonpath='{range .items[*]}{.spec.dbKey}{" "}{end}' 2>/dev/null || true)
+    fi
+    if [[ -n "${db_keys// /}" ]]; then
+        local db_key
+        for db_key in $db_keys; do
+            check_secret "$TENANT_NS" "${TENANT_ID}-${db_key}-pooler-app"
+            check_secret "$TENANT_NS" "tenant-${TENANT_ID}-${db_key}-db-credentials"
+        done
+    else
+        log "  ℹ️  No databases declared for '${TENANT_ID}' (skipping per-database Secret checks)"
+    fi
 
 
     # Migration ConfigMap (created by spoke ApplicationSet from universal-tenant chart)

@@ -428,6 +428,9 @@ resourceQuota:
 #   sharedData:
 #     - name: user-directory
 #       owner: waypoint          # the app whose database it is
-#       readers: [oranger]       # apps granted a role on it
+#       databaseKey: main        # key of the owner's database
+#       readers:
+#         - app: oranger         # reader app granted a role on it
+#           databaseKey: main
 #       privileges: [CONNECT]    # optional; CONNECT when omitted
 sharedData: []

@@ -2,6 +2,7 @@
 
 **Date:** 2026-10-01
 **Status:** Accepted
+**Amended by:** ADR-120 (2026-12-07): a tenant receives an empty database it owns for each database it declares in `databases`, and none if it declares none.
 **Supersedes:** ADR-093 (the app must not own its tables), ADR-089 (the tenant
 baseline has an owner again)
 **Amends:** ADR-057 (tenant user management)

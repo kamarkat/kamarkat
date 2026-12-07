@@ -3,6 +3,7 @@
 **Date:** 2026-09-24
 
 **Status:** Proposed
+**Amended by:** ADR-120 (2026-12-07): the database name is `<tenantId>-<appId>-<key>-db`; the `database.name` pin is withdrawn; `sharedData` names the owner's database by key.
 
 ## Context
 

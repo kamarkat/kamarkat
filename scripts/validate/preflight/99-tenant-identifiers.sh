@@ -45,7 +45,7 @@ TENANTS = ["nutgraf", "waypoint", "oranger"]
 # It appears 345 times, as two different things: the DNS domain every environment
 # is served on (api., auth., console., dev., stg.) and the API GROUP of every
 # platform CRD -- ops.nutgraf.in, billing.nutgraf.in, compute.nutgraf.in,
-# spokepools.nutgraf.in, tenantdatabases.nutgraf.in.
+# spokepools.nutgraf.in, tenantdatabases.nutgraf.in, appdatabases.nutgraf.in.
 #
 # The API groups are a real leak and a worse one than anything this check catches:
 # the platform ships to a customer's own box (BYOC), so a SOLOZ platform installed

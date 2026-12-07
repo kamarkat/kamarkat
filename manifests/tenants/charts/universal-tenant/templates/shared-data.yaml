@@ -1,79 +1,92 @@
 {{/*
-Data shared between two apps of one tenant (ADR-088).
+Data shared between two apps of one tenant (ADR-088, amended by ADR-120 §5).
 
 THE RULE THIS IMPLEMENTS
 
-Data follows the application. Each app has its own logical database, and being
-siblings grants nothing: two apps of one customer are as separated in their data
-as two apps of different customers, because the namespace is the isolation
-boundary and a datastore reachable from two of them is a hole in both.
+Data follows the application. Each declared database has its own logical DB,
+role, and pooler, and being siblings grants nothing: two apps of one customer
+are separated by database and by role.
 
-Sharing therefore takes a declaration that names both sides. It is never
-inherited from "same tenant" -- which is the whole point. With the axis in place
-and no rule, "same tenant" becomes an argument for access, made case by case, by
-whoever is unblocking something on the day. The rule is that it is never an
-argument; only a declaration is.
-
-WHY THE OWNER KEEPS THE DATABASE
-
-A reader is granted a role ON the owner's database. Two apps OWNING one database
-would make schema migration a negotiation between two release cycles, which is
-the coupling ADR-074 left the platform least able to absorb -- it withdrew the
-migration mechanism and named no replacement, so there is no arbiter of "whose
-migration runs first".
-
-WHAT IS NOT RENDERED HERE
-
-The route. A reader already has egress to the shared CloudNativePG cluster from
-its own chart's Postgres rule, because it has a database of its own to reach.
-Adding a second allowance for the same destination would be a rule that looks
-load-bearing and is not.
+Sharing names the owner's database by its key (`databaseKey`), grants CONNECT
+(or explicit `privileges`) only to that one database, and grants the reader's
+pods egress to `shared-cnpg` directly so an application with no database of its
+own can still reach the shared database it was granted access to.
 
   sharedData:
     - name: user-directory
-      owner: waypoint          # the app whose database it is
-      readers: [oranger]       # apps granted a role on it
+      owner: waypoint
+      databaseKey: main
+      readers:
+        - app: oranger
+          databaseKey: main
 */}}
 {{- if not .Values.deployXR }}
+{{- $t := include "universal-tenant.tenantId" . }}
 {{- range .Values.sharedData }}
 {{- $decl := . }}
+{{- if not $decl.name }}{{ fail "sharedData entry is missing name" }}{{ end }}
 {{- if not $decl.owner }}{{ fail (printf "sharedData %q names no owner: a grant on nobody's database is not a grant" $decl.name) }}{{ end }}
+{{- if not $decl.databaseKey }}{{ fail (printf "sharedData %q names no databaseKey: an owner may have multiple databases under ADR-120" $decl.name) }}{{ end }}
 {{- if not $decl.readers }}{{ fail (printf "sharedData %q names no readers: a share with nobody is a declaration that does nothing, which is worse than absent because it reads as access that exists" $decl.name) }}{{ end }}
+{{- $ownerDB := printf "%s-%s-%s-db" $t $decl.owner $decl.databaseKey }}
 {{- range $reader := $decl.readers }}
-{{- if eq $reader $decl.owner }}{{ fail (printf "sharedData %q lists its owner %q as a reader: the owner already has its own database, and a self-grant hides the fact that nothing is shared" $decl.name $decl.owner) }}{{ end }}
+{{- $readerApp := "" }}
+{{- $readerDBKey := $decl.readerDatabaseKey | default "" }}
+{{- if kindIs "map" $reader }}
+  {{- $readerApp = $reader.app | default "" }}
+  {{- $readerDBKey = $reader.databaseKey | default $readerDBKey }}
+{{- else if kindIs "string" $reader }}
+  {{- $readerApp = $reader }}
+{{- end }}
+{{- if not $readerApp }}{{ fail (printf "sharedData %q reader must name app" $decl.name) }}{{ end }}
+{{- if not $readerDBKey }}{{ fail (printf "sharedData %q reader %q must declare databaseKey (or readerDatabaseKey)" $decl.name $readerApp) }}{{ end }}
+{{- if and (eq $readerApp $decl.owner) (eq $readerDBKey $decl.databaseKey) }}{{ fail (printf "sharedData %q lists its own database %s/%s as a reader: the owner already has its own database, and a self-grant hides the fact that nothing is shared" $decl.name $decl.owner $decl.databaseKey) }}{{ end }}
+{{- $readerRole := printf "tenant_%s_%s_%s_user" $t $readerApp $readerDBKey }}
 ---
-# {{ $decl.owner }}'s `{{ $decl.name }}`, read by {{ $reader }}.
-#
-# Both are apps of {{ include "universal-tenant.tenantId" $ }}. A reader in
-# another TENANT is not expressible here and is not meant to be: cross-tenant
-# access is refused and ADR-088 gives it no mechanism.
+# {{ $decl.owner }}/{{ $decl.databaseKey }}'s `{{ $decl.name }}`, read by {{ $readerApp }} ({{ $readerDBKey }}).
 apiVersion: postgresql.sql.crossplane.io/v1alpha1
 kind: Grant
 metadata:
-  name: {{ include "universal-tenant.tenantId" $ }}-{{ $decl.owner }}-{{ $decl.name }}-to-{{ $reader }}
+  name: {{ $t }}-{{ $decl.owner }}-{{ $decl.databaseKey }}-{{ $decl.name }}-to-{{ $readerApp }}-{{ $readerDBKey }}
   labels:
     {{- include "universal-tenant.abiLabels" $ | nindent 4 }}
     shared-data: {{ $decl.name }}
 spec:
   forProvider:
-    # The reader's own role, which its TenantDatabase created. It is not given a
-    # new identity for this: an app that reaches a second database is still the
-    # same principal, and a per-share role would make revocation a question of
-    # which of several roles to drop.
-    role: {{ include "universal-tenant.tenantId" $ }}-{{ $reader }}
-    database: {{ include "universal-tenant.tenantId" $ }}-{{ $decl.owner }}-db
-    # CONNECT only, by default and deliberately. A share is read access to a
-    # database the reader does not own; anything beyond it -- writes, schema
-    # changes -- belongs to the owner's own release cycle and would reintroduce
-    # the two-writers coupling this file exists to avoid.
+    role: {{ $readerRole }}
+    database: {{ $ownerDB }}
     privileges:
       {{- toYaml ($decl.privileges | default (list "CONNECT")) | nindent 6 }}
   providerConfigRef:
     name: default
-  # Retain, not Delete. Removing a declaration removes the GRANT; it must not be
-  # able to remove data, and a Delete policy on a Grant whose database is the
-  # owner's is one composition bug away from doing so.
   deletionPolicy: Orphan
+---
+# Reader network access follows from the grant (ADR-120 §5), independent of
+# whether the reader declares any database of its own.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: shared-data-{{ $decl.name }}-{{ $decl.owner }}-{{ $decl.databaseKey }}
+  namespace: tenant-{{ $t }}-{{ $readerApp }}
+  labels:
+    tenant-id: {{ $t }}
+    app-id: {{ $readerApp }}
+    shared-data: {{ $decl.name }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      app-id: {{ $readerApp }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-data
+            k8s:cnpg.io/cluster: shared-cnpg
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
 {{- end }}
 {{- end }}
 {{- end }}

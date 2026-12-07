@@ -8,6 +8,7 @@
 - the executor operation policy;
 - durable Trino query-event records carrying the client trace token;
 - maintenance identity and snapshot-retention minimum.)
+**Amended by:** ADR-120 (2026-12-07): an application may declare several databases, so its data declaration names the source database by its `databases` key, and "the application's source database" throughout means that declared database. Every tenant database revokes `CONNECT` from `PUBLIC`, which the database-scope rule in §5 depends on.
 **Exception granted (2026-12-04):** §3 (the lakehouse reconciliation is a bounded exception to the preference for continuously reconciling controllers over jobs), withdrawn when a production-ready Lakekeeper controller exists
 **Amended:** 2026-12-04 on acceptance: §11 is proven on `kakt local`, because the persistent RE test box was deleted (2026-12-03); object-storage specifics are proven on the first cloud spoke before data is enabled there. Local development uses ADR-119's `capabilities.lakehouse`.
 **Relates to:** ADR-014 (platform-owned stateful infrastructure), ADR-039 (ownership model), ADR-043 (authority model), ADR-115 (cluster acceptance), ADR-117 (OpenBao); Waypoint ADR-070 (the business ontology defines governed data products)

@@ -2,6 +2,7 @@
 
 **Date:** 2026-12-03
 **Status:** Accepted
+**Amended by:** ADR-120 (2026-12-07): `capabilities.postgres` is replaced by the `databases` declaration, one database and binding per key.
 **Amended:** 2026-12-04 for `capabilities.lakehouse` (ADR-118): §3 adds the capability; §4 adds the platform service supervisor; §5 adds JVM truststores; Ownership adds the consumer's PostgreSQL servers and the artifact cache. Spec: `.agents/spec/emu/plan2.md`.
 **Amended:** 2026-12-06 for consumer-agnostic apps, routing, typed variables, Dockerless PostgreSQL, and local webhook delivery: removes all consumer-specific fields/exports (`KAKT_*` bindings only), adds consumer-declared `apps[]` with `--mode release|source`, declared `routes[]` + K8s `Service`-backed cluster resolution, typed manifest variables, supervised PostgreSQL (`capabilities.postgres`), local webhook delivery, and an independent sample conformance consumer. Spec: `.agents/spec/emu/plan-consumer-apps.md`.
 **Exception requested:** §5 (ephemeral per-instance local PKI inside the emulator runtime is a bounded exception to ADR-035/ADR-041, strictly scoped to Agent Sandbox Mode and prohibited on hub or spoke clusters)

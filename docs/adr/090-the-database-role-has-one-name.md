@@ -2,6 +2,7 @@
 
 **Date:** 2026-09-28
 **Status:** Accepted
+**Amended by:** ADR-120 (2026-12-07): the role is `tenant_<tenantId>_<appId>_<key>_user`, one per declared database; the length budget is 49 bytes across tenant id, application id and key; `dbOwnerRoleName` is removed.
 **Amends:** ADR-014 (whose `tenant-{id}-user` predates ADR-088 and now reads as an endorsement of the per-app form)
 **Relates to:** ADR-088 (the tenant and the application are different axes), ADR-051 (a single spoke serves multiple tenants), ADR-089 (the tenant baseline has an owner again)
 
