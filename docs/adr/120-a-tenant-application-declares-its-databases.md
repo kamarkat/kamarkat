@@ -18,6 +18,7 @@
 - **`dbOwnerRoleName` is carried but never used.** It goes from the chart through both XRDs, and its role-length rule still counts it. No resource in the `TenantDatabase` composition reads it: ADR-099 returned to one role that owns its database.
 - **An application now needs a second database.** Waypoint's per-application OpenFGA (ADR-074) needs a store of its own, under a role the application's main workload does not hold. The platform cannot provide it.
 - **The live data behind the only pin is gone.** The only pinned name, Waypoint's `tenant-waypoint-db`, protected data on the persistent test box. That box was deleted on 2026-12-03, and no remaining box carries the name.
+- **A database's credential is delivered twice.** The `TenantDatabase` composition writes one Secret addressing `shared-cnpg` directly and a second, `<appId>-<key>-pooler-app`, addressing the pooler, both carrying the same password. Applications need both endpoints: migrations and session-level features (advisory locks, `LISTEN`) need a direct session, which a transaction-mode pooler does not give, and application traffic goes through the pooler.
 - **`CONNECT` is granted to every role.** PostgreSQL grants `CONNECT` to `PUBLIC` on every new database, and the `TenantDatabase` composition does not revoke it. Any tenant role can therefore open a session on any other tenant's database on the managed cluster. It can read nothing there without further grants, but separation by database relies on `CONNECT` grants (ADR-118 §5).
 
 ## Decision
@@ -39,12 +40,14 @@
 | Database in `shared-cnpg` | `<tenantId>-<appId>-<key>-db` |
 | Login role, the database's owner | `tenant_<tenantId>_<appId>_<key>_user` |
 | Pooler, always provisioned, transaction mode | `<tenantId>-<appId>-<key>-pooler` |
-| Credential Secret in the application's namespace | `tenant-<appId>-<key>-db-credentials` |
+| Credential Secret in the application's namespace, the only one for the database | `tenant-<appId>-<key>-db-credentials` |
 | Password in OpenBao, at the application's scope | field `<key>-db-password` |
 | Replication role, only for the database an application names as its lakehouse source (ADR-118 §5) | `tenant_<tenantId>_<appId>_<key>_sub` |
 
+- **One Secret carries both endpoints.** Its connection fields (host, port, user, password, database, TLS mode) address `shared-cnpg` directly, for migrations and session-level work. Its `url` addresses the database's pooler, for application traffic. No second Secret is delivered for the pooler.
+
 - **Names are derived once.** The chart composes each name beside `scopeId`, and the XRDs carry it as a field. A CEL rule rejects any value that disagrees with its components, so no composition re-derives a name (ADR-090).
-- **The length budget follows the longest generated name.** With the key in the role name, the fixed parts of `_user` cost 14 bytes, so the tenant id, application id and key together are bounded at 49 bytes. Both XRDs carry the bound. The lakehouse's replication roles (`_sub` here, `_cdc` on ADR-118's `analytics-cnpg`) are shorter than `_user` and do not change it; a longer generated suffix moves the bound.
+- **The length budget follows the longest generated name.** With the key in the role name, the fixed parts of `_user` cost 14 bytes, so the tenant id, application id and key together are bounded at 49 bytes. Both XRDs carry the bound. The lakehouse's generated roles (`_sub` here; `_cdc` and `_proj` on ADR-118's `analytics-cnpg`) are no longer than `_user` and do not change it; a longer generated suffix moves the bound.
 - **One role per database.** A workload receives only the credentials of the databases its application's charts map to it. OpenFGA's role cannot open the application's main database, and the main role cannot open OpenFGA's.
 
 ### 3. Provisioning
@@ -94,6 +97,7 @@
 
 ### Negative
 
+- Applications that read the pooler's endpoint from `<appId>-<key>-pooler-app` read `url` from the credential Secret instead.
 - Each extra database costs a pooler and a role on `shared-cnpg`, which count against its connection limit.
 - A box that still carries a pinned database name needs a rename before upgrading.
 - Every consumer of the old fields changes in one release: the chart, both XRDs, both compositions, hub-operator, the validation scripts, the workload charts that map credential Secrets, and the emulator.

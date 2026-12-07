@@ -95,10 +95,15 @@ The code is committed. What remains:
   - two databases, `<t>-<a>-main-db` and `<t>-<a>-authz-db`;
   - two roles, each refused `CONNECT` on the other's database and on every other tenant's database;
   - two poolers with the declared capacity;
-  - two credential Secrets;
+  - two credential Secrets, one per database, each carrying the direct connection fields and the pooled `url`, and no `<appId>-<key>-pooler-app` Secret;
   - two OpenBao fields.
 
   An app declaring none gets none, and an old field fails rendering.
+- **B4 (do before B3): one credential Secret per database (ADR-120 §2, ruled 2026-12-07).** The `TenantDatabase` composition currently writes two Secrets with the same password.
+  - Merge them: `tenant-<appId>-<key>-db-credentials` keeps `host`, `port`, `username`, `password`, `database`, `sslmode` addressing `shared-cnpg-rw` directly, and gains `url`, the encoded pooled URL addressing `<t>-<a>-<key>-pooler`.
+  - Remove the `pooler-app` ExternalSecret, `spec.poolerSecretName` from both XRDs and the chart, and every consumer (`scripts/validate-tenant-workloads.sh`, `scripts/README.md`).
+  - Don't route the direct fields through the pooler: Waypoint's migrations and graphile_worker need a session, which transaction mode doesn't give.
+  - Tests: render and composition diff tests updated in the D7 test files.
 
 ## 6. Part C: per-app OpenFGA (Waypoint ADR-074)
 
@@ -120,9 +125,9 @@ The code is committed. What remains:
 - **Observability:** metrics scraped, and an alert when OpenFGA is down or its migration fails.
 
 **Work:**
-- **C1 (spike, now):** does OpenFGA 1.14.x run through CNPG's PgBouncer in transaction mode (prepared statements)? Report the result. If it doesn't, stop: ADR-120 gives every database a pooler, and connecting directly needs a ruling.
+- **C1 (spike, now):** does OpenFGA 1.14.x run through CNPG's PgBouncer in transaction mode (prepared statements)? Report the result. If it doesn't, stop: ADR-120 gives every database a pooler, and connecting directly needs a ruling. OpenFGA's migration Job uses the direct fields (B4); only the server is tested through `url`.
 - **C2:** add the declaration to the chart and the `AINativeSaaS` XRD, with refusals and render tests.
-- **C3:** the migration Job, Deployment, Service, NetworkPolicy, ConfigMap, ExternalSecrets, and the version pin in `manifests/architecture/components.yaml`.
+- **C3:** the migration Job, Deployment, Service, NetworkPolicy, ConfigMap, ExternalSecrets, and the version pin (see D4's rule on where pins and inventory entries go).
 - **C4:** hub-operator generates the token, with a unit test.
 - **C5, gate G-C:**
   - an app declaring `capabilities.openfga` reaches it with its token, from the declared workload only;
@@ -203,7 +208,7 @@ The code is committed. What remains:
     - owner roles separate from login roles, a pooler, backups to the local object store, `lakekeeper-db-metrics`, and a NetworkPolicy.
   - `Delete=false` on every stateful and credential resource (the precedent is `billing-engine/templates/deployment.yaml:227`).
   - OpenBao policies and ESO roles for each new path, each scoped to its own path.
-  - Pins go in `manifests/architecture/components.yaml`.
+  - **Pins and inventory, for every new component (Lakekeeper, OpenFGA, Trino, OPA, OLake):** the version and digest are pinned in the component's own manifests; an entry in `manifests/architecture/component-catalog.yaml` (description, licence, layer `capability`), which the release inventory requires; and an entry in `manifests/architecture/components.yaml` (`declared_by`, `path`, `status`), which the architecture-consistency gate requires. None of the five has a `components.yaml` entry today.
 - **D5: hub-operator's lakehouse capability**, in `platform_capability.go`'s family.
   - It has many declarers, so it doesn't use `ownerAmong`. **Report the shape you choose before writing it.**
   - It reconciles from each declaring app and the managed clusters it runs on:
@@ -268,7 +273,7 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 
 | Need | Delivered as |
 |---|---|
-| Database `<key>` | Secret `tenant-<appId>-<key>-db-credentials` (ADR-120), through its pooler |
+| Database `<key>` | Secret `tenant-<appId>-<key>-db-credentials` (ADR-120 §2): `host`, `port`, `username`, `password`, `database`, `sslmode` direct, for migrations and session work; `url` pooled, for application traffic. `waypoint-pooler-app` no longer exists |
 | OpenFGA | ConfigMap `<app>-openfga` (`OPENFGA_API_URL`, `OPENFGA_MAX_TUPLES_PER_WRITE`) and Secret `<app>-openfga-token` (`OPENFGA_API_TOKEN`) |
 | Trino | ConfigMap `<app>-lakehouse`, holding: `TRINO_URL`; `LAKEHOUSE_CATALOG` (`<t>_<a>`); `LAKEKEEPER_URL` and `LAKEKEEPER_CATALOG_URL` (`lakehouse.<hubDomain>`, for the reconciler's grant management); `TRINO_QUERY_EVENTS_URL` (from D8); and the CA bundle for Trino's internal TLS |
 | Reconciler identity | Secret `<app>-lakehouse-reconciler`, delivered only to the declared reconciler workload |
@@ -279,7 +284,7 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 - `databases: [main, authz]`, replacing the `tenant-waypoint-db` pin;
 - `capabilities.openfga` (`databaseKey: authz`, `workloads: [sdk]`);
 - `capabilities.lakehouse` (§7.2);
-- the env mappings to the keys above.
+- the env mappings to the keys above: `DATABASE_URL` and `CONTROL_PLANE_DATABASE_URL` read `url`, and the `PG*` variables read the direct fields, both from `tenant-waypoint-main-db-credentials`.
 
 ## 9. Not verified by this brief
 
@@ -292,8 +297,9 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 
 1. **Now, in parallel:**
    - A-W2, A-W3, A-W4;
-   - C1 and D1, D2 (no cluster needed);
-   - the D4 Lakekeeper check, and the spikes in D7 and D8.
+   - first: the spikes C1, the D4 Lakekeeper check, D7's ESO spike and D8 — they can stop work, so they report before D1, D2 and C2 start;
+   - B4 (no cluster needed);
+   - then D1, D2.
 2. **G-A:** the Phase 1 gate (A-W2), the instances (A-W4), multi-architecture images confirmed.
 3. **A-W5 and A-W5b, then G-B** (§5).
 4. **C2–C4, then G-C** (§6).
@@ -306,3 +312,8 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 ## 11. Changelog
 
 - **2026-12-07:** created. Merges the briefs listed at the top. Scope is the local provider only. Adds per-app OpenFGA (Part C), the app's lakehouse declaration fields (§7.2), and the decisions in §7.3. D8's store is decided by spike, and C1's pooler compatibility also by spike.
+- **2026-12-07, after the implementer's review:**
+  - B4 added: one credential Secret per database carrying both endpoints (ADR-120 §2 amended). The implementer's proposal to point the credential Secret at the pooler was rejected: migrations need a session.
+  - `_proj` is now in ADR-118 §2, §5 and Ownership, and in ADR-120's length note.
+  - Pins: corrected from `components.yaml` to the component's manifests plus both architecture files (D4, C3).
+  - §10 order: the four spikes report before D1, D2 and C2.

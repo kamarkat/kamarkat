@@ -143,6 +143,7 @@ Enabling data for a tenant application is a reviewed change to the application's
 | Trino catalog | One static catalog per application on the spoke, named `<tenantId>_<appId>`, pointing at that spoke's Warehouse | Spoke | The spoke's GitOps (ArgoCD) |
 | OPA mapping from catalog to Warehouse | One entry per catalog | Spoke | The spoke's GitOps (ArgoCD) |
 | Projection database | `<tenantId>-<appId>-<key>-projection` on `analytics-cnpg` | Spoke | CNPG |
+| Projection owner role | `tenant_<tenantId>_<appId>_<key>_proj` on `analytics-cnpg`, owner of the projection database | Spoke | The `TenantDatabase` composition (ADR-120), provider-sql |
 | Publication and subscription (§5) | One each per application per spoke | Spoke | CNPG |
 | Replication roles (§5) | `tenant_<tenantId>_<appId>_<key>_sub` on `shared-cnpg`; `tenant_<tenantId>_<appId>_<key>_cdc` on `analytics-cnpg` | Spoke | The `TenantDatabase` composition (ADR-120), provider-sql |
 | OLake's logical slot on the projection (§5) | One per projection database | Spoke | The slot job (§3) |
@@ -232,6 +233,7 @@ No two reconcilers own the same table.
 | Source subscription credential | `shared-cnpg` | `LOGIN`, `REPLICATION`; `CONNECT` on the application's source database; `SELECT` on the published tables, for the initial synchronisation | `pg_hba`: allowed only for the source database, from `analytics-cnpg`; rejected for every other database, ahead of the cluster's general rules |
 | OLake credential | `analytics-cnpg` | `LOGIN`, `REPLICATION`; `CONNECT` on its projection database; `SELECT` on the projection tables | `pg_hba`: allowed only for its projection database, from its OLake worker; rejected for every other database |
 
+- **The projection's schema is created by its owner role, not by either replication identity.** `tenant_<tenantId>_<appId>_<key>_proj` owns the projection database, holds neither `REPLICATION` nor any grant on `shared-cnpg`, and its credential is delivered only to the application's migration workload.
 - **Who holds each credential:**
   - The source subscription credential is generated into OpenBao at the spoke's platform scope and delivered only to that spoke's `analytics-cnpg`.
   - The OLake credential is delivered only to its worker.
@@ -476,8 +478,8 @@ No claim of production-scale performance is made without a measured test.
 | OLake's slot and publication on the projection | `analytics-cnpg` | Platform | The slot job (bounded exception, §3) | OLake | Day-1+ |
 | Logical replication settings, slot and WAL limits, `pg_hba` rules | CNPG cluster specifications in Git | Platform | CNPG | Publications, subscriptions, OLake | Day-1+ |
 | Source publication and projection subscription | The spoke's GitOps, from the application's values | Platform | CNPG (reclaim policy `delete`) | `analytics-cnpg` | Day-1+ |
-| Replication roles and their `CONNECT` grants | `shared-cnpg`, `analytics-cnpg` | Platform | `TenantDatabase` composition, provider-sql (ADR-120) | Subscription, OLake | Day-1+ |
-| Projection schema | The application's migrations | The application | The application's migration run | Subscription, OLake | Day-1+ |
+| Replication roles, the projection owner role, and their `CONNECT` grants | `shared-cnpg`, `analytics-cnpg` | Platform | `TenantDatabase` composition, provider-sql (ADR-120) | Subscription, OLake | Day-1+ |
+| Projection schema | The application's migrations | The application | The application's migration run, as the projection owner role | Subscription, OLake | Day-1+ |
 | Lineage, quality and event source tables | The application's source database | The application | The application | Publication | Day-1+ |
 | OLake worker; its checkpoint state | The spoke's GitOps; OLake | Platform | ArgoCD | `_raw` | Day-1+ |
 | Lakekeeper administration credential | OpenBao (hub scope) | Platform | hub-operator | hub-operator only | Day-1+ |
