@@ -4,6 +4,7 @@
 **Scope:** the **local provider only**: `kakt local` on the Mac mini (32 GB, about 24 GiB for Docker), with a hub cluster and a CAPD managed cluster. Out of scope: `kakt emu`, and every Hetzner or cloud-only proof (§10).
 **This is the only active brief.** It supersedes `.agents/spec/capd/brief.md`, the inline parity brief (A1–A6, W1–W6), the inline tenant-database brief (D1–D7), the lakehouse brief (K1–K11) and the inline lakehouse brief (L1–L5).
 **Design sources, all approved:**
+- ADR-122 (`kakt local` runs managed clusters on CAPD, amending ADR-046);
 - ADR-118 revision 4, approved for implementation by the platform owner on 2026-12-07, on condition that §12's review findings are proven by validation;
 - ADR-120 (tenant databases);
 - ADR-121 (an application's own authorizer);
@@ -20,9 +21,9 @@ Where this brief and an ADR disagree, the ADR wins: report the disagreement in y
 1. **The work in Parts A–D is committed** (§4–§7).
 2. **The validation suite exists and passes** (§8):
    - `scripts/validate/run.sh preflight` passes, with no failure, on a clean checkout;
-   - `scripts/validate/run.sh cluster` passes on a fresh `kakt local` box with a CAPD `dev` managed cluster and the two probe applications (§8.1);
+   - `scripts/validate/run.sh cluster --mode=final` passes on a fresh `kakt local` box with a CAPD `dev` managed cluster and the two probe applications (§8.1), with zero failed, unverified and pending modules (§8.2);
    - `test/evidence/adr-118/run.sh all --point=smallest` passes;
-   - the RE checklist for `--point=full` is written (§8.4), because those runs are long.
+   - the RE checklist for `--point=full` is written (§8.5), because those runs are long.
 3. **The delivery contract is confirmed** against Waypoint's code and handed over (§9).
 4. **A final report**, numbered against this brief, gives:
    - each commit;
@@ -38,7 +39,7 @@ Waypoint itself is not deployed by this iteration. Its changes are the Waypoint 
 
 | Work | State |
 |---|---|
-| W1 Multi-architecture images | Done (`docker-bake.hcl:48`). Confirmed in validation (§8.3, A-check) |
+| W1 Multi-architecture images | Done (`docker-bake.hcl:48`). Confirmed by `cluster/122-capd-managed-cluster` (§8.3) |
 | W2 Phase 1 gate and memory measurement | Partial. Findings in the local-development skill (`5cb08915`) |
 | W3 Local branches as provider values; `--profile` removed | Done (`4196daad`) |
 | W4 Two `--infra-only` instances plus one full | Not done |
@@ -67,7 +68,7 @@ Waypoint itself is not deployed by this iteration. Its changes are the Waypoint 
   - hub-operator reconciles only hub resources;
   - the managed cluster's GitOps owns what runs on the managed cluster;
   - the slot job owns only OLake's slot.
-- **Validation is part of the work.** Each part lands with its validation modules (§8). A check that can't fail isn't a check: each one must have been seen to fail against a deliberately broken input, and your report says how.
+- **Validation is part of the work.** Each part lands with its validation modules and module extensions (§8.3), written to the framework's contract (§8.2). A check that can't fail isn't a check: each one must have been seen to fail against a deliberately broken input, and your report says how.
 - **Commits:**
   - commit directly to `main` and never push;
   - commit with explicit paths, only files you changed (`git commit -- <paths>`);
@@ -76,7 +77,7 @@ Waypoint itself is not deployed by this iteration. Its changes are the Waypoint 
 - **Run lengths:**
   - you run unit, render, `opa test` and preflight checks freely;
   - you run the cluster tier once the box is up, and the evidence tier at `--point=smallest`;
-  - `--point=full` runs and anything over about 15 minutes go to the RE (§8.4).
+  - `--point=full` runs and anything over about 15 minutes go to the RE (§8.5).
 - **Wording.** Don't rewrite comments, help text or docs other than the runbooks this brief asks for. List wording changes for the RE.
 - **Secrets.** CI and runtime never get root CA or recovery material, and there is no persistent root token. Teardown never matches by prefix or substring.
 
@@ -93,8 +94,8 @@ Waypoint itself is not deployed by this iteration. Its changes are the Waypoint 
 **Sizing:** the hub uses the cloud hub's values (ADR-111 §3); managed clusters use their `dev` values (`templated-fields.yaml` by `environmentSlug`).
 
 - **A-W2: the Phase 1 gate.** `kakt local up` from the published bundle, with no `SKIP_PREFLIGHT`, reaches `finalize`, and `kakt verify` passes, including the `grafana-oidc` ExternalSecret. Record peak memory per namespace.
-- **A-W4:** two `--infra-only` instances and one full instance on the Mac mini. This is an RE run (§8.4).
-- **A-W5: CAPD.**
+- **A-W4:** two `--infra-only` instances and one full instance on the Mac mini. This is an RE run (§8.5).
+- **A-W5: CAPD (ADR-122).**
   - Mount the Docker socket.
   - Add a Docker ClusterClass.
   - Add a SpokePool composition under `manifests/providers/local/spokepool/` that passes `008-spokepool-composition-contract.py`.
@@ -106,7 +107,7 @@ Waypoint itself is not deployed by this iteration. Its changes are the Waypoint 
 
 ## 5. Part B: tenant databases (ADR-120)
 
-The code is committed. What remains is validation (§8): the B-checks.
+The code is committed. What remains is the pooler setting below and the `120-tenant-databases` modules (§8.3).
 
 **What an app declaring `databases: [main, authz]` gets:**
 - two databases, `<t>-<a>-main-db` and `<t>-<a>-authz-db`;
@@ -288,7 +289,7 @@ An app declaring none gets none, and an old field fails rendering.
 
 ## 8. Part V: the validation suite
 
-The suite uses the existing runner, `scripts/validate/run.sh` (one module per file, `validate_<name>()`, non-zero exit on any failure). Each check prints its id (below) with PASS or FAIL. **No check may print SKIP.** A check whose precondition is absent fails, naming it.
+The suite uses the existing runner, `scripts/validate/run.sh`, and its outcome helpers (§8.2). A subject that is declared but absent is a failure, never a skip.
 
 ### 8.1 Probe applications
 
@@ -304,38 +305,78 @@ Two tenant applications, `probe-a` and `probe-b`, in a test tenant. They are dec
 
 They stand in for Waypoint: same declarations, same delivered keys (§9).
 
-### 8.2 Preflight tier (no cluster): `run.sh preflight`
+### 8.2 How modules are written (the framework's contract, `scripts/validate/README.md`)
 
-New modules, plus every existing module, all passing:
+- **One concern per file,** in `preflight/` (static, no cluster) or `cluster/` (live), defining `validate_<name>()`. `run.sh` discovers it.
+- **The numeric prefix is the ADR that decides the behaviour the module checks.** The module's first comment line names it (`# ADR-118 §6: …`) and says why the check exists.
+- **Pairs:** a capability's isolation gets a preflight module "as rendered" and a cluster module "LIVE", with the same name. Each names the other in its header. `109-credit-authority-isolation` and `113-billing-engine-isolation` are the pattern to copy.
+- **Python lives in a sibling `.py`,** with the `.sh` as the wrapper that `run.sh` discovers (see `95-tenant-rbac-escalation`).
+- **Every cluster module declares its scope** on line 2: `# scope: hub`, `spoke`, `every-cluster` or `path`.
+- **Outcomes use the helpers in `common.sh`, and nothing else:**
+  - `pass`, `hard_fail`, `soft_fail` (fails in `final` mode);
+  - `inapplicable`, only when the box's declarations give the module no subject. For example, the lakehouse modules on a box with the capability off. **Never** for a missing runtime resource; that's a failure;
+  - `unverified` when a module applies but couldn't establish anything;
+  - `pending` only for something declared and not built yet.
 
-| Id | Proves |
+  **On the acceptance box (§8.1) every module in this brief must be applicable,** and the run must end with zero failed, unverified and pending modules in `--mode=final`.
+- **Cluster modules are read-only**, except that they may write and read the probe applications' own data. Each says so in its header.
+- **Don't duplicate what a Go or render test already catches** (the README's bar). Chart refusals and CEL rules are proven by Go and render tests; modules check what a test can't: the rendered whole, and the live system.
+- **Each new module, and each extension, must be seen to fail.** For a preflight module, against a fixture under `scripts/validate/fixtures/` that breaks the rule. For a cluster module, by a stated manual break on the local box. Your report says how.
+
+### 8.3 The modules
+
+**New preflight modules:**
+
+| File | Checks, as rendered |
 |---|---|
-| `120-tenant-databases` | No old database field or `pooler-app` consumer anywhere. Names are derived once. One Secret per database with direct fields and `url`. `max_prepared_statements` explicit. The CEL rules reject a wrong name (fixture) |
-| `121-authorizer` | The declaration's refusals (undeclared database, no workload, unknown workload). The token is delivered only to OpenFGA and the declared workloads. The NetworkPolicy admits only them |
-| `118-lakehouse-isolation` | Exposure (nothing on the managed cluster's gateway). The impersonation rule. Trino refusals config. Capability gating (every lakehouse manifest renders to nothing while off). `Delete=false` on every stateful and credential resource. Pins and both inventory entries present |
-| `118-lakehouse-declaration` | §7.2's refusals, including `active` while the box is off |
-| `078-loki-tenancy` | Every Loki client in every rendered cluster names `box`. The gateway exposes only query endpoints. The Alloy event pipeline keeps only the five fields and routes on the authenticated user |
-| `117-lakekeeper-userpass` | The `lakekeeper` policy names only Lakekeeper's mount. hub-operator's policy gains only the exception's paths. Token TTL at most 10 minutes, non-renewable |
+| `preflight/120-tenant-databases.sh` (+`.py`) | One credential Secret per declared database, with the direct fields and `url`. No `pooler-app` Secret or `poolerSecretName` anywhere. `max_prepared_statements` set on every pooler. `CONNECT` revoked from `PUBLIC` in the composition. The CEL name rules present in both XRDs |
+| `preflight/121-authorizer-isolation.sh` (+`.py`) | For a declared authorizer: the token is delivered only to OpenFGA and the declared workloads. HTTP is admitted only from them, metrics only from Alloy, gRPC from nothing. No gateway route. The pin is by digest. The migration uses the direct fields and the server uses `url` |
+| `preflight/122-capd-provider.sh` | `docker` is in the provider registry and resolves to the local SpokePool composition. A cloud box declaring `docker` fails to render. The Docker ClusterClass has the cloud ClusterClass's Kubernetes version and add-ons. The Docker socket is mounted only into the CAPD controller |
+| `preflight/118-lakehouse-isolation.sh` (+`.py`) | Every lakehouse manifest renders to nothing while the capability is off. Nothing is exposed on the managed cluster's gateway. The impersonation rule. Trino's refused procedures and plugins. `Delete=false` on every stateful and credential resource. Pins by digest, and entries in both architecture files. The bridge's grant is E1's. The `lakekeeper` OpenBao policy names only Lakekeeper's mount, and hub-operator's policy gains only the exception's paths (ADR-118 §6), with tokens non-renewable and at most 10 minutes |
+| `preflight/078-loki-tenancy.sh` (+`.py`) | Every Loki client on every rendered cluster names tenant `box`, and both `vmauth` Loki routes override the caller's tenant. The gateway exposes only query endpoints. The Alloy event pipeline keeps only the five fields and routes on the authenticated Trino user, never on client-set values |
 
-**And:**
-- `go test` for every changed package;
-- `opa test` for the lakehouse policies (ADR-118 §11 items 8–9);
-- the render-diff test;
-- `architecture-consistency.py`, the release inventory and image-pinning checks.
+**New cluster modules:**
 
-### 8.3 Cluster tier (`run.sh cluster`) and evidence tier
+| File | Scope | Checks, live |
+|---|---|---|
+| `cluster/122-capd-managed-cluster.sh` | `path` | The CAPD cluster is registered and reconciled (ADR-115). Its pods resolve and trust `*.localtest.me`, including a JVM probe with the delivered truststore. Every running image's manifest lists `linux/arm64` and `linux/amd64` |
+| `cluster/120-tenant-databases.sh` | `spoke` | §5 for both probes. Cross-database and cross-tenant `CONNECT` is refused. A session over the direct fields and a query over `url` both work. No `pooler-app` Secret exists |
+| `cluster/121-authorizer-isolation.sh` | `spoke` | Each probe's `api` writes and checks a tuple with its token. A wrong token, the other probe's token and a non-declared workload in the same namespace are refused. Data survives an OpenFGA restart |
+| `cluster/118-lakehouse-isolation.sh` | `path` | ADR-118 §11 items 1–15, 17 and 19, one assertion id per item (`118-item-<n>`). Item 18 runs against SeaweedFS. Item 16 is E2 |
+| `cluster/078-loki-tenancy.sh` | `every-cluster` | ADR-078 addendum 11 §6, every bullet. A request with no tenant is refused, and the hub's Grafana still reads every cluster's logs |
 
-**Cluster tier.** New modules, run on a fresh `kakt local` box with the capability enabled, the CAPD `dev` cluster and both probe apps:
+**Existing modules to extend, so their rule covers the new subjects.** A module that passes only because it doesn't see the new resources is a defect.
 
-| Id | Proves |
+| Module | Extend it to cover |
 |---|---|
-| `local-box` (A) | `kakt verify` passes. The CAPD cluster is registered. Pods there resolve and trust `*.localtest.me` (including a JVM probe). Running images are multi-architecture |
-| `120-tenant-databases` (B) | §5 for both probes. Cross-database and cross-tenant `CONNECT` is refused. Both endpoints work: a session over the direct fields, a query over `url` |
-| `121-authorizer` (C) | Each probe's `api` writes and checks a tuple with its token. A wrong token, the other probe's token and another workload in the namespace are refused. Data survives an OpenFGA restart |
-| `118-lakehouse` (D) | ADR-118 §11 items 1–15, 17 and 19, one check id per item (`118-item-<n>`). Item 16 is E2. Item 18 runs on local against SeaweedFS. Hetzner is §10 |
-| `078-loki-tenancy` | ADR-078 addendum 11 §6, every bullet |
+| `preflight/008-spokepool-composition-contract` | The `docker` composition |
+| `preflight/023-one-password-owner-per-role` | `lakekeeper-db`'s roles |
+| `preflight/030-reload-annotations-have-a-reloader` | Lakekeeper, Trino, OPA, Alloy's event pipeline, the Loki gateway, each probe's OpenFGA |
+| `preflight/078-pod-discovery-attaches-namespace-labels` | `platform-lakehouse` |
+| `preflight/082-tenant-chart-values-are-supplied` | `databases`, `capabilities.openfga`, `capabilities.lakehouse` |
+| `preflight/088-tenant-selectors-name-the-app` | OpenFGA, OLake, the maintenance jobs, the per-app lakehouse resources |
+| `preflight/95-secret-key-producers` | `openfga-api-token`, the query-event credential, Lakekeeper's OpenBao password, the lakehouse key and every lakehouse Zitadel client: each key has a producer |
+| `preflight/96-spoke-secret-authz` | Every new managed-cluster ExternalSecret resolves inside its cell's or its application's prefix |
+| `preflight/97-secret-rotation-contract` | Lakekeeper's password, the lakehouse key, the OpenFGA token and the query-event credential |
+| `preflight/70-image-pinning`, `preflight/097-image-pins-are-current`, `preflight/42-bundle-provenance`, `preflight/10-manifest-renders` | Every new image and chart |
+| `scripts/validate/architecture-consistency.py`, `scripts/validate/bundle-completeness.py`, `scripts/validate-tenant-workloads.sh` | The new components, bundle content and tenant database shape |
+| `cluster/20-secrets-resolve`, `cluster/10-secret-store-isolation` | Every new ExternalSecret and ESO role |
+| `cluster/30-oauth-clients` | The lakehouse Zitadel clients |
+| `cluster/111-management-state-backup-coverage` | `lakekeeper-db` |
+| `cluster/65-management-cluster-capacity` | The hub with Lakekeeper, OpenFGA and `lakekeeper-db` |
+| `cluster/76-policy-selects-nothing` | Every new NetworkPolicy |
+| `cluster/078-collection-floor`, `cluster/87-observability-tenant-scoping`, `cluster/82-support-agent-independence` | Loki with tenants: collection still lands in `box`, and the Support Agent still cannot read the backend |
+| `cluster/083-managed-cluster-registered`, `cluster/082-workload-cluster-lifecycle` | The CAPD managed cluster |
 
-**Evidence tier, `test/evidence/adr-118/run.sh <E1|E2|E3|E4|all> --point=<smallest|full>`.** These are ADR-118 §12's findings.
+`preflight/99-tenant-identifiers` is unchanged. The probe names must not appear under its platform paths; they live only in the fixtures.
+
+**Done means:**
+- `scripts/validate/run.sh preflight` passes on a clean checkout;
+- `scripts/validate/run.sh cluster --mode=final` passes on the acceptance box, with zero failed, unverified and pending modules.
+
+### 8.4 Evidence tier (ADR-118 §12)
+
+`test/evidence/adr-118/run.sh <E1|E2|E3|E4|all> --point=<smallest|full>` proves ADR-118 §12's findings. It sources `scripts/validate/common.sh`, so the outcomes and counters are the same as the modules'.
 - Each finding prints its measurements and PASS or FAIL against the targets below.
 - Each writes `test/evidence/adr-118/E<n>-report.md`, citing upstream file and line at the pinned tags and holding the raw output.
 - The harness is never imported by the product.
@@ -356,10 +397,12 @@ New modules, plus every existing module, all passing:
     - apps per spoke: 2, 5, 10, 20;
     - concurrent queries per spoke: 10, 50, 100.
   - `smallest` is 1 spoke × 2 apps × 10; `full` is the matrix.
-  - **PASS at the target point, 2 spokes × 10 apps × 50 concurrent queries:**
+  - **PASS at every point run, with the same criteria:**
     - 0 authorization errors;
     - check P95 ≤ 50 ms and P99 ≤ 150 ms;
     - no hub component above 80% of its CPU or memory limit.
+
+    `smallest` must pass in this iteration. The target point for ADR-118 §9, 2 spokes × 10 apps × 50 concurrent queries, must pass in the RE's `full` run.
   - Record throughput and P50, P95 and P99 at every point; Lakekeeper, OpenFGA and PostgreSQL CPU, memory and connections; the OpenFGA cache hit rate; and which component saturates first.
   - **Hub outage, at every point:** stop Lakekeeper, then OpenFGA, then `lakekeeper-db`. PASS when probe queries and ingestion fail closed while the probes' `api` keeps serving, and when OLake resumes without a reload after recovery within the WAL limit.
 - **E3: static catalogs at growing counts.**
@@ -381,7 +424,7 @@ New modules, plus every existing module, all passing:
   - **Sizing:** at 2, 5, 10 and 20 apps per spoke under a representative write load, measure WAL generation, retained WAL per slot, senders, slots and lag. `smallest` is 2 and 5. Emit the formula for `max_replication_slots`, `max_wal_senders` and the retained-WAL bound by app count.
   - **PASS at 10 apps:** lag stays under the 15-minute alert, and retained WAL stays within the configured bound.
 
-### 8.4 RE checklist
+### 8.5 RE checklist
 
 Write `test/evidence/adr-118/RE-CHECKLIST.md`. It is numbered, and each step has the command and its expected result. It covers:
 - A-W4;
@@ -427,9 +470,9 @@ The keys the platform delivers into an app's namespace on a managed cluster. **C
 
 ## 11. Order within the iteration
 
-1. A-W2, then A-W5 and A-W5b (the box and CAPD), with the `local-box` checks.
-2. Part B's pooler setting, then the B-checks.
-3. Part C (C2–C5), then the C-checks.
+1. A-W2, then A-W5 and A-W5b (the box and CAPD), with `preflight/122-capd-provider` and `cluster/122-capd-managed-cluster`.
+2. Part B's pooler setting, then the `120-tenant-databases` modules.
+3. Part C (C2–C5), then the `121-authorizer-isolation` modules.
 4. D8a, then `078-loki-tenancy` passing on hub and managed cluster, before anything else touches Loki.
 5. E0 harness and E1, because E1 decides the bridge's grant in D5.
 6. D3, D4, D5, D9, D10, then D6, D7, D8b; their preflight modules land with them.
@@ -453,3 +496,11 @@ The keys the platform delivers into an app's namespace on a managed cluster. **C
   - the review's findings E1–E4 are part of the validation suite (§8), with targets;
   - E5 goes to the first cloud spoke;
   - report-back points are replaced by stop conditions (§3).
+- **2026-12-07, validation corrected against the framework and the ADRs:**
+  - ADR-122 is written: CAPD had been removed by ADR-046, so A-W5 had no ADR;
+  - modules are numbered by the ADR that decides what they check (`122` for CAPD, `118` for Lakekeeper's OpenBao login, which is ADR-118 §6's exception, not ADR-117);
+  - isolation modules are preflight/cluster pairs (the `109` and `113` pattern), and cluster modules declare their scope;
+  - outcomes use `common.sh`'s helpers, with zero failed, unverified and pending modules in `--mode=final`;
+  - chart refusals stay in Go and render tests, not in modules;
+  - 18 existing modules and scripts are to be extended to the new subjects (§8.3);
+  - E2's smallest point passes on the same criteria, and its target point passes in the RE's full run.

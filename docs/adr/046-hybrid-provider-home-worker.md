@@ -6,6 +6,8 @@
 
 *Amended by: ADR-075 (On-Prem Nodes are a Capability, Not a Provider)*
 
+*Amended by: ADR-122 (2026-12-07): CAPD returns as `kakt local`'s managed-cluster provider, on a single host, with the `docker` registry entry restored for local boxes only. The removal of the split-host CAPD model stands.*
+
 > `hybrid` is withdrawn as a provider in principle and **retained in code** until a
 > `hetzner` box has run on-prem nodes end to end; ADR-075 names that exit
 > condition. Everything below therefore still describes a working cell.
