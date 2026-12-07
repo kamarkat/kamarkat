@@ -314,15 +314,20 @@ fi
 trap 'rm -f "$rendered_bundle" "$decl_fixture"' EXIT
 while read -r provider; do
     [ -n "$provider" ] || continue
+    placement_flag=""
+    if [ "$provider" = "local" ]; then
+        placement_flag="--set placement.class=hybrid"
+    fi
     for optional in "" "$every_optional"; do
         echo "  provider=$provider${optional:+, every optional component on}"
         # A FAILED RENDER IS NOT A CLEAN SPEC. Piped straight into the checker,
         # a render that could not run produced an empty stream and the checker
         # found nothing wrong with nothing.
-        # shellcheck disable=SC2086 # $optional is a list of --set flags
+        # shellcheck disable=SC2086 # $optional / $placement_flag are lists of --set flags
         if ! helm template platform-bundle dist/charts/platform-bundle \
             -f "$decl_fixture" \
             --set provider="$provider" \
+            $placement_flag \
             --set hubIngressAddress=127.0.0.1 \
             --set bundleVersion="$VERSION" $optional >"$rendered_bundle"; then
             echo "application specs: the bundle did not render on $provider, so nothing was checked" >&2

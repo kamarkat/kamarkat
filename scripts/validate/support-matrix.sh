@@ -75,8 +75,14 @@ checked=0
 while read -r provider; do
     [ -n "$provider" ] || continue
     checked=$((checked + 1))
+    placement_flag=""
+    if [ "$provider" = "local" ]; then
+        placement_flag="--set placement.class=hybrid"
+    fi
+    # shellcheck disable=SC2086
     if ! rendered=$(helm template platform-bundle "$CHART" \
             --set boxId=example-box --set provider="$provider" \
+            $placement_flag \
             --set instanceRepoURL=https://github.com/example-org/example-gitops \
             --set hubDomain=dev.example.test \
             --set previewDomain=example-preview.test \
