@@ -81,7 +81,7 @@ Every entry below reflects a real failure observed while building and running `k
 
 **Why it fails:** Moving a Service bridge across namespaces or hostnames requires **four** places to agree: `LocalRegistryServiceHost()`, the leaf cert's SAN list in `registry_tls.go`, the running `kakt-local-registry-<name>` container (restarted on cert regeneration), and `argocd-tls-certs-cm`.
 
-**Instead:** Derive all four from the single helper `LocalRegistryServiceHost()` and update `TestRegistryCAAndLeafCertCoversServiceSANs` whenever hostnames change.
+**Instead:** Derive all four from the single helper `LocalRegistryServiceHost()` and update `TestEnsureRegistryTLS` whenever hostnames change.
 
 ---
 

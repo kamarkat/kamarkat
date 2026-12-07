@@ -35,7 +35,11 @@ Docker bridge ("kind" network):              100% real published bundle & platfo
 
 | File | Responsibility | Rules |
 | :--- | :--- | :--- |
+| `cmd/kakt/local.go` | CLI wiring for `kakt local` (`up`, `down`, `status`, `reset`, `run`, `trust ca`, `trust ports`) | Keep user-facing flags and lifecycle orchestration thin; delegate logic to `internal/kakt-cli/local` |
 | `internal/kakt-cli/local/up.go` | Instance lifecycle (`Up`), registry/Gitea bringup, bridge reconciliation, dev bundle push, invoking `bootstrap-mgmt` | Fails fast if `provider != local`; builds instance env cleanly without mutating Git working trees |
+| `internal/kakt-cli/local/cluster.go` | Kind cluster lifecycle (`EnsureCluster`, `DeleteCluster`), K8s minor floor/Cilium/no-kindnet checks, containerd registry setup (`ConfigureRegistryOnNodes`), conntrack timeout | Refuses cluster/CNI mismatches explicitly instead of silently recreating |
+| `internal/kakt-cli/local/state.go` | `InstanceState`, `ConfigInput.CanonicalHash`, `ValidateWarmReuse`, `AllocatePorts` | Allocates disjoint per-instance host ports and checks warm-reuse compatibility before mutating state |
+| `internal/kakt-cli/local/lock.go` | Exclusive per-instance `flock` lock (`AcquireLock`, `Release`) under `<instanceDir>/lock` | Prevents concurrent `kakt local` commands from racing on the same instance |
 | `internal/kakt-cli/local/config.go` | Kind cluster YAML (`RenderKindConfig`): `kubeProxyMode: none`, hostPort `80/443`, `NodePort` range `30010-30019`, persistent `hostPath`, `serializeImagePulls: false`, `maxParallelImagePulls: 2` | Keep `serializeImagePulls: false` bounded (`maxParallelImagePulls: 2`) so one stalled multi-hundred-MB pull does not freeze small images without overwhelming containerd |
 | `internal/kakt-cli/local/service_bridge.go` | `BuildExternalServiceBridgeManifests`, `ReconcileLocalExternalServices`, `ReconcileExternalServicesForCluster` | Selectorless `ClusterIP` Service + `discovery.k8s.io/v1` `EndpointSlice` per external container IP |
 | `internal/kakt-cli/local/registry_tls.go` | Per-instance ECDSA P-256 CA + leaf certificate for `kakt-local-registry`; `EnsureArgoCDRegistryTrust` (`argocd-tls-certs-cm`) | Leaf SANs must cover `kakt-local-registry.platform-local-infra.svc.cluster.local`, `.svc`, short name, container name, `localhost`, `127.0.0.1` |

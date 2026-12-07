@@ -10,7 +10,7 @@ These numbers are empirically measured from running the **`minimal`** profile on
 
 | Resource | Bare Minimum (Solo Run) | Recommended | Measured Basis (`minimal` profile) |
 | :--- | :--- | :--- | :--- |
-| **Docker VM RAM** | **`16 GiB`** *(no other kind clusters or heavy builds running)* | **`20–24 GiB`** *(on a 32 GiB+ host)* | Steady state post-`finalize` measured **`~11.1 GiB`** in Docker (`10.78 GiB` kind control plane + `274.7 MiB` Gitea + `24.86 MiB` registry), with `kube-sbt`, `auth-proxy`, and `grafana` still pending |
+| **Docker VM RAM** | **`16 GiB`** *(no other kind clusters or heavy builds running)* | **`20–24 GiB`** *(on a 32 GiB+ host)* | Initial `minimal` `docker stats` baseline measured **`~11.1 GiB`** (`10.78 GiB` kind control plane + `274.7 MiB` Gitea + `24.86 MiB` registry; see settled 54-app footprint below) |
 | **Docker VM CPUs** | **`8 vCPUs`** | **`10–12 vCPUs`** | Kubernetes requests `4675m` (`8100m` limits); measured **`270%`** CPU idle after convergence and **`550–698%`** (`~5.5–7.0` cores) during Boundary 01–04 Helm renders and DB initialization |
 | **Docker Virtual Disk** | **`60 GB`** free | **`80–100 GB`** virtual disk | Inside the kind node `/` + `/var`: **`45 GB`** used during a run (`126 GB` virtual overlay); host base images take `~3.9 GB` plus per-instance persistent local volumes |
 
@@ -18,11 +18,11 @@ These numbers are empirically measured from running the **`minimal`** profile on
 
 ## 2. Live Measured Breakdown (Post-`finalize`, `minimal` profile)
 
-### Container Memory & CPU (`docker stats`)
+### Container Memory & CPU (`docker stats`, W1 initial baseline)
 - `kamarkat-local-default-control-plane`: **`10.78 GiB`** RAM (`270.56%` CPU idle after convergence; up to `698%` CPU during concurrent boundary syncs)
 - `kakt-local-gitea-default`: **`274.7 MiB`** RAM
 - `kakt-local-registry-default`: **`24.86 MiB`** RAM
-- **Total active stack:** **`~11.1 GiB`** (excluding `amd64`-only `kube-sbt`, `auth-proxy`, and `grafana` pods awaiting multi-arch images)
+- **Total active stack (W1 baseline):** **`~11.1 GiB`** (captured before multi-arch CI builds landed for `kube-sbt`, `auth-proxy`, and `grafana`; settled full-54-app pod totals follow below)
 
 ### Kubernetes Node Allocatable Reservations (`kubectl describe node`)
 - **CPU:** `4675m` (`46%` of 10 cores) requests / `8100m` (`81%`) limits
