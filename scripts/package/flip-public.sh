@@ -24,6 +24,9 @@ PACKAGES=(
   "platform-spoke-gateway|kamarkat/charts/platform-spoke-gateway|$PKG/charts%2Fplatform-spoke-gateway/settings"
   "platform-spoke-datasources|kamarkat/charts/platform-spoke-datasources|$PKG/charts%2Fplatform-spoke-datasources/settings"
   "platform-workload|kamarkat/charts/platform-workload|$PKG/charts%2Fplatform-workload/settings"
+  # ADR-078 add.12 §6: rendered on the hub by the tenant-dashboards
+  # ApplicationSets, which pull it like every other bundle chart.
+  "tenant-dashboards|kamarkat/charts/tenant-dashboards|$PKG/charts%2Ftenant-dashboards/settings"
   "hub-operator|kamarkat/kamarkat/hub-operator|$PKG/kamarkat%2Fhub-operator/settings"
   "auth-proxy|kamarkat/kamarkat/auth-proxy|$PKG/kamarkat%2Fauth-proxy/settings"
   "kube-sbt|kamarkat/kamarkat/kube-sbt|$PKG/kamarkat%2Fkube-sbt/settings"
