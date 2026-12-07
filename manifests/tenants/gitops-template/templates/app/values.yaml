@@ -66,6 +66,15 @@ public:
 #         maxConnections: 10
 databases: []
 
+# Workload names this application deploys (for example: [api, reconciler, executor, migrate]).
+workloads: []
+
+# Platform capabilities this application enables or consumes.
+#   openfga:
+#     key: authz
+#     workloads: [api]
+capabilities: {}
+
 resourceQuota:
   cpu: "1000m"
   memory: "2Gi"

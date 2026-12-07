@@ -140,11 +140,21 @@ billingEngineUrl: ""
 #             declaring application is its ONE caller, admitted at the engine's
 #             gateway with its service client; it gets the capability's audience
 #             and PROVIDER_BILLING_BASE_URL, and never the engine's key.
+# Logical workload names this application runs (ADR-121 / ADR-118).
+# Used to validate capability workload bindings (for example
+# capabilities.openfga.workloads and capabilities.lakehouse.workloads).
+workloads: []
+
 capabilities:
   credits:
     enabled: false
   billing:
     enabled: false
+  # Per-application OpenFGA authorizer instance (ADR-121).
+  # Declare `key` (one of `databases[].key`) and non-empty `workloads` (subset of `workloads`).
+  openfga:
+    key: ""
+    workloads: []
 
 gateway:
   # Does this application's SDK serve workflow webhooks (ADR-024)?

@@ -67,6 +67,8 @@ resources:
   - loki/object-storage-es.yaml
   # Workload alerts, identical to the hub's (pods, memory, nodes, disk).
   - platform-alerts/workload-alerts.yaml
+  # OpenFGA authorizer alerts (ADR-121).
+  - platform-alerts/openfga-alerts.yaml
   # Generated: the kubernetes-mixin recording rules (ADR-078 add.3 §3).
   - platform-alerts/kubernetes-mixin-rules.yaml
   - kyverno-tenant-abi.yaml

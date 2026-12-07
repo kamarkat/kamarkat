@@ -527,6 +527,10 @@ func TenantDBPasswordKeyFor(key string) string {
 	return key + "-db-password"
 }
 
+// OpenFGAAPITokenKey names the pre-shared key hub-operator generates at an
+// application's OpenBao scope when it declares capabilities.openfga (ADR-121).
+const OpenFGAAPITokenKey = "openfga-api-token"
+
 // CrossplaneAdminPasswordKey is the spoke's crossplane-admin role password in its
 // platform scope (openbao.SpokePlatformScope).
 const CrossplaneAdminPasswordKey = "crossplane-admin-password"

@@ -1,0 +1,45 @@
+# ADR-121: per-application OpenFGA health, migration, and datastore alerts on the spoke.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform-openfga
+  namespace: platform-observability
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    component: alerting
+    app.kubernetes.io/managed-by: platform
+spec:
+  groups:
+    - name: platform.openfga
+      interval: 30s
+      rules:
+        - alert: OpenFGAInstanceDown
+          expr: up{job="openfga"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: authorizer
+          annotations:
+            summary: "OpenFGA instance {{ $labels.pod }} is down"
+            description: "OpenFGA instance {{ $labels.pod }} in namespace {{ $labels.namespace }} has failed scrape health for more than 1 minute."
+
+        - alert: OpenFGAMigrationFailed
+          expr: kube_job_status_failed{job_name=~".*-openfga-migrate"} > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: authorizer
+          annotations:
+            summary: "OpenFGA schema migration {{ $labels.job_name }} failed"
+            description: "OpenFGA migration Job {{ $labels.job_name }} in namespace {{ $labels.namespace }} failed; the authorizer Deployment waits on wave 1 completion."
+
+        - alert: OpenFGADatastoreErrors
+          expr: sum by (namespace, pod) (rate(grpc_server_handled_total{job="openfga", grpc_code=~"Internal|Unavailable|Unknown|DeadlineExceeded"}[5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+            component: authorizer
+          annotations:
+            summary: "OpenFGA instance {{ $labels.pod }} is returning datastore errors"
+            description: "OpenFGA instance {{ $labels.pod }} in namespace {{ $labels.namespace }} reported gRPC server errors (Internal/Unavailable/Unknown/DeadlineExceeded) over the last 5 minutes."

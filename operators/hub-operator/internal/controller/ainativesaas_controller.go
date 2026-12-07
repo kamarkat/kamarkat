@@ -197,6 +197,9 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	result, err := r.Store.EnsureTenantFolderAndCredentials(ctx, clusterName, tenantId, appId, databases, nil, cacheEnabled, cacheIsFirstTime, gatewayEnabled, imagesVis == "private")
+	if err == nil {
+		err = r.reconcileOpenFGAToken(ctx, ainativesaas, clusterName, tenantId, appId)
+	}
 	// Whether every credential this application needs is in the store, stated
 	// for the openbao-db incarnation it was checked against: after a restore,
 	// `kakt openbao recover` waits for every application to say so (ADR-117 §7).
@@ -606,6 +609,73 @@ func (r *AINativeSaaSReconciler) recordSecretsPresent(ctx context.Context, obj *
 // The operator then refuses to create a key that never existed and reports
 // "manual recovery required" for which the platform ships no recovery path.
 const conditionTypeCacheSeeded = "TenantCacheCredentialSeeded"
+
+const conditionTypeOpenFGATokenSeeded = "TenantOpenFGATokenSeeded"
+
+func declaredOpenFGAWorkloads(obj *unstructured.Unstructured) []string {
+	raw, found, err := unstructured.NestedStringSlice(obj.Object, "spec", "capabilities", "openfga", "workloads")
+	if err != nil || !found || len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, w := range raw {
+		if trimmed := strings.TrimSpace(w); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// reconcileOpenFGAToken generates or verifies openfga-api-token in the
+// application's OpenBao scope iff spec.capabilities.openfga declares at least
+// one workload (ADR-121 §3, §5).
+func (r *AINativeSaaSReconciler) reconcileOpenFGAToken(ctx context.Context, obj *unstructured.Unstructured, clusterName, tenantId, appId string) error {
+	path := openbao.TenantScope(clusterName, appId)
+	workloads := declaredOpenFGAWorkloads(obj)
+	if len(workloads) == 0 {
+		if err := r.Store.DeleteSecret(ctx, path, secrets.OpenFGAAPITokenKey); err != nil && !errors.Is(err, openbao.ErrNotFound) {
+			return fmt.Errorf("withdraw %s for %s: %w", secrets.OpenFGAAPITokenKey, appId, err)
+		}
+		return nil
+	}
+	exists, err := r.Store.SecretExists(ctx, path, secrets.OpenFGAAPITokenKey)
+	if err != nil {
+		return fmt.Errorf("check %s/%s: %w", path, secrets.OpenFGAAPITokenKey, err)
+	}
+	if exists {
+		return r.mergeCondition(ctx, obj, metav1.Condition{
+			Type:    conditionTypeOpenFGATokenSeeded,
+			Status:  metav1.ConditionTrue,
+			Reason:  "AlreadyExists",
+			Message: fmt.Sprintf("OpenFGA API token present in OpenBao for %s", appId),
+		})
+	}
+	if r.isConditionTrue(obj, conditionTypeOpenFGATokenSeeded) {
+		_ = r.mergeCondition(ctx, obj, metav1.Condition{
+			Type:    conditionTypeOpenFGATokenSeeded,
+			Status:  metav1.ConditionFalse,
+			Reason:  "Missing",
+			Message: fmt.Sprintf("CRITICAL: %s missing from OpenBao for already-provisioned %s", secrets.OpenFGAAPITokenKey, appId),
+		})
+		return fmt.Errorf("%s missing from OpenBao for already-provisioned tenant %s app %s — manual recovery required", secrets.OpenFGAAPITokenKey, tenantId, appId)
+	}
+	if err := r.Store.GenerationAllowed(ctx); err != nil {
+		return err
+	}
+	val, err := r.Store.HexKey(ctx, 32)
+	if err != nil {
+		return fmt.Errorf("generate %s/%s: %w", path, secrets.OpenFGAAPITokenKey, err)
+	}
+	if err := r.Store.CreateSecret(ctx, path, secrets.OpenFGAAPITokenKey, val); err != nil {
+		return fmt.Errorf("write %s/%s: %w", path, secrets.OpenFGAAPITokenKey, err)
+	}
+	return r.mergeCondition(ctx, obj, metav1.Condition{
+		Type:    conditionTypeOpenFGATokenSeeded,
+		Status:  metav1.ConditionTrue,
+		Reason:  "Seeded",
+		Message: fmt.Sprintf("OpenFGA API token generated in OpenBao for %s", appId),
+	})
+}
 
 // declaredDatabases reads spec.databases[].key joined with status.provisionedDatabases
 // so each database key carries its own first-provisioning marker (ADR-120).

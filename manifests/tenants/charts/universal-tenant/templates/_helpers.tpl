@@ -375,3 +375,70 @@ tenant-{{ include "universal-tenant.appId" .root }}-{{ .key }}-db-credentials
 {{- end -}}
 {{- toJson $dirs -}}
 {{- end -}}
+
+{{/*
+Per-application OpenFGA authorizer validation (ADR-121).
+Refuses: undeclared database, empty workloads, unknown workload, or missing database key.
+*/}}
+{{- define "universal-tenant.hasOpenFGA" -}}
+{{- $fga := ((.Values.capabilities).openfga) | default dict -}}
+{{- $key := $fga.key | default "" -}}
+{{- $wls := $fga.workloads | default list -}}
+{{- if or (ne $key "") (gt (len $wls) 0) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "universal-tenant.assertOpenFGA" -}}
+{{- $fga := ((.Values.capabilities).openfga) | default dict -}}
+{{- $key := $fga.key | default "" -}}
+{{- $wls := $fga.workloads | default list -}}
+{{- if or (ne $key "") (gt (len $wls) 0) -}}
+  {{- include "universal-tenant.assertDatabases" . -}}
+  {{- if not (kindIs "string" $key) -}}
+    {{- fail "capabilities.openfga.key must be a string naming one of databases[] (ADR-121)" -}}
+  {{- end -}}
+  {{- if eq $key "" -}}
+    {{- fail "capabilities.openfga.key is required and must name one of the application's declared databases (ADR-121)" -}}
+  {{- end -}}
+  {{- $dbKeys := dict -}}
+  {{- range (.Values.databases | default list) -}}
+    {{- if and (kindIs "map" .) (kindIs "string" .key) -}}
+      {{- $_ := set $dbKeys .key true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (hasKey $dbKeys $key) -}}
+    {{- fail (printf "capabilities.openfga.key %q is an undeclared database (not in databases[]) (ADR-121)" $key) -}}
+  {{- end -}}
+  {{- if not (kindIs "slice" $wls) -}}
+    {{- fail "capabilities.openfga.workloads must be a non-empty list of workload names (ADR-121)" -}}
+  {{- end -}}
+  {{- if eq (len $wls) 0 -}}
+    {{- fail "capabilities.openfga.workloads must name at least one workload allowed to call OpenFGA (ADR-121)" -}}
+  {{- end -}}
+  {{- $declaredWls := .Values.workloads | default list -}}
+  {{- if not (kindIs "slice" $declaredWls) -}}
+    {{- fail "workloads must be a list of workload names when capabilities.openfga is declared (ADR-121)" -}}
+  {{- end -}}
+  {{- $seenWls := dict -}}
+  {{- range $w := $wls -}}
+    {{- if or (not (kindIs "string" $w)) (eq $w "") -}}
+      {{- fail "capabilities.openfga.workloads entries must be non-empty strings (ADR-121)" -}}
+    {{- end -}}
+    {{- if not (has $w $declaredWls) -}}
+      {{- fail (printf "capabilities.openfga.workloads names unknown workload %q, which the application's workloads does not declare (ADR-121)" $w) -}}
+    {{- end -}}
+    {{- if hasKey $seenWls $w -}}
+      {{- fail (printf "capabilities.openfga.workloads lists %q more than once (ADR-121)" $w) -}}
+    {{- end -}}
+    {{- $_ := set $seenWls $w true -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "universal-tenant.openfgaDatabaseKey" -}}
+{{- (((.Values.capabilities).openfga) | default dict).key -}}
+{{- end -}}
+
+{{- define "universal-tenant.openfgaReplicas" -}}
+{{- $env := .Values.environment | default "dev" -}}
+{{- if eq $env "prod" -}}3{{- else if eq $env "stg" -}}2{{- else -}}1{{- end -}}
+{{- end -}}

@@ -44,6 +44,10 @@ spec:
                   tenantId, appId and database key together must not exceed 49
                   characters: the derived role tenant_<tenantId>_<appId>_<key>_user
                   must fit postgres's 63-byte identifier limit.
+              - rule: "!has(self.capabilities) || !has(self.capabilities.openfga) || (has(self.databases) && self.databases.exists(d, d.key == self.capabilities.openfga.key))"
+                message: >-
+                  capabilities.openfga.key must name one of this application's
+                  declared databases[] entries (ADR-121).
             properties:
               tenantId:
                 type: string
@@ -136,6 +140,29 @@ spec:
                       enabled:
                         type: boolean
                         default: false
+                  openfga:
+                    type: object
+                    description: >-
+                      Per-application OpenFGA authorizer stored in one of the
+                      application's declared databases (ADR-121).
+                    required:
+                    - key
+                    - workloads
+                    properties:
+                      key:
+                        type: string
+                        description: "Database key from spec.databases[] storing this authorizer."
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                        minLength: 1
+                        maxLength: 45
+                      workloads:
+                        type: array
+                        description: "Workloads allowed to reach OpenFGA HTTP and receive openfga-api-token."
+                        minItems: 1
+                        items:
+                          type: string
+                          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                          maxLength: 63
               resourceQuota:
                 type: object
                 description: "Namespace resource quota limits"

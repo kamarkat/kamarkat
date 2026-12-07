@@ -1,0 +1,18 @@
+# Valid fixture for preflight/121-authorizer-isolation: app declares database
+# authz, two workloads (api, worker), and authorizes only api to use OpenFGA.
+tenantId: probe-c
+appId: probe-c
+clusterName: dev
+hubDomain: localtest.me
+oidcIssuer: https://auth.localtest.me
+environment: dev
+workloads:
+  - api
+  - worker
+databases:
+  - key: authz
+capabilities:
+  openfga:
+    key: authz
+    workloads:
+      - api

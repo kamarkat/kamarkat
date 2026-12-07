@@ -159,7 +159,52 @@ def generated_destination_wins():
                       f"generator says"))
 
 
+def capability_declarations_supplied():
+    """ADR-120/ADR-121: optional app database and capability blocks belong to the app."""
+    chart_values = yaml.safe_load((CHART / "values.yaml").read_text()) or {}
+    app_text = APP_VALUES.read_text()
+    app_decl = yaml.safe_load(app_text) or {}
+    appset_params = set(re.findall(
+        r"-\s+name:\s+([A-Za-z0-9_]+)\s*\n(?:\s*#[^\n]*\n)*\s+value:", APPSET.read_text()))
+
+    for top_key in ("databases", "workloads", "capabilities"):
+        if top_key not in chart_values or top_key not in app_decl:
+            out.append(("BAD", f".Values.{top_key} must be declared in both {CHART / 'values.yaml'} and {APP_VALUES}"))
+        elif top_key in appset_params:
+            out.append(("BAD", f".Values.{top_key} is shadowed by an ApplicationSet parameter in {APPSET}"))
+        else:
+            out.append(("OK", f".Values.{top_key} is supplied by the application's declaration only"))
+
+    caps_chart = chart_values.get("capabilities") or {}
+    if "openfga" not in caps_chart or "openfga:" not in app_text:
+        out.append(("BAD", f"capabilities.openfga must be defined in {CHART / 'values.yaml'} and documented in {APP_VALUES}"))
+    else:
+        out.append(("OK", "capabilities.openfga is declared by universal-tenant and gitops-template app values"))
+
+    generated = "generated-cap-03"
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump({
+            "tenantId": "example", "hubDomain": "box.example.test", "appId": "demo",
+            "clusterName": "stale-cap-01", "oidcIssuer": "https://id.example.test",
+            "workloads": ["api"],
+            "databases": [{"key": "authz"}],
+            "capabilities": {"openfga": {"key": "authz", "workloads": ["api"]}},
+        }, f)
+        values = f.name
+    r = subprocess.run(["helm", "template", str(CHART), "-f", values, "--set", f"clusterName={generated}"],
+                       capture_output=True, text=True, check=False)
+    Path(values).unlink(missing_ok=True)
+    if r.returncode != 0:
+        tail = (r.stderr.strip().splitlines() or ["(no output)"])[-1]
+        out.append(("BAD", f"universal-tenant failed to render with databases + capabilities.openfga: {tail}"))
+    elif f"spokes/{generated}/" not in r.stdout or "stale-cap-01" in r.stdout:
+        out.append(("BAD", f"capabilities.openfga render ignored clusterName parameter ({generated})"))
+    else:
+        out.append(("OK", "universal-tenant renders databases + capabilities.openfga honoring the generator's clusterName"))
+
+
 main()
 generated_destination_wins()
+capability_declarations_supplied()
 for level, message in out:
     print(f"{level}\t{message}")

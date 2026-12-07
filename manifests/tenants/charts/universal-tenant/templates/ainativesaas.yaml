@@ -86,10 +86,12 @@ spec:
       {{- end }}
     {{- end }}
 
-  {{- if or ((.Values.capabilities).credits).enabled ((.Values.capabilities).billing).enabled }}
+  {{- include "universal-tenant.assertOpenFGA" . -}}
+  {{- $hasOpenFGA := eq (include "universal-tenant.hasOpenFGA" .) "true" }}
+  {{- if or ((.Values.capabilities).credits).enabled ((.Values.capabilities).billing).enabled $hasOpenFGA }}
   # The platform capabilities this application consumes: each declaration is
   # the single source of that capability's one caller. See credit-authority.yaml
-  # (ADR-109) and billing-engine.yaml (ADR-113).
+  # (ADR-109), billing-engine.yaml (ADR-113) and openfga.yaml (ADR-121).
   capabilities:
     {{- if ((.Values.capabilities).credits).enabled }}
     credits:
@@ -98,6 +100,14 @@ spec:
     {{- if ((.Values.capabilities).billing).enabled }}
     billing:
       enabled: true
+    {{- end }}
+    {{- if $hasOpenFGA }}
+    openfga:
+      key: {{ include "universal-tenant.openfgaDatabaseKey" . }}
+      workloads:
+      {{- range ((.Values.capabilities).openfga).workloads }}
+        - {{ . | quote }}
+      {{- end }}
     {{- end }}
   {{- end }}
 

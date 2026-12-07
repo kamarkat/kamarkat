@@ -1,0 +1,16 @@
+# Refusal fixture (ADR-121): capabilities.openfga.key names a database not declared in databases[].
+tenantId: probe-c
+appId: probe-c
+clusterName: dev
+hubDomain: localtest.me
+oidcIssuer: https://auth.localtest.me
+environment: dev
+workloads:
+  - api
+databases:
+  - key: authz
+capabilities:
+  openfga:
+    key: missing-db
+    workloads:
+      - api

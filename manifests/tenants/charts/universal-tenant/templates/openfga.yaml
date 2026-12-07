@@ -1,0 +1,365 @@
+{{- include "universal-tenant.assertOpenFGA" . -}}
+{{- if and (not .Values.deployXR) (eq (include "universal-tenant.hasOpenFGA" .) "true") -}}
+{{- $t := include "universal-tenant.tenantId" . }}
+{{- $a := include "universal-tenant.appId" . }}
+{{- $ns := include "universal-tenant.namespace" . }}
+{{- $cluster := required "clusterName must be supplied" .Values.clusterName }}
+{{- $secretBase := include "universal-tenant.secretPrefix" . }}
+{{- $dbKey := include "universal-tenant.openfgaDatabaseKey" . }}
+{{- $credSecret := include "universal-tenant.dbCredentialsSecretName" (dict "root" . "key" $dbKey) }}
+{{- $serverSecret := printf "%s-openfga-server-token" $a }}
+{{- $clientSecret := printf "%s-openfga-token" $a }}
+{{- $cfgMap := printf "%s-openfga" $a }}
+{{- $svcName := printf "%s-openfga" $a }}
+{{- $workloads := ((.Values.capabilities).openfga).workloads }}
+{{- $image := "docker.io/openfga/openfga:v1.14.2@sha256:38857bdc425316ebe6dabd1cde52e05c48e6e8bff781713b7c36da8d5ed68205" }}
+# ADR-121: Per-application OpenFGA instance, isolated by database, role, key and network.
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $serverSecret }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+spec:
+  refreshInterval: 5m
+  secretStoreRef:
+    name: tenant-secret-store
+    kind: SecretStore
+  target:
+    name: {{ $serverSecret }}
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: OPENFGA_AUTHN_PRESHARED_KEYS
+      remoteRef:
+        key: {{ $secretBase }}
+        property: openfga-api-token
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $clientSecret }}
+  namespace: {{ $ns }}
+  annotations:
+    platform.kamarkat.io/allowed-workloads: {{ join "," ($workloads | sortAlpha) | quote }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga-client
+    app.kubernetes.io/managed-by: platform
+spec:
+  refreshInterval: 5m
+  secretStoreRef:
+    name: tenant-secret-store
+    kind: SecretStore
+  target:
+    name: {{ $clientSecret }}
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: OPENFGA_API_TOKEN
+      remoteRef:
+        key: {{ $secretBase }}
+        property: openfga-api-token
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $cfgMap }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+data:
+  OPENFGA_API_URL: {{ printf "http://%s.%s.svc.cluster.local:8080" $svcName $ns | quote }}
+  OPENFGA_MAX_TUPLES_PER_WRITE: "100"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $a }}-openfga-migrate
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    cost-center: platform
+    app.kubernetes.io/component: openfga-migrate
+    app.kubernetes.io/managed-by: platform
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        {{- include "universal-tenant.abiLabels" . | nindent 8 }}
+        cost-center: platform
+        app.kubernetes.io/component: openfga
+        app.kubernetes.io/managed-by: platform
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: {{ $image }}
+          args:
+            - migrate
+            - --datastore-engine=postgres
+          env:
+            - name: OPENFGA_DATASTORE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: username
+            - name: OPENFGA_DATASTORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: password
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: database
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: host
+            - name: DB_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: port
+            - name: DB_SSLMODE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: sslmode
+            - name: OPENFGA_DATASTORE_URI
+              value: "postgres://$(DB_HOST):$(DB_PORT)/$(DB_NAME)?sslmode=$(DB_SSLMODE)"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 192Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $svcName }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+    secret.reloader.stakater.com/reload: {{ printf "%s,%s" $serverSecret $credSecret | quote }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    cost-center: platform
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+spec:
+  replicas: {{ include "universal-tenant.openfgaReplicas" . }}
+  selector:
+    matchLabels:
+      app-id: {{ $a }}
+      app.kubernetes.io/component: openfga
+      app.kubernetes.io/managed-by: platform
+  template:
+    metadata:
+      labels:
+        {{- include "universal-tenant.abiLabels" . | nindent 8 }}
+        cost-center: platform
+        app.kubernetes.io/component: openfga
+        app.kubernetes.io/managed-by: platform
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: openfga
+          image: {{ $image }}
+          args:
+            - run
+            - --datastore-engine=postgres
+            - --datastore-metrics-enabled
+            - --authn-method=preshared
+            - --http-enabled=true
+            - --http-addr=0.0.0.0:8080
+            - --grpc-addr=127.0.0.1:8081
+            - --metrics-enabled=true
+            - --metrics-addr=0.0.0.0:2112
+            - --max-tuples-per-write=100
+          env:
+            - name: OPENFGA_DATASTORE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $credSecret }}
+                  key: url
+            - name: OPENFGA_AUTHN_PRESHARED_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $serverSecret }}
+                  key: OPENFGA_AUTHN_PRESHARED_KEYS
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 2112
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svcName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+spec:
+  selector:
+    app-id: {{ $a }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $svcName }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+spec:
+  endpointSelector:
+    matchLabels:
+      app-id: {{ $a }}
+      app.kubernetes.io/component: openfga
+      app.kubernetes.io/managed-by: platform
+  ingress:
+    - fromEndpoints:
+        {{- range $workloads }}
+        - matchLabels:
+            app: {{ . }}
+            k8s:io.kubernetes.pod.namespace: {{ $ns }}
+        {{- end }}
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            app: grafana-alloy-cluster
+            k8s:io.kubernetes.pod.namespace: platform-observability
+      toPorts:
+        - ports:
+            - port: "2112"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:cnpg.io/cluster: shared-cnpg
+            k8s:io.kubernetes.pod.namespace: platform-data
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: node-local-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $svcName }}-client-egress
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openfga
+    app.kubernetes.io/managed-by: platform
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          {{- range $workloads }}
+          - {{ . | quote }}
+          {{- end }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app-id: {{ $a }}
+            app.kubernetes.io/component: openfga
+            app.kubernetes.io/managed-by: platform
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+{{- end -}}

@@ -1,0 +1,16 @@
+# Refusal fixture (ADR-121): capabilities.openfga.workloads names an undeclared workload.
+tenantId: probe-c
+appId: probe-c
+clusterName: dev
+hubDomain: localtest.me
+oidcIssuer: https://auth.localtest.me
+environment: dev
+workloads:
+  - api
+databases:
+  - key: authz
+capabilities:
+  openfga:
+    key: authz
+    workloads:
+      - ghost

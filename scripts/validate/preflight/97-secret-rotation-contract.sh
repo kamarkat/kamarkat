@@ -23,28 +23,37 @@ validate_secret_rotation_contract() {
     # that no caller reads. A checker that cannot run has not found nothing.
     local out rc=0
     out=$(cd "$VALIDATE_ROOT" && python3 - <<'PY'
-import glob, yaml
+import glob, subprocess, yaml
 
+def iter_docs():
+    for f in glob.glob("manifests/**/*.yaml", recursive=True):
+        try:
+            for d in yaml.safe_load_all(open(f)):
+                if d:
+                    yield f, d
+        except Exception:
+            continue
+    for fx in sorted(glob.glob("scripts/validate/fixtures/121-authorizer-isolation/valid.yaml")):
+        r = subprocess.run(["helm", "template", "probe", "manifests/tenants/charts/universal-tenant", "-f", fx],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            for d in yaml.safe_load_all(r.stdout):
+                if d:
+                    yield fx, d
+
+docs_cache = list(iter_docs())
 es_targets = {}
-for f in glob.glob("manifests/**/*.yaml", recursive=True):
-    try:
-        docs = [d for d in yaml.safe_load_all(open(f)) if d]
-    except Exception:
+for f, d in docs_cache:
+    if not isinstance(d, dict):
         continue
-    for d in docs:
-        # templated-fields.yaml and friends are top-level LISTS, not resources.
-        # Calling .get() on one raised AttributeError, python exited non-zero,
-        # and the empty stdout that produced was read below as "no violations".
-        if not isinstance(d, dict):
-            continue
-        if d.get("kind") != "ExternalSecret":
-            continue
-        ri = d["spec"].get("refreshInterval")
-        name = (d["spec"].get("target") or {}).get("name") or d["metadata"]["name"]
-        es_targets[name] = f
-        if ri in (None, "0", "0s"):
-            print("\t".join(["BAD", "#1 " + d["metadata"]["name"],
-                             "refreshInterval is %r — ESO syncs once and never reconciles" % ri]))
+    if d.get("kind") != "ExternalSecret":
+        continue
+    ri = d["spec"].get("refreshInterval")
+    name = (d["spec"].get("target") or {}).get("name") or d["metadata"]["name"]
+    es_targets[name] = f
+    if ri in (None, "0", "0s"):
+        print("\t".join(["BAD", "#1 " + d["metadata"]["name"],
+                         "refreshInterval is %r — ESO syncs once and never reconciles" % ri]))
 
 def secrets_used(spec):
     used = set()
@@ -63,26 +72,21 @@ def secrets_used(spec):
                 used.add(r)
     return used
 
-for f in glob.glob("manifests/**/*.yaml", recursive=True):
-    try:
-        docs = [d for d in yaml.safe_load_all(open(f)) if d]
-    except Exception:
+for f, d in docs_cache:
+    if not isinstance(d, dict):
         continue
-    for d in docs:
-        if not isinstance(d, dict):
-            continue
-        if d.get("kind") not in ("Deployment", "StatefulSet", "DaemonSet"):
-            continue
-        spec = (d.get("spec") or {}).get("template", {}).get("spec", {}) or {}
-        rotating = secrets_used(spec) & set(es_targets)
-        if not rotating:
-            continue
-        ann = d["metadata"].get("annotations") or {}
-        if any(k.startswith(("reloader.stakater.com", "secret.reloader.stakater.com")) for k in ann):
-            continue
-        print("\t".join(["BAD", "#3 " + d["metadata"]["name"],
-                         "consumes rotating secret(s) %s with no rolling-update trigger"
-                         % ",".join(sorted(rotating))]))
+    if d.get("kind") not in ("Deployment", "StatefulSet", "DaemonSet"):
+        continue
+    spec = (d.get("spec") or {}).get("template", {}).get("spec", {}) or {}
+    rotating = secrets_used(spec) & set(es_targets)
+    if not rotating:
+        continue
+    ann = d["metadata"].get("annotations") or {}
+    if any(k.startswith(("reloader.stakater.com", "secret.reloader.stakater.com")) for k in ann):
+        continue
+    print("\t".join(["BAD", "#3 " + d["metadata"]["name"],
+                     "consumes rotating secret(s) %s with no rolling-update trigger"
+                     % ",".join(sorted(rotating))]))
 PY
 ) || rc=$?
     if (( rc != 0 )); then

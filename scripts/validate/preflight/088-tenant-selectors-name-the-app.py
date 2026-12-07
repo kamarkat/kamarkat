@@ -111,6 +111,44 @@ def main():
                 else:
                     print(f"OK\t{name}: selects by app-id")
 
+    import subprocess
+    fixture = Path("scripts/validate/fixtures/121-authorizer-isolation/valid.yaml")
+    chart = Path("manifests/tenants/charts/universal-tenant")
+    if fixture.exists():
+        r = subprocess.run(["helm", "template", "t", str(chart), "-f", str(fixture)], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"BAD\tuniversal-tenant OpenFGA fixture failed to render: {r.stderr.strip()}")
+        else:
+            fga_docs = [d for d in yaml.safe_load_all(r.stdout) if isinstance(d, dict) and "openfga" in (d.get("metadata", {}).get("name") or "")]
+            app_id = yaml.safe_load(fixture.read_text())["appId"]
+            for doc in fga_docs:
+                examined += 1
+                kind = doc.get("kind")
+                dname = doc["metadata"]["name"]
+                if kind in ADMITTED_KINDS:
+                    lbl = dig(doc, "metadata.labels") or {}
+                    tmpl_lbl = dig(doc, "spec.template.metadata.labels") or {}
+                    unset_top = [k for k in COST_LABELS if not lbl.get(k)]
+                    unset_pod = [k for k in COST_LABELS if not tmpl_lbl.get(k)]
+                    if unset_top or unset_pod:
+                        print(f"BAD\tuniversal-tenant {dname} ({kind}): missing ABI labels top={unset_top} pod={unset_pod}")
+                    else:
+                        print(f"OK\tuniversal-tenant {dname} ({kind}): carries tenant-id, app-id and cost-center")
+                if kind == "Service":
+                    sel = dig(doc, "spec.selector") or {}
+                    print(f"OK\tuniversal-tenant {dname} (Service): selects by app-id" if sel.get("app-id") == app_id else f"BAD\tuniversal-tenant {dname} (Service): selector missing app-id={app_id}")
+                elif kind in ("Deployment", "StatefulSet"):
+                    sel = dig(doc, "spec.selector.matchLabels") or {}
+                    print(f"OK\tuniversal-tenant {dname} ({kind}): selects by app-id" if sel.get("app-id") == app_id else f"BAD\tuniversal-tenant {dname} ({kind}): matchLabels missing app-id={app_id}")
+                elif kind == "CiliumNetworkPolicy":
+                    if dname.endswith("-client-egress"):
+                        targets = [e.get("matchLabels") or {} for rule in dig(doc, "spec.egress") or [] for e in rule.get("toEndpoints") or []]
+                        ok_t = targets and all(t.get("app-id") == app_id for t in targets)
+                        print(f"OK\tuniversal-tenant {dname} (CNP egress): targets app-id={app_id}" if ok_t else f"BAD\tuniversal-tenant {dname} (CNP egress): target missing app-id={app_id}")
+                    else:
+                        sel = dig(doc, "spec.endpointSelector.matchLabels") or {}
+                        print(f"OK\tuniversal-tenant {dname} (CNP): endpointSelector names app-id={app_id}" if sel.get("app-id") == app_id else f"BAD\tuniversal-tenant {dname} (CNP): endpointSelector missing app-id={app_id}")
+
     # Printing nothing is how this failed for as long as it did. Say so here, where
     # the reason is known, instead of leaving the wrapper to infer it from silence.
     if examined == 0:

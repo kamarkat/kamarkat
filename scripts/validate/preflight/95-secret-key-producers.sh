@@ -20,7 +20,7 @@ validate_secret_key_producers() {
 
     local out rc=0
     out=$(cd "$VALIDATE_ROOT" && python3 - <<'PY'
-import glob, os, re, yaml
+import glob, os, re, subprocess, yaml
 
 # Credentials issued by systems OUTSIDE the platform, so nothing here can generate
 # them. They are no longer hand-seeded: hub-bootstrap.sh step 6b builds a Secret
@@ -189,6 +189,29 @@ for f in glob.glob("manifests/**/*.yaml", recursive=True):
                 wanted.setdefault(prop, f)
             elif k.startswith("spokes/") and k.endswith("/platform"):
                 wanted_cell.setdefault(prop, (k + "#" + prop, f))
+
+# Also render universal-tenant with capability fixtures so per-app capability keys
+# (e.g. openfga-api-token) must have hub-operator producers too.
+for fixture in sorted(glob.glob("scripts/validate/fixtures/121-authorizer-isolation/valid.yaml")):
+    r = subprocess.run(["helm", "template", "probe", "manifests/tenants/charts/universal-tenant", "-f", fixture],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("\t".join(["BAD", fixture, "universal-tenant fixture failed to render: " + r.stderr.strip()]))
+        continue
+    for d in yaml.safe_load_all(r.stdout):
+        if not isinstance(d, dict) or d.get("kind") != "ExternalSecret":
+            continue
+        store = (d.get("spec", {}).get("secretStoreRef") or {}).get("name", "")
+        if store != "tenant-secret-store":
+            continue
+        comp = (d.get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component", "")
+        if comp not in ("openfga", "openfga-client"):
+            continue
+        for item in d["spec"].get("data") or []:
+            ref = item.get("remoteRef") or {}
+            k, prop = ref.get("key"), ref.get("property")
+            if k and prop and "/tenants/" in k:
+                wanted.setdefault(prop, f"{fixture} ({d['metadata']['name']})")
 
 # Producers whose key names are BUILT from declared input and so cannot be found by
 # scanning for literals: one OAuth client credential per client a fleet declares

@@ -765,6 +765,14 @@ components:
     repo: formancehq/ledger
     layer: capability
     match: ["ghcr.io/formancehq/ledger"]
+  # ── Authorizer & Lakehouse (ADR-121, ADR-118) ───────────────────────────
+  - name: OpenFGA
+    description: Fine-grained authorization store (ReBAC), deployed per declaring application and for Lakekeeper.
+    license: Apache-2.0
+    repo: openfga/openfga
+    layer: capability
+    match: ["docker.io/openfga/openfga"]
+    ref: docs/adr/121-an-application-declares-its-own-authorizer.md
   # ── Billing (ADR-113) ───────────────────────────────────────────────────
   - name: Lago
     description: The billing engine. Rates usage into invoices, run unmodified.
