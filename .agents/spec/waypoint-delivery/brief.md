@@ -29,11 +29,12 @@ All four are proven by the gates in §10.
 |---|---|
 | W1 Multi-architecture images | **Done.** `docker-bake.hcl:48` builds `linux/amd64` and `linux/arm64`. Confirm the published images are multi-architecture (part of gate G-A) |
 | W2 Phase 1 gate and memory measurement | **Partial.** Findings are in the local-development skill (`5cb08915`); the gate is not passed |
-| W3 Local branches as provider values; remove `--profile` | **Not done.** `--profile` is still at `cmd/kakt/local.go:92` |
+| W3 Local branches as provider values; remove `--profile` | **Done** (`4196daad`); the RE's wording list includes `--profile` mentions in the skill and docs |
 | W4 Two `--infra-only` instances plus one full | **Not done** |
 | W5 CAPD | **Not started.** No `docker` entry in the provider registry, no local SpokePool |
 | W6 Documentation | **Partial** |
-| B, tenant databases (ADR-120 D1–D7) | **Committed** (`d87b7d29` … `e88afa82`). Not yet verified on a cluster |
+| B, tenant databases (ADR-120 D1–D7, B4) | **Committed** (`d87b7d29` … `e88afa82`, B4 `b956ac7d`). Not yet verified on a cluster |
+| Spikes C1, D4, D7, D8 | **Reported 2026-12-07.** C1 passes; D7 passes; D4 and D8 ruled (§11 changelog) |
 | C, per-app OpenFGA | **Not started.** Needs ADR-121 (§6) |
 | D, lakehouse | **Not started** |
 
@@ -199,7 +200,12 @@ The code is committed. What remains:
 - **D4: hub services**, under `manifests/hub-core-services/lakehouse/`:
   - Lakekeeper 0.15.1:
     - OIDC from the hub's Zitadel, with its own platform project and audience;
-    - its secret backend is OpenBao KV v2. Verify that 0.15.1 supports this first, and stop if it doesn't;
+    - its secret backend is OpenBao KV v2 (verified in 0.15.1), in a key-value mount of its own;
+    - **it logs in under ADR-118 §6's `userpass` exception**, the only method 0.15.1 has:
+      - one user, `lakekeeper`, whose policy reaches only Lakekeeper's key-value mount; tokens non-renewable, at most 10 minutes, with the same bound on the mount;
+      - the password from ESO, delivered only to Lakekeeper's namespace, with a Reloader annotation;
+      - `VAULT_CACERT` set to the mounted `openbao-listener-trust` bundle, so Lakekeeper verifies OpenBao's certificate;
+      - **verify first, and stop if it fails:** Lakekeeper logs in again when its 10-minute token expires, without a restart;
     - it authenticates to OpenFGA with a pre-shared key.
   - OpenFGA, reachable from Lakekeeper only.
   - A gateway route at `lakehouse.<hubDomain>` that requires a Zitadel token. Locally that's `lakehouse.localtest.me`.
@@ -220,6 +226,12 @@ The code is committed. What remains:
     - per app per managed cluster: OLake;
     - per app: the reconciler and the executor.
   - It gives each managed cluster's lakehouse key to Lakekeeper, and updates it on rotation.
+  - **Lakekeeper's OpenBao login (ADR-118 §6 exception):**
+    - at Enabled, it enables the `userpass` mount and Lakekeeper's key-value mount, and creates the user `lakekeeper` with its policy; at Disabled, after deleting `lakekeeper-db`, it disables both mounts;
+    - it generates the password at the hub scope, and rotates it on a schedule and on demand: change the user's password, force ESO's refresh, and let Reloader restart Lakekeeper;
+    - its own OpenBao policy gains only the `userpass` mount's configuration, that one user and Lakekeeper's key-value mount. It gains nothing else under OpenBao's authentication or system paths;
+    - tests: a fake OpenBao proving the order at Enabled, rotation and Disabled, and that the policy it writes for `lakekeeper` names only Lakekeeper's mount.
+  - **Per-app query-event credential (ADR-078 addendum 11 §4):** it generates one per data-enabled app at the app's OpenBao scope, and removes it when the app is deactivated or purged.
   - It keeps a capability-state object: Enabled, Retained (listing what remains), Disabled. Only at Disabled does it delete Lakekeeper, then OpenFGA, then `lakekeeper-db`. `kakt verify` shows the state.
   - Conditions, metrics and alerts on the hub's VictoriaMetrics.
 - **D6: the managed cluster's data plane**, in `spoke-catalog`, gated by the capability:
@@ -248,14 +260,26 @@ The code is committed. What remains:
   - Roles `_sub` (with `CONNECT` on the source database only, and `SELECT` on the published tables), `_cdc` and `_proj`.
   - The OLake worker, which only checks that its slot and publication exist.
   - Maintenance CronJobs, run as the maintenance identity, honouring the snapshot minimum and the suspension mark.
-- **D8: the query-event store (spike, then build).**
-  - **Requirements:**
-    - Trino's HTTP event listener delivers created and completed events at least once;
-    - they survive a coordinator restart;
-    - they can be looked up by trace token;
-    - they're kept longer than the longest `resolutionWindow` plus a margin.
-  - **Candidates, using only what's already on the managed cluster:** Loki through Alloy, which I lean towards. `analytics-cnpg` is not a candidate, because it is rebuilt from scratch.
-  - **Report** the choice, the lookup interface the app will use (§8), and the retention setting. If no existing component meets all four requirements, stop.
+- **D8: the query-event store, built to ADR-078 addendum 11.** The spike chose Loki through Alloy; the design is ruled. Two parts, in this order.
+  - **D8a: Loki multi-tenant on every cluster (hub and managed), not gated by the lakehouse.** Land and verify this on its own before D8b, because it touches every log path.
+    - Loki with authentication on, in both vendored Loki manifests.
+    - Every existing writer and reader names tenant `box`: Alloy's Loki writes (hub and managed cluster), the Loki routes in both `vmauth` configurations (which set the tenant and override any the caller sends), and any other reader you find. **List every one in your report.**
+    - Tests: a render test that every Loki client names `box`, and a local check that Grafana still shows hub and managed-cluster logs and that a request with no tenant is refused.
+  - **D8b: query events, gated by the lakehouse capability, on the managed cluster.**
+    - Trino 484's HTTP event listener posts created and completed events to the cluster Alloy's new receiving port, with retries on. A NetworkPolicy admits only Trino to that port.
+    - Alloy's pipeline:
+      - keeps query id, Trino user, trace token, final state and error, and drops the rest, including the query text;
+      - stores the trace token as structured metadata, not as a label;
+      - writes every event to `box`;
+      - also writes an event to `<t>_<a>` when the authenticated Trino user is one of that app's reconciler or executor identities. The mapping is assembled by ESO from one labelled entry per app, the D7 pattern, with Reloader. Never route on client tags, source or session properties.
+    - The Loki chart's gateway, vendored from the same chart version as Loki (`loki 7.5.0`):
+      - basic authentication per app; the tenant is taken from the authenticated name, and any tenant header the caller sends is overridden;
+      - query endpoints only. No push, deletion or ruler endpoints, and no other tenant;
+      - the credential list is assembled by ESO from the per-app credentials, with Reloader;
+      - **verify first, and stop if it fails:** at the pinned chart version, the gateway can pin the tenant to the authenticated user and refuse a different one. If that needs anything beyond the chart's own values, report it before writing it.
+    - Per-tenant retention of `resolutionWindow + 24h`, and per-tenant ingestion limits, in Loki's runtime configuration, assembled per app. `box` keeps 7 days.
+    - NetworkPolicy: `platform-observability` admits the gateway's port only from each data-enabled app's declared reconciler and executor workloads.
+    - Tests: render tests for the routing, the field filter and the gateway configuration; then ADR-078 addendum 11 §6 on the Mac mini, as part of G-D.
 - **D9: object storage and teardown.**
   - Add `objectstore.LakehouseBucket(cluster)`, named `<spoke>-lakehouse`.
   - Issue its key into `spokes/<spoke>/lakehouse`, wherever the managed cluster's other object-storage credentials are issued.
@@ -275,7 +299,8 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 |---|---|
 | Database `<key>` | Secret `tenant-<appId>-<key>-db-credentials` (ADR-120 §2): `host`, `port`, `username`, `password`, `database`, `sslmode` direct, for migrations and session work; `url` pooled, for application traffic. `waypoint-pooler-app` no longer exists |
 | OpenFGA | ConfigMap `<app>-openfga` (`OPENFGA_API_URL`, `OPENFGA_MAX_TUPLES_PER_WRITE`) and Secret `<app>-openfga-token` (`OPENFGA_API_TOKEN`) |
-| Trino | ConfigMap `<app>-lakehouse`, holding: `TRINO_URL`; `LAKEHOUSE_CATALOG` (`<t>_<a>`); `LAKEKEEPER_URL` and `LAKEKEEPER_CATALOG_URL` (`lakehouse.<hubDomain>`, for the reconciler's grant management); `TRINO_QUERY_EVENTS_URL` (from D8); and the CA bundle for Trino's internal TLS |
+| Trino | ConfigMap `<app>-lakehouse`, holding: `TRINO_URL`; `LAKEHOUSE_CATALOG` (`<t>_<a>`); `LAKEKEEPER_URL` and `LAKEKEEPER_CATALOG_URL` (`lakehouse.<hubDomain>`, for the reconciler's grant management); `TRINO_QUERY_EVENTS_URL` (the Loki gateway's query endpoint on the managed cluster, D8b); and the CA bundle for Trino's internal TLS |
+| Query-event credential | Secret `<app>-lakehouse-query-events` (`username`, `password`), delivered only to the declared reconciler and executor workloads. Records are deduplicated by query id, and a missing record means "unknown" |
 | Reconciler identity | Secret `<app>-lakehouse-reconciler`, delivered only to the declared reconciler workload |
 | Executor identity | Secret `<app>-lakehouse-executor`, delivered only to the declared executor workload |
 | Projection migrations | Secret `<app>-lakehouse-projection`, delivered only to the app's migration workload |
@@ -297,9 +322,8 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 
 1. **Now, in parallel:**
    - A-W2, A-W3, A-W4;
-   - first: the spikes C1, the D4 Lakekeeper check, D7's ESO spike and D8 — they can stop work, so they report before D1, D2 and C2 start;
-   - B4 (no cluster needed);
-   - then D1, D2.
+   - D1, D2 (the spikes are reported and ruled);
+   - D8a (Loki multi-tenant), which needs only the hub, and is verified before anything else touches Loki.
 2. **G-A:** the Phase 1 gate (A-W2), the instances (A-W4), multi-architecture images confirmed.
 3. **A-W5 and A-W5b, then G-B** (§5).
 4. **C2–C4, then G-C** (§6).
@@ -317,3 +341,8 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
   - `_proj` is now in ADR-118 §2, §5 and Ownership, and in ADR-120's length note.
   - Pins: corrected from `components.yaml` to the component's manifests plus both architecture files (D4, C3).
   - §10 order: the four spikes report before D1, D2 and C2.
+- **2026-12-07, spike rulings:**
+  - C1 passes. Set the pooler's `max_prepared_statements` to `"200"` explicitly in the `TenantDatabase` composition, so a future PgBouncer default can't drop it to 0 (do it with C3).
+  - D7 passes. The OPA data merge uses `conflictPolicy: Error`.
+  - D4: Lakekeeper's only OpenBao login is `userpass`. The architect ruled a bounded exception (ADR-118 §6, ADR-117 header); D4 and D5 carry it.
+  - D8: Loki through Alloy, made multi-tenant (ADR-078 addendum 11, ADR-118 §8). D8 is now D8a and D8b; §8 gains the query-event credential.

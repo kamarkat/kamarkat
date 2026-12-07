@@ -8,6 +8,8 @@
 
 **Amends:** ADR-003, ADR-023, ADR-030, ADR-031, ADR-032, ADR-035, ADR-039, ADR-040, ADR-076, ADR-078, ADR-079, ADR-092, ADR-111, ADR-112; Standing Decision 5 of `adr-template.md`
 
+**Amended by:** ADR-118 (2026-12-07): one bounded exception to §4's Kubernetes authentication for hub identities. Lakekeeper logs in with `userpass`, a mount holding one user whose policy reaches only Lakekeeper's own key-value mount, with §4's token lifetimes, a password hub-operator rotates, and the mount existing only while the lakehouse capability is enabled. Withdrawn when Lakekeeper supports Kubernetes or JWT authentication.
+
 **Relates to:** ADR-011 (declarative state over imperative jobs), ADR-014 (platform-owned stateful infrastructure), ADR-043 (authority model), ADR-063/068 (bundle and release), ADR-100 (deprecated KMS model), ADR-115 (cluster acceptance)
 
 **Design record:** `docs/plans/openbao-cnpg-secret-management-proposal.md` holds the dependency inventory, source citations at the pinned versions, and the behavioural acceptance scenarios.

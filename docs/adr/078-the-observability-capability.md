@@ -20,6 +20,8 @@ is the one read interface, and a spoke uses no third-party cloud infrastructure.
 Supersedes addendum 5 §2's external per-cluster heartbeat and addendum 7's per-cell
 alert credentials.*
 
+*Amended by: addendum 11 (2026-12-07) — Loki runs multi-tenant on every cluster: the box's telemetry is tenant `box`, and each data-enabled application has a query-event tenant it reads through the Loki gateway (ADR-118 §8). Amends add.1 §9 and §10 and add.5 §4; add.1 §4 stands.*
+
 *Amended by: ADR-098 (Metering Sources over Spoke Egress and Records in Lago) — add.1
 §6's tenant series exclusion gains a metering carve-out: in-cluster container
 usage series for `tenant-*` namespaces are collected as accounting data.
@@ -2422,3 +2424,75 @@ replicated Loki processes are not highly available without the ring, storage and
 replication to match. A development cluster declared single-node does not carry
 production HA overhead. Retention stays configurable, and historical metrics are not
 moved to S3-backed querying merely to extend it.
+
+## Addendum 11: Loki is multi-tenant, and a data application reads its own query events (2026-12-07) — Accepted as design
+
+**Status: Accepted as design (2026-12-07); not implemented.** Required by ADR-118 §8 (query-event records) and Waypoint ADR-070 §10.
+
+**Amends** addendum 1 §9 (ingress to `platform-observability`) and §10 (retention), and addendum 5 §4 (Loki's configuration). **Addendum 1 §4 stands:** the platform still ships no isolation between app teams inside the box's own telemetry.
+
+### 1. Why
+
+- ADR-118 §8 requires durable Trino query-event records that an application reads to recover a query id from the trace token it set. They must be retained beyond the application's resolution window.
+- Each cluster's Loki runs as a single store with no authentication. Admitting an application workload to it would expose every log on the cluster, including OpenBao's audit stream, which ADR-117 restricts.
+- Its retention is 7 days for everything, which is shorter than a resolution window may be.
+
+### 2. Loki runs with authentication on every cluster
+
+- **Loki runs multi-tenant on the hub and on every spoke.** One configuration, whether or not the lakehouse is enabled.
+- **The box's telemetry is one tenant, `box`.** Every existing write and read moves to it unchanged: Alloy's writes, the cluster's `vmauth` route that serves the hub's Grafana (addendum 8), alert evaluation and every other reader.
+  - `vmauth` sets the tenant on its Loki routes and overrides any tenant a caller sends, so the hub's Grafana reads `box` and nothing else.
+  - A reader or writer that does not name a tenant is refused by Loki. That's the intended failure: it shows up as a broken reader, not as data silently going to the wrong tenant.
+- **Each data-enabled application has a query-event tenant on each spoke it runs on,** named `<tenantId>_<appId>` (ADR-118 naming). The name contains an underscore and `box` doesn't, so the two can never collide.
+- **No other tenants exist.** Tenant application telemetry received over OTLP (addendum 1 §3) stays in `box`.
+
+### 3. Writing query events
+
+- **Trino's HTTP event listener posts each query's creation and completion to the spoke's cluster Alloy,** on a dedicated receiving port. Only Trino may reach that port.
+- **Alloy keeps only the fields ADR-118 §8 names:** query id, Trino user, client trace token, final state and error. It drops the query text and everything else, because a statement can carry data values. The trace token is stored as structured metadata, not as a label, so it adds no stream cardinality.
+- **Every event is written to `box`,** where operators see every query through Grafana.
+- **An event is also written to an application's tenant only when its authenticated Trino user is one of that application's machine identities** (its reconciler or its transformation executor, ADR-118 §6).
+  - The mapping from identity to tenant is assembled from one labelled entry per application, the same way the spoke assembles Trino catalogs (ADR-118 §2). A reloader restarts Alloy's event pipeline when it changes.
+  - A user's interactive query, a maintenance job's query or an unmapped identity is written to `box` only.
+  - The routing uses the identity Trino authenticated, never a value the client sets (client tags, source or session properties). An application therefore cannot write records into another application's tenant.
+- **Delivery is at least once from Trino to Alloy.** Trino retries failed and throttled posts; Alloy buffers on its persistent volume until Loki accepts.
+  - Events still queued in Trino's memory when its coordinator stops abruptly, or that exhaust Trino's retries, are lost. ADR-118 §8 accepts this: an absent record is never treated as proof that no query ran.
+  - A record can arrive twice; readers deduplicate by query id.
+
+### 4. Reading query events
+
+- **Applications read only through the Loki chart's own gateway, on the spoke.** The gateway is part of the pinned Loki release, not a new component, and it exists only while the lakehouse capability is enabled.
+  - Each application authenticates with its own credential. The gateway sets the tenant from the authenticated name and overrides any tenant header the caller sends.
+  - It exposes only the query endpoints. It exposes neither push, nor deletion, nor the ruler, nor any tenant but the caller's.
+- **Credentials:** hub-operator generates each application's query-event credential at the application's OpenBao scope. ESO delivers it only to the application's declared reconciler and executor workloads, and the gateway's credential list is assembled from the same per-application entries.
+- **Network:** `platform-observability` admits the gateway's port only from those two workloads of data-enabled applications. The ports of Loki itself stay closed to every tenant workload (addendum 1 §9).
+- **When an application leaves:**
+  - when it is deactivated or purged under ADR-118 §10, its mapping entry and gateway credential are removed;
+  - its tenant then receives no writes and can no longer be read;
+  - its records expire with its retention, and nothing deletes them early.
+
+### 5. Retention
+
+- **`box` keeps addendum 1 §10's 7 days.**
+- **An application's tenant is retained for its declared resolution window plus 24 hours** (ADR-118 §8), set per tenant in Loki's runtime configuration, which Loki reloads without a restart.
+- **Each application's tenant has its own ingestion limits,** so one application's query volume cannot exhaust the store.
+- **Durability:** records live in the cluster's log bucket, like every other log. Addendum 1 §10 still holds: Loki is not backed up. A lost log bucket loses the records, and the application treats a missing record as unknown, never as "no query ran".
+
+### 6. Acceptance
+
+On a spoke with the lakehouse enabled and two data-enabled applications:
+- each application reads its own executor's query events by trace token through the gateway;
+- it is refused when it presents no credential, another application's credential or a tenant header for another tenant;
+- neither application can read `box` or reach Loki's own ports;
+- a user's interactive query appears in `box` and in no application's tenant;
+- the hub's Grafana still reads every cluster's logs, and a request without a tenant is refused;
+- records survive a Trino coordinator restart and a Loki restart;
+- an application's tenant keeps its records for the declared window plus 24 hours, while `box` keeps its 7 days.
+
+### 7. Consequences
+
+- **Positive:** tenant applications can read the query events they own, and nothing else in Loki. OpenBao's audit stream and platform logs are no longer readable by any workload that reaches Loki without a tenant.
+- **Negative:**
+  - Every Loki reader and writer now names a tenant, and a missed one fails. The implementation lists them all; this repository has Alloy and `vmauth` on every cluster.
+  - The gateway, the event-receiving port and the per-application assembly are new surfaces on each spoke while the lakehouse is enabled.
+  - Application tenants may hold records longer than 7 days, so the log bucket grows with resolution windows.

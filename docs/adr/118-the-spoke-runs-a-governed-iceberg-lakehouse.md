@@ -20,6 +20,8 @@ Revision 3 agrees with every requirement Waypoint ADR-070 (revision 8, Accepted 
 - maintenance identity and snapshot-retention minimum.)
 **Amended by:** ADR-120 (2026-12-07): an application may declare several databases, so its lakehouse declaration names the source database by its `databases` key, and "the application's source database" throughout means that declared database. Every tenant database revokes `CONNECT` from `PUBLIC`, which the database-scope rule in §5 depends on.
 **Exception granted (2026-12-04), narrowed by revision 4:** §3 (OLake's logical slot on `analytics-cnpg` is reconciled by a lease-locked job on the spoke, a bounded exception to the preference for continuously reconciling controllers), withdrawn when CNPG or OLake declares that slot.
+**Exception granted (2026-12-07):** §6 (Lakekeeper logs in to OpenBao with `userpass`, a bounded exception to ADR-117 §4's Kubernetes authentication for hub identities, because Lakekeeper 0.15.1 supports no other method), withdrawn when Lakekeeper supports Kubernetes or JWT authentication.
+**Amended (2026-12-07):** §8's query-event store is the spoke's Loki, multi-tenant under ADR-078 addendum 11; each application reads its own records through the Loki gateway.
 **Amended:** 2026-12-04 on acceptance: §11 is proven on `kakt local`, because the persistent RE test box was deleted (2026-12-03); object-storage specifics are proven on the first cloud spoke before data is enabled there. Local development uses ADR-119's `capabilities.lakehouse`.
 **Relates to:** ADR-014 (platform-owned stateful infrastructure), ADR-039 (ownership model), ADR-043 (authority model), ADR-066 (required machinery and selectable capabilities), ADR-078 (the observability capability), ADR-109 and ADR-113 (capabilities run on the hub), ADR-111 (hub succession), ADR-112 (each platform application owns its cluster), ADR-114 (destroying a box), ADR-115 (cluster acceptance), ADR-117 (OpenBao), ADR-120 (tenant databases); Waypoint ADR-070 (the business ontology defines governed data products)
 
@@ -117,7 +119,7 @@ The lakehouse is:
   - While it is enabled, the hub runs Lakekeeper, OpenFGA and `lakekeeper-db`, and every spoke runs Trino, OPA and `analytics-cnpg`, as ADR-078 runs the observability stores on every cluster.
   - While it is off, none of them exists on a box that never enabled it. Turning it off is governed by §10.
 - **`lakekeeper-db`** is the capability's own cluster (ADR-112): its owner roles separate from its login roles, a pooler, its own backups, a metrics Service, a NetworkPolicy and a recovery runbook. Lakekeeper and OpenFGA share it so that the catalog and its permissions restore to the same point.
-- **Lakekeeper's secret store is OpenBao.** The storage credentials Lakekeeper holds for its warehouses are kept in OpenBao at Lakekeeper's own path, never in `lakekeeper-db` (§6).
+- **Lakekeeper's secret store is OpenBao.** The storage credentials Lakekeeper holds for its warehouses are kept in OpenBao, in a key-value mount of Lakekeeper's own, never in `lakekeeper-db`. Lakekeeper logs in to OpenBao under the exception in §6.
 - **Not deployed:** Lakekeeper+, OLake's UI and control plane, Marquez, DataHub and OpenMetadata.
 - **Pinning:**
   - Each image is pinned by immutable digest and each chart by exact version.
@@ -311,6 +313,21 @@ No two reconcilers own the same table.
   - **Rotation:** a new key is written to the system of record; ESO delivers it to the spoke; hub-operator updates each of the spoke's Warehouses; the old key is revoked once all three report the new one.
   - **Revocation:** revoking a spoke's key stops Lakekeeper, Trino and OLake for that spoke only.
 
+- **Lakekeeper's OpenBao login (exception to ADR-117 §4):**
+  - Lakekeeper 0.15.1 can log in to OpenBao only with username and password, at a mount it names itself, `userpass`. It has no Kubernetes or JWT login.
+  - **Scope:**
+    - the `userpass` mount and Lakekeeper's key-value mount exist only while the capability is Enabled or Retained (§10);
+    - the mount holds exactly one user, `lakekeeper`;
+    - that user's policy reaches only Lakekeeper's key-value mount;
+    - its tokens follow ADR-117 §4's lifetimes: non-renewable, at most 10 minutes, with the same bound on the mount.
+  - **Owner:** hub-operator enables both mounts and creates the user. Its OpenBao policy reaches the `userpass` mount's configuration, that one user and Lakekeeper's key-value mount, and nothing else in OpenBao's authentication configuration.
+  - **The password:** hub-operator generates it at the hub scope, and ESO delivers it only to Lakekeeper's namespace.
+  - **Rotation:**
+    - hub-operator rotates the password on a schedule and on demand. It changes the user's password, then has ESO deliver the new value, and Reloader restarts Lakekeeper;
+    - Lakekeeper cannot log in between the change and its restart. Lakekeeper is unavailable for that window, which is bounded by ESO's delivery, and lakehouse requests fail closed during it.
+  - **Revocation:** disabling the `userpass` mount revokes every token issued through it. hub-operator does this at Disabled, and an operator can do it at any time to cut Lakekeeper off from its credentials.
+  - **Trust and audit:** Lakekeeper verifies OpenBao's certificate against the platform's listener trust, and every login is in OpenBao's audit stream (ADR-117 §8).
+
 ### 7. Query limits
 
 | Limit | Mechanism |
@@ -331,10 +348,12 @@ No two reconcilers own the same table.
   - Alloy ships them to Loki as the platform's observed lineage.
   - It is not the authoritative store of tenant lineage.
 - **Query-event records:**
-  - Trino's event listener records every query's creation and completion: query id, Trino user, client trace token, final state and error.
-  - Records are delivered at least once to a durable platform store, and retained longer than the application's operation resolution window.
-  - Applications use them to recover a query id by the trace token they set, when the client never received it (ADR-070 §10). An absent record is never treated as proof that no query ran.
-  - The listener plugin and store are pinned in implementation, and acceptance proves the delivery and retention.
+  - Trino's event listener records every query's creation and completion: query id, Trino user, client trace token, final state and error. No other field is kept; query text is dropped.
+  - **The store is the spoke's Loki, multi-tenant (ADR-078 addendum 11):**
+    - Trino posts to the spoke's Alloy, which writes every record to the box's tenant and, when the authenticated Trino user is one of the application's machine identities (§6), also to that application's tenant `<tenantId>_<appId>`;
+    - delivery is at least once. Records still queued in Trino when its coordinator stops abruptly are lost;
+    - an application's tenant is retained for its resolution window plus 24 hours.
+  - **Reading:** an application's reconciler and executor read only their application's tenant, through the Loki gateway with the application's own credential, to recover a query id from the trace token they set when the client never received it (ADR-070 §10). An absent record is never treated as proof that no query ran, and a duplicate is resolved by query id.
 - **Tenant lineage and quality:**
   - These records are written by the application into its own source database (§4).
   - They are published with the approved tables and arrive through the projection as `_raw.lineage_events` and `_raw.quality_results`.
@@ -399,7 +418,7 @@ Capacity is planned per data-enabled application, not per project inside an appl
 - hub-operator records the capability's state in an object it owns:
   - **Enabled** while the box selects it;
   - **Retained** while the box no longer selects it and any Project or Warehouse remains. It lists each one, keeps Lakekeeper running to carry out purges, and creates nothing new;
-  - **Disabled** once nothing remains. Only then does hub-operator delete Lakekeeper, OpenFGA and `lakekeeper-db`, in that order.
+  - **Disabled** once nothing remains. Only then does hub-operator delete Lakekeeper, OpenFGA and `lakekeeper-db`, in that order, and then disable Lakekeeper's `userpass` and key-value mounts (§6).
 - **The invariant:** the capability cannot reach Disabled while any catalog resource it owns remains unpurged. A template check is not relied on for this; hub-operator enforces it.
 - Turning it on again from Retained re-adopts the retained resources.
 - On spokes, Trino, OPA and `analytics-cnpg` are removed by GitOps when the capability is off. Every application's source must already be retired: an application declaring the capability fails to render while the box is off.
@@ -443,13 +462,19 @@ Acceptance is proven on a `kakt local` box, with the capability on the hub and a
     - slot invalidation at the WAL limit recovers as §5 describes;
     - an OLake worker restarts and resumes;
     - a lost `analytics-cnpg` is rebuilt from the source, and lineage, quality and event records are intact afterwards.
-12. Lineage and quality records reach `_raw.*` and can be queried by the transformation executor. Observed lineage reaches Loki. Query-event records carrying a client trace token survive a Trino coordinator restart, and are retained beyond the resolution window.
+12. Lineage and quality records reach `_raw.*` and can be queried by the transformation executor. Observed lineage reaches Loki. Query-event records carrying a client trace token survive a Trino coordinator restart, and are retained beyond the resolution window. An application reads its own records through the gateway and is refused another application's and the box's (ADR-078 addendum 11 §6).
 13. `lakekeeper-db` restores both databases to one point from CNPG backup, and permissions match the catalog afterwards. Orphan-file removal stays suspended after the restore until the comparison of §10 completes. Lakekeeper's API responses do not echo storage credentials, and `lakekeeper-db` holds none.
 14. **The capability:** with it off, no lakehouse resource exists on the hub or a spoke, and an application declaring it fails to render. Turning it off with a Warehouse remaining leaves Lakekeeper, OpenFGA and `lakekeeper-db` running, reports Retained with the Warehouse named, and creates nothing new; after the purge, they are deleted and the state is Disabled.
 15. **Per-spoke catalogs:** two spokes hosting one application have two Warehouses with separate storage profiles and buckets. Each spoke's Trino lists only its own applications' catalogs, and its clients are refused another spoke's Warehouse.
 16. **Authorization latency:** the time a Trino query spends on permission checks against the hub is measured under representative query and concurrency load, and recorded. No latency or performance claim is made before it.
 17. **Hub outage:** with the hub unreachable, lakehouse queries and ingestion fail closed on the spokes while applications keep serving. After recovery within the WAL limit, OLake resumes without a reload; beyond it, the slot recovers as §5 describes.
 18. **The lakehouse key:** the backup bucket refuses the lakehouse key, and the lakehouse bucket is deleted and verified by `kakt teardown box`.
+19. **Lakekeeper's OpenBao login:**
+    - the `userpass` mount exists only while the capability is Enabled or Retained, and holds only `lakekeeper`;
+    - that user can reach nothing outside Lakekeeper's key-value mount, and its tokens live at most 10 minutes;
+    - Lakekeeper keeps working across token expiry and logs in again;
+    - after a password rotation, Lakekeeper serves again after its restart;
+    - disabling the mount stops Lakekeeper's access to storage credentials.
 
 No claim of production-scale performance is made without a measured test.
 
@@ -483,6 +508,9 @@ No claim of production-scale performance is made without a measured test.
 | Lineage, quality and event source tables | The application's source database | The application | The application | Publication | Day-1+ |
 | OLake worker; its checkpoint state | The spoke's GitOps; OLake | Platform | ArgoCD | `_raw` | Day-1+ |
 | Lakekeeper administration credential | OpenBao (hub scope) | Platform | hub-operator | hub-operator only | Day-1+ |
+| Lakekeeper's OpenBao login: the `userpass` mount, its one user and password, and Lakekeeper's key-value mount (§6 exception) | OpenBao (hub scope) | Platform | hub-operator (mounts, user, rotation), ESO (delivery), Reloader | Lakekeeper | Day-1+ |
+| Query-event records and each application's query-event tenant (§8) | The spoke's Loki (ADR-078 addendum 11) | Platform | Alloy (write), Loki (retention) | The application's reconciler and executor, through the Loki gateway; operators through Grafana | Day-1+ |
+| Query-event identity mapping and gateway credential, per application | The spoke's GitOps, from the application's values; the credential in OpenBao (application scope) | Platform | ArgoCD; hub-operator (credential); ESO (assembly, delivery) | Alloy, the Loki gateway, the application | Day-1+ |
 | Spoke technical clients (Trino catalog, OPA bridge, maintenance, OLake) | OpenBao (spoke scope) | Platform | hub-operator (provisioning), ESO (delivery) | Trino, OPA, maintenance jobs, OLake | Day-1+ |
 | Lakehouse bucket key | OpenBao (`spokes/<spoke>/lakehouse`) | Platform | ESO (spoke); hub-operator (Lakekeeper's copy) | Trino, OLake, Lakekeeper | Day-1+ |
 | The application reconciler's and executor's credentials | OpenBao (application scope, one path each) | Platform | hub-operator (provisioning), ESO (delivery) | The application's reconciliation and transformation workloads respectively | Day-1+ |
@@ -517,6 +545,8 @@ No claim of production-scale performance is made without a measured test.
   - One lakehouse key per spoke makes Lakekeeper, Trino and OLake a cross-tenant trust boundary on that spoke. A prefix is a convention, not storage authorization, and this is not tenant storage-level isolation.
   - Stronger isolation needs per-tenant keys with bucket policies that allowlist only that key, or separate Hetzner projects.
   - The source subscription credential can decode its whole source database. It is trusted platform infrastructure.
+- **Lakekeeper logs in to OpenBao with a password**, the platform's only non-Kubernetes login to OpenBao. It is confined to one user and one mount, rotated, audited and revocable, but it is a password that would grant Lakekeeper's access to whoever obtains it, until it is rotated.
+- **Rotating that password interrupts Lakekeeper** until ESO delivers the new value and Lakekeeper restarts.
 - **The slot job is an exception:** it is a job with a lock and a schedule, and its drift is repaired on that schedule.
 - **Costs:**
   - Logical replication on `shared-cnpg` affects every tenant on the spoke, and its first enablement restarts `shared-cnpg`.
@@ -530,11 +560,13 @@ No claim of production-scale performance is made without a measured test.
 - **The box's management values and environment-manager:** `capabilities.lakehouse`, gating the hub services, `lakekeeper-db` and the spokes' data plane.
 - **The hub (`hub-core-services`):** Lakekeeper, OpenFGA, their gateway route at `lakehouse.<hubDomain>`, and `lakekeeper-db` as a boundary-02 descriptor gated by the capability, with retain-on-delete on every stateful resource.
 - **hub-operator:** the lakehouse capability: catalog reconciliation, the spokes' technical clients, the capability state, and the deletion order at Disabled.
-- **`spoke-catalog`:** Trino, OPA, `analytics-cnpg`, the slot job with its `Lease`, schedule and alerts, the lakehouse bucket credential, network policies, the query-event listener and its durable store, gated by the capability.
+- **`spoke-catalog`:** Trino, OPA, `analytics-cnpg`, the slot job with its `Lease`, schedule and alerts, the lakehouse bucket credential, network policies, Trino's query-event listener and the Loki gateway, gated by the capability.
+- **ADR-078 (addendum 11):** Loki runs multi-tenant on every cluster, and each data-enabled application has a query-event tenant on its spokes.
+- **ADR-117:** a bounded exception to §4's Kubernetes authentication for hub identities, for Lakekeeper only.
 - **The universal-tenant chart and the spoke's tenant pipeline:** each application's catalog, mapping, publication, subscription, OLake worker and maintenance jobs, from its `capabilities.lakehouse` declaration.
 - **The `shared-cnpg` specification:** `wal_level=logical`, slot and WAL-sender limits, `max_slot_wal_keep_size`, and `pg_hba` rules for the replication roles.
 - **The `TenantDatabase` composition (ADR-120):** the replication roles and their `CONNECT` grants.
-- **OpenBao:** the hub-scope Lakekeeper administration credential and Lakekeeper's storage-credential path; spoke-scope technical clients and the lakehouse key; application-scope credentials for the reconciler and the executor.
+- **OpenBao:** the hub-scope Lakekeeper administration credential; the `userpass` mount, its one user and Lakekeeper's key-value mount, under the §6 exception; spoke-scope technical clients and the lakehouse key; application-scope credentials for the reconciler and the executor.
 - **Object storage and teardown:** a lakehouse bucket per spoke, included in `kakt teardown box`'s deletion and final check.
 - **`kakt emu` (ADR-119):** `capabilities.lakehouse` keeps one implementation of the catalog reconciliation and the slot job.
 
