@@ -126,8 +126,6 @@ resources:
   # declared by each workload chart. Listed after the anchor above because it
   # adds an allowance to the set that file places under enforcement.
   - tenant-dns-egress.yaml
-  # An application's own telemetry paths (ADR-078 add.12 §3, §4).
-  - tenant-telemetry-egress.yaml
   # IPv4-only CoreDNS upstreams (spoke nodes have no working IPv6 default
   # route; AAAA-first resolution broke ESO/ExternalSecrets). See coredns.yaml.
   - coredns.yaml
