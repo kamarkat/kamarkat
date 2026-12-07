@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	plakehouse "github.com/kamarkat/kamarkat/internal/platform/lakehouse"
+	plakeslot "github.com/kamarkat/kamarkat/internal/platform/lakehouse/slot"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -359,7 +359,7 @@ func (r *cnpgSubscriptionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 // EnsureOLakeSlotAndPublication delegates to the shared platform PGSlotEnsurer.
 func (m *LakehouseCNPGManager) EnsureOLakeSlotAndPublication(ctx context.Context, pubName, slotName string, tables []string) (slotRecreated bool, err error) {
-	return plakehouse.NewPGSlotEnsurer(m.analyticsDBURL).EnsureOLakeSlotAndPublication(ctx, pubName, slotName, tables)
+	return plakeslot.NewPGSlotEnsurer(m.analyticsDBURL).EnsureOLakeSlotAndPublication(ctx, pubName, slotName, tables)
 }
 
 // VerifyOLakeSlotAndPublication enforces OLake's start-up invariant: OLake

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/kamarkat/kamarkat/internal/platform/lakehouse/catalog"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -232,22 +233,30 @@ func (s *LakehouseSupervisor) Start(ctx context.Context) error {
 	}
 
 	s.Reconciler = NewLakehouseReconciler(LakehouseReconcilerConfig{
-		K8s:           s.k8s,
-		Namespace:     s.cfg.PlatformNamespace,
-		Events:        s.events,
-		HolderID:      "kakt-emu-" + s.instID,
-		LeaseTTL:      time.Duration(maxInt(s.cfg.Lakehouse.ReconcileLeaseTTLSeconds, 30)) * time.Second,
-		LakekeeperURL: s.LakekeeperURL,
-		OIDCServer:    s.oidc,
-		CNPG:          s.CNPG,
-		S3Endpoint:    s.S3URL,
-		S3AccessKey:   s.s3AccessKey,
-		S3SecretKey:   s.s3SecretKey,
-		Bucket:        s.bucketName,
-		CatalogName:   s.Catalogs[0],
-		PubName:       s.pubName,
-		SlotName:      s.slotName,
-		Domains:       s.cfg.Lakehouse.Data,
+		K8s:                         s.k8s,
+		Namespace:                   s.cfg.PlatformNamespace,
+		Events:                      s.events,
+		HolderID:                    "kakt-emu-" + s.instID,
+		LeaseTTL:                    time.Duration(maxInt(s.cfg.Lakehouse.ReconcileLeaseTTLSeconds, 30)) * time.Second,
+		LakekeeperURL:               s.LakekeeperURL,
+		OIDCServer:                  s.oidc,
+		CNPG:                        s.CNPG,
+		S3Endpoint:                  s.S3URL,
+		S3Region:                    "us-east-1",
+		S3AccessKey:                 s.s3AccessKey,
+		S3SecretKey:                 s.s3SecretKey,
+		Bucket:                      s.bucketName,
+		CatalogName:                 s.Catalogs[0],
+		PubName:                     s.pubName,
+		SlotName:                    s.slotName,
+		SoftDeleteExpirationSeconds: catalog.DefaultSoftDeleteExpirationSeconds,
+		Principals: catalog.Principals{
+			Reconciler:  "oidc~reconciler",
+			Executor:    "oidc~executor",
+			OLake:       "oidc~olake",
+			Maintenance: "oidc~maintenance",
+		},
+		Domains: s.cfg.Lakehouse.Data,
 	})
 	recRes, err := s.Reconciler.Reconcile(ctx, "kakt-emu-init-"+s.instID)
 	if err != nil {

@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/kamarkat/kamarkat/internal/platform/lakehouse/catalog"
+	"github.com/kamarkat/kamarkat/internal/platform/lakehouse/slot"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -536,18 +538,29 @@ func TestLakehouseReconcilerLeaseDriftAndRedaction(t *testing.T) {
 	defer lkSrv.Close()
 
 	rec := NewLakehouseReconciler(LakehouseReconcilerConfig{
-		K8s:           emu.Client,
-		Namespace:     emu.Config.PlatformNamespace,
-		Events:        emu.Events,
-		HolderID:      "runner-a",
-		LeaseTTL:      10 * time.Second,
-		LakekeeperURL: lkSrv.URL,
-		OIDCServer:    emu.OIDC,
-		S3Endpoint:    "https://127.0.0.1:9999",
-		S3AccessKey:   "ak-secret-1234",
-		S3SecretKey:   "super-secret-s3-key-xyz",
-		Bucket:        "local-app",
-		CatalogName:   "local_app",
+		K8s:                         emu.Client,
+		Namespace:                   emu.Config.PlatformNamespace,
+		Events:                      emu.Events,
+		HolderID:                    "runner-a",
+		LeaseTTL:                    10 * time.Second,
+		LakekeeperURL:               lkSrv.URL,
+		OIDCServer:                  emu.OIDC,
+		SlotEnsurer:                 testNoopSlotEnsurer{},
+		S3Endpoint:                  "https://127.0.0.1:9999",
+		S3Region:                    "us-east-1",
+		S3AccessKey:                 "ak-secret-1234",
+		S3SecretKey:                 "super-secret-s3-key-xyz",
+		Bucket:                      "local-app",
+		CatalogName:                 "local_app",
+		PubName:                     "local_app_olake_pub",
+		SlotName:                    "local_app_olake_slot",
+		SoftDeleteExpirationSeconds: catalog.DefaultSoftDeleteExpirationSeconds,
+		Principals: catalog.Principals{
+			Reconciler:  "oidc~reconciler",
+			Executor:    "oidc~executor",
+			OLake:       "oidc~olake",
+			Maintenance: "oidc~maintenance",
+		},
 	})
 
 	// 1. Initial converge creates resources & records drift.
@@ -579,14 +592,16 @@ func TestLakehouseReconcilerLeaseDriftAndRedaction(t *testing.T) {
 		t.Fatalf("expected 2 drift repairs, got %+v", res3)
 	}
 
-	// 4. Lease mutual exclusion: while another holder holds a live lease, Reconcile waits until timeout.
+	// 4. Lease mutual exclusion: while another holder holds a live lease, Reconcile exits cleanly with no changes.
 	if err := rec.AcquireLease(ctx, "external-holder"); err != nil {
 		t.Fatalf("AcquireLease external-holder: %v", err)
 	}
-	shortCtx, shortCancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer shortCancel()
-	if _, err := rec.Reconcile(shortCtx, "runner-b"); err == nil {
-		t.Fatalf("expected concurrent Reconcile to wait on active Lease")
+	res4, err := rec.Reconcile(ctx, "runner-b")
+	if err != nil {
+		t.Fatalf("expected clean exit on held Lease, got err=%v", err)
+	}
+	if !res4.SkippedLeaseHeld || !res4.IdempotentNoOp || res4.HeldBy != "external-holder" {
+		t.Fatalf("expected SkippedLeaseHeld by external-holder, got %+v", res4)
 	}
 	_ = rec.ReleaseLease(ctx, "external-holder")
 
@@ -600,6 +615,18 @@ func TestLakehouseReconcilerLeaseDriftAndRedaction(t *testing.T) {
 			t.Fatalf("secret leaked in EventLog: %+v", ev)
 		}
 	}
+}
+
+type testNoopSlotEnsurer struct{}
+
+func (testNoopSlotEnsurer) InspectSlot(context.Context, string) (slot.SlotState, error) {
+	return slot.SlotState{Exists: true}, nil
+}
+
+func (testNoopSlotEnsurer) DropSlot(context.Context, string) error { return nil }
+
+func (testNoopSlotEnsurer) EnsureOLakeSlotAndPublication(context.Context, string, string, []string) (bool, error) {
+	return false, nil
 }
 
 func TestLakehouseEnvAndNetGuardContract(t *testing.T) {
@@ -789,16 +816,17 @@ func TestLakehouseFullLiveStack(t *testing.T) {
 	if !rec1.IdempotentNoOp || len(rec1.DriftRepaired) != 0 {
 		t.Fatalf("Check 2 expected no-op on immediate re-run, got %+v", rec1)
 	}
-	// Hold Lease concurrently and confirm second runner waits.
+	// Hold Lease concurrently and confirm second runner exits cleanly with no changes.
 	if err := emu.Lakehouse.Reconciler.AcquireLease(ctx, "check2-blocker"); err != nil {
 		t.Fatalf("AcquireLease: %v", err)
 	}
-	wCtx, wCancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	if _, rErr := emu.Lakehouse.Reconciler.Reconcile(wCtx, "check2-waiter"); rErr == nil {
-		wCancel()
-		t.Fatalf("expected concurrent reconcile to block on held Lease")
+	skippedRes, rErr := emu.Lakehouse.Reconciler.Reconcile(ctx, "check2-waiter")
+	if rErr != nil {
+		t.Fatalf("expected held-Lease reconcile to exit cleanly, got err=%v", rErr)
 	}
-	wCancel()
+	if !skippedRes.SkippedLeaseHeld || !skippedRes.IdempotentNoOp {
+		t.Fatalf("expected SkippedLeaseHeld on held Lease, got %+v", skippedRes)
+	}
 	_ = emu.Lakehouse.Reconciler.ReleaseLease(ctx, "check2-blocker")
 
 	// Inject real drift in live Lakekeeper: delete `_raw` namespace (if empty) or toggle managed-access=true.
