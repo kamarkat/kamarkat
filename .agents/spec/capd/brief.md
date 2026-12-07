@@ -1,5 +1,7 @@
 # Brief: Cluster Parity Mode (`kakt local`) — design for implementation
 
+> **SUPERSEDED (2026-12-07)** by `.agents/spec/waypoint-delivery/brief.md`, the only active brief. Kept as the record of the original parity design.
+
 **From:** Platform TL · **Status:** design approved, ready to implement · **Implementer:** another agent
 **Repos:** `kamarkat` (all of Phase 1), `waypoint` (Phase 2 only)
 
