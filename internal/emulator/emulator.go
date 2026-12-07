@@ -50,9 +50,12 @@ type Emulator struct {
 	OpenFGA    *OpenFGAEngine
 	Postgres   *PostgresSupervisor
 	Lakehouse  *LakehouseSupervisor
-	PodRunner  *PodRunner
-	NetGuard   *NetworkPolicyGuard
-	Webhooks   map[string]ResolvedWebhook
+	// Observability runs application telemetry (ADR-078 addendum 12) when an
+	// app declares telemetry; nil otherwise.
+	Observability *ObservabilitySupervisor
+	PodRunner     *PodRunner
+	NetGuard      *NetworkPolicyGuard
+	Webhooks      map[string]ResolvedWebhook
 
 	testEnv *envtest.Environment
 	servers []*http.Server
@@ -353,6 +356,15 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.Lakehouse = sup
 	}
 
+	if cfg.Capabilities.Observability && cfg.DeclaresTelemetry() {
+		obs, oErr := StartObservability(runCtx, cfg, stateDir)
+		if oErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("starting application telemetry (capabilities.observability): %w", oErr)
+		}
+		emu.Observability = obs
+	}
+
 	// Control plane /__emu/* + MCP HTTP endpoint
 	ctrlURL, ctrlSrv, err := startHTTP(emu.controlHandler())
 	if err != nil {
@@ -383,6 +395,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 	if emu.Postgres != nil && len(emu.Postgres.DatabaseURLs) > 0 {
 		ep.Databases = emu.Postgres.DatabaseURLs
+	}
+	if emu.Observability != nil {
+		ep.ObservabilityQuery = emu.Observability.QueryURL
 	}
 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
@@ -487,7 +502,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 	emu.Webhooks = resolvedHooks
 
-	if err := startDeclaredApps(runCtx, directClient, cfg, podRunner, guard, vc, appPorts); err != nil {
+	if err := startDeclaredApps(runCtx, directClient, cfg, podRunner, guard, vc, appPorts, emu.Observability); err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
@@ -502,6 +517,9 @@ func (e *Emulator) Stop() error {
 	}
 	if e.Lakehouse != nil {
 		_ = e.Lakehouse.Stop(context.Background())
+	}
+	if e.Observability != nil {
+		e.Observability.Stop()
 	}
 	if e.Postgres != nil {
 		e.Postgres.Stop()
@@ -541,6 +559,9 @@ func (e *Emulator) controlHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte(e.PodRunner.Logs(r.PathValue("ns"), r.PathValue("pod"))))
 	})
+	if e.Observability != nil {
+		mux.Handle("/__emu/observability/", e.Observability.InspectHandler())
+	}
 	mux.HandleFunc("POST /__emu/reset", func(w http.ResponseWriter, r *http.Request) {
 		if err := e.resetState(r.Context()); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -804,6 +825,11 @@ func (e *Emulator) resetState(ctx context.Context) error {
 	e.Gateway.Billing.Reset()
 	e.Gateway.OTLP.Reset()
 	e.Gateway.Vault.Reset()
+	if e.Observability != nil {
+		if err := e.Observability.Reset(ctx); err != nil {
+			return err
+		}
+	}
 	if e.Postgres != nil {
 		if err := e.Postgres.Reset(ctx); err != nil {
 			return err

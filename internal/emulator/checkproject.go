@@ -116,7 +116,20 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 				Note:    cErr.Error(),
 				File:    resolvedCfgPath,
 			}
-		} else if cfg.Capabilities.Lakehouse {
+		} else {
+			if cfg.Capabilities.Observability && cfg.DeclaresTelemetry() {
+				for _, f := range observabilityFidelityRows() {
+					findings[f.Feature] = f
+				}
+				// The same cache check `kakt emu up` makes before starting.
+				if _, oErr := ResolveCachedObservabilityBinaries(); oErr != nil {
+					findings["observability/artifacts"] = CompatibilityFinding{Feature: "observability/artifacts", Status: "unsupported", Note: oErr.Error(), File: resolvedCfgPath}
+				} else {
+					findings["observability/artifacts"] = CompatibilityFinding{Feature: "observability/artifacts", Status: "supported", Note: "Pinned VictoriaMetrics and vmauth are cached and verified", File: resolvedCfgPath}
+				}
+			}
+		}
+		if cErr == nil && cfg.Capabilities.Lakehouse {
 			lakehouseDetected = true
 			for _, f := range lakehouseFidelityRows() {
 				findings[f.Feature] = f
@@ -150,5 +163,16 @@ func lakehouseFidelityRows() []CompatibilityFinding {
 		{Feature: "ADR-118 §8 OpenLineage & query events", Status: "partial", Note: "OpenLineage logged to supervisor console (Loki delivery partial); query events use built-in HTTP listener to query-events.jsonl"},
 		{Feature: "ADR-118 §9 Capacity", Status: "partial", Note: "JVM memory capped (-Xmx); production capacity not benchmarked"},
 		{Feature: "ADR-118 §11.13 CNPG backup/restore", Status: "unsupported", Note: "CNPG backup and restore is out of scope for emulator"},
+	}
+}
+
+func observabilityFidelityRows() []CompatibilityFinding {
+	return []CompatibilityFinding{
+		{Feature: "ADR-078 add.12 §3 Trusted OTLP identity", Status: "supported", Note: "One OTLP/HTTP receiver per declaring workload; its address is the identity. Platform-owned labels are overwritten and resource attributes dropped. Metrics only"},
+		{Feature: "ADR-078 add.12 §3 Stored names", Status: "partial", Note: "VictoriaMetrics' own OTLP ingestion with Prometheus naming; the cluster translates through Alloy. Measure stored names on a cluster before relying on them"},
+		{Feature: "ADR-078 add.12 §4 Application query route", Status: "supported", Note: "Pinned vmauth: bearer token, read paths only, namespace as a mandatory extra_label"},
+		{Feature: "ADR-078 add.12 §4 Network admission", Status: "partial", Note: "Only declaring workloads receive the address and token; app processes are not network-isolated from loopback"},
+		{Feature: "ADR-078 add.12 §6 Grouped dashboards", Status: "unsupported", Note: "No Grafana in the emulator"},
+		{Feature: "ADR-078 add.12 §7 Published settings", Status: "partial", Note: "Delivered as the workload's variables; no <app>-observability ConfigMap"},
 	}
 }

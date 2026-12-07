@@ -36,7 +36,11 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `KAKT_CREDITS_URL` / `KAKT_BILLING_URL` | Present when `capabilities.credits` / `capabilities.billing` are enabled. |
 | `KAKT_OPENFGA_API_URL` / `KAKT_OPENFGA_API_TOKEN` | Present when `capabilities.openfga` is enabled (`KAKT_OPENFGA_MAX_TUPLES_PER_WRITE=100`); unreachable from sandboxes. |
 | `KAKT_TRINO_URL` / `KAKT_TRINO_CA_BUNDLE` / `KAKT_TRINO_TRUSTSTORE_PATH` | Present when `capabilities.lakehouse` is enabled (`KAKT_LAKEKEEPER_*`, `KAKT_OPA_URL`, `KAKT_RECONCILER_CREDENTIALS_FILE`, `KAKT_EXECUTOR_CREDENTIALS_FILE`). |
-| `KAKT_OTEL_EXPORTER_OTLP_ENDPOINT` / `KAKT_MCP_URL` | OTLP receiver and `/__emu/mcp` endpoint. |
+| `KAKT_OTEL_EXPORTER_OTLP_ENDPOINT` / `KAKT_MCP_URL` | OTLP receiver (counts payloads only) and `/__emu/mcp` endpoint. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_PROTOCOL` / `OTEL_TRACES_EXPORTER` | Injected into an app declaring `telemetry.otlp`: its own receiver, whose address is its identity. Metrics are stored with `cluster`, `tenant`, `app`, `namespace`, `pod` and `workload` set by the emulator; resource attributes are dropped, and only data-point attributes become labels. Traces get `501`. |
+| `OBSERVABILITY_QUERY_URL` / `OBSERVABILITY_QUERY_TOKEN` | Injected into an app declaring `telemetry.query`: the application query route (vmauth). Read paths only (`query`, `query_range`, `series`, `labels`, label values), limited to the instance namespace; other paths and tokens are refused. |
+
+Inspect what was stored with `GET $KAKT_EMU_URL/__emu/observability/series?match[]=...` (also `query`, `labels`, `status`): the emulator's unscoped view, for tests only. `POST /__emu/reset` clears it.
 
 Consumer manifests map `KAKT_*` platform bindings to application-specific env names via `${binding.<KAKT_NAME>}` (and inter-service addresses via `${app.<name>.url}` or Kubernetes `Service` DNS).
 

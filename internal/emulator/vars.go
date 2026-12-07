@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/kamarkat/kamarkat/internal/platform/observability"
 )
 
 var manifestVarRe = regexp.MustCompile(`\$\{([^}]*)\}`)
@@ -131,6 +133,22 @@ func ValidateConfig(cfg Config) error {
 			return fmt.Errorf("apps %q and %q collide on serviceName %q", prev, name, svc)
 		}
 		svcNames[svc] = name
+
+		if app.Telemetry != nil && (app.Telemetry.OTLP || app.Telemetry.Query) {
+			if !cfg.Capabilities.Observability {
+				return fmt.Errorf("app %q declares telemetry but capabilities.observability is false", name)
+			}
+			for _, k := range observability.ReservedWorkloadEnv {
+				_, inEnv := app.Env[k]
+				inSource := false
+				if app.Artifact.Source != nil {
+					_, inSource = app.Artifact.Source.Env[k]
+				}
+				if inEnv || inSource {
+					return fmt.Errorf("app %q sets %s, which telemetry provides: remove it from env (ADR-078 addendum 12)", name, k)
+				}
+			}
+		}
 
 		// R2: Every declared app must provide both release and source artifacts.
 		if strings.TrimSpace(app.Artifact.Release) == "" {

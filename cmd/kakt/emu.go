@@ -316,7 +316,7 @@ func newEmuFetchCmd() *cobra.Command {
 	var skipSystemJDK bool
 	c := &cobra.Command{
 		Use:   "fetch <capability>",
-		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres)",
+		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres | observability)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			capName := strings.ToLower(strings.TrimSpace(args[0]))
@@ -347,8 +347,20 @@ func newEmuFetchCmd() *cobra.Command {
 				}, "", "  ")
 				fmt.Println(string(b))
 				return nil
+			case "observability":
+				bins, err := emulator.FetchObservabilityArtifacts(cmd.Context())
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(map[string]any{
+					"capability":      "observability",
+					"victoriaMetrics": bins.VictoriaMetrics,
+					"vmauth":          bins.VMAuth,
+				}, "", "  ")
+				fmt.Println(string(b))
+				return nil
 			default:
-				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres)", args[0])
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability)", args[0])
 			}
 		},
 	}

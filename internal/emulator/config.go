@@ -65,6 +65,28 @@ type AppSpec struct {
 	Env         map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	Readiness   *AppReadinessSpec `yaml:"readiness,omitempty" json:"readiness,omitempty"`
 	DependsOn   []string          `yaml:"dependsOn,omitempty" json:"dependsOn,omitempty"`
+	// Telemetry declares this workload's own telemetry (ADR-078 addendum 12),
+	// as the platform-workload chart's workload.telemetry does on a cluster.
+	Telemetry *AppTelemetrySpec `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+}
+
+// AppTelemetrySpec opts a workload in to sending metrics over OTLP (it receives
+// OTEL_EXPORTER_OTLP_ENDPOINT, _PROTOCOL and OTEL_TRACES_EXPORTER) and to
+// querying its application's metrics (OBSERVABILITY_QUERY_URL and _TOKEN).
+// Both need capabilities.observability.
+type AppTelemetrySpec struct {
+	OTLP  bool `yaml:"otlp,omitempty" json:"otlp,omitempty"`
+	Query bool `yaml:"query,omitempty" json:"query,omitempty"`
+}
+
+// DeclaresTelemetry reports whether any app opts in to application telemetry.
+func (c Config) DeclaresTelemetry() bool {
+	for _, a := range c.Apps {
+		if a.Telemetry != nil && (a.Telemetry.OTLP || a.Telemetry.Query) {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveServiceName returns the Kubernetes Service name exposing this app.

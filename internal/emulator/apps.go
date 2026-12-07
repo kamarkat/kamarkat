@@ -13,6 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kamarkat/kamarkat/internal/platform/observability"
 )
 
 func resolveImageMapVars(m map[string]ImageTarget, vc VarContext) (map[string]ImageTarget, error) {
@@ -135,7 +137,7 @@ func buildCompiledRoutes(cfg Config, appPorts AppPortTable) ([]CompiledRoute, er
 	return out, nil
 }
 
-func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable) error {
+func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable, obs *ObservabilitySupervisor) error {
 	if len(cfg.Apps) == 0 {
 		return nil
 	}
@@ -193,6 +195,9 @@ func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *Pod
 		}
 
 		podName := "app-" + app.Name
+		if err := applyTelemetry(app, podName, &target, obs); err != nil {
+			return err
+		}
 		pr.RegisterAppPod(cfg.Namespace, podName, target, primaryPort, localPorts, portEnvMap)
 
 		labels := map[string]string{
@@ -451,4 +456,33 @@ func waitAppReady(ctx context.Context, c client.Client, ns, podName string, app 
 		time.Sleep(150 * time.Millisecond)
 	}
 	return fmt.Errorf("app %q failed readiness within %s; logs:\n%s", app.Name, timeout, strings.TrimSpace(pr.Logs(ns, podName)))
+}
+
+// applyTelemetry gives a declaring workload what the platform-workload chart
+// gives it on a cluster (ADR-078 addendum 12): its own OTLP receiver, whose
+// address is its identity, and the application query route with its token.
+func applyTelemetry(app AppSpec, podName string, target *ImageTarget, obs *ObservabilitySupervisor) error {
+	if app.Telemetry == nil || (!app.Telemetry.OTLP && !app.Telemetry.Query) {
+		return nil
+	}
+	if obs == nil {
+		return fmt.Errorf("app %q declares telemetry but the observability capability is not running", app.Name)
+	}
+	if target.Env == nil {
+		target.Env = map[string]string{}
+	}
+	if app.Telemetry.OTLP {
+		endpoint, err := obs.RegisterSender(podName, app.Name)
+		if err != nil {
+			return fmt.Errorf("app %q: %w", app.Name, err)
+		}
+		target.Env[observability.EnvOTLPEndpoint] = endpoint
+		target.Env[observability.EnvOTLPProtocol] = observability.OTLPProtocolValue
+		target.Env[observability.EnvTracesExporter] = observability.TracesExporterValue
+	}
+	if app.Telemetry.Query {
+		target.Env[observability.EnvQueryURL] = obs.QueryURL
+		target.Env[observability.EnvQueryToken] = obs.QueryToken
+	}
+	return nil
 }

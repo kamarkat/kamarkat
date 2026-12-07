@@ -31,6 +31,9 @@ type Endpoints struct {
 	Billing              string `json:"billingUrl,omitempty"`
 	OpenFGA              string `json:"openfgaUrl,omitempty"`
 	OTLP                 string `json:"otlpUrl,omitempty"`
+	// ObservabilityQuery is the application query route (ADR-078 addendum 12 §4),
+	// present when an app declares telemetry.query.
+	ObservabilityQuery string `json:"observabilityQueryUrl,omitempty"`
 	MCP                  string `json:"mcpUrl,omitempty"`
 	Lakekeeper           string `json:"lakekeeperUrl,omitempty"`
 	LakekeeperCatalog    string `json:"lakekeeperCatalogUrl,omitempty"`

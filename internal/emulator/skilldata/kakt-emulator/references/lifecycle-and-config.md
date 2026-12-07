@@ -11,7 +11,7 @@
 | `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, mode, and resolved ports. |
 | `kakt emu down [-n name \| --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
 | `kakt emu find-port [preferred]` | Finds an open TCP port starting from `preferred`, logging `"info port X is already in use. trying Y instead"` when busy. |
-| `kakt emu fetch <lakehouse \| postgres> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries or full ADR-118 `lakehouse` stack) into the shared cache outside instance `stateDir`. |
+| `kakt emu fetch <lakehouse \| postgres \| observability> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries, the full ADR-118 `lakehouse` stack, or `observability`: VictoriaMetrics and vmauth v1.152.0) into the shared cache outside instance `stateDir`. |
 | `kakt emu webhook send <name> [-n inst] [--event ev] [--payload json]` | Emits an HMAC-signed webhook delivery using manifest secrets through AgentGateway's `/v1/webhooks/*` route. |
 | `kakt emu check-project [dir] [--config file]` | Scans a repository and prints JSON compatibility findings (`supported`, `partial`, or `unsupported` prerequisites). |
 | `kakt install-skill kakt-emulator [dir]` | Installs this `.agents/skills/kakt-emulator/` skill bundle into `dir` (defaults to current working directory). |
@@ -54,7 +54,7 @@ capabilities:
   credits: false       # Set true to enable Formance ledger mock + AgentGateway force=true CEL guard
   billing: false       # Set true to enable Lago customer API contract mock (Gotenberg PDF returns 501)
   openfga: false       # Set true to enable in-process OpenFGA 1.14.x API (`KAKT_OPENFGA_API_URL`)
-  observability: true  # OTLP receiver endpoint
+  observability: true  # OTLP receiver endpoint; with an app declaring telemetry, a real store and query route (ADR-078 add.12)
   platformMcp: true    # /__emu/mcp endpoint
   postgres: false      # Set true to supervise pinned native PostgreSQL 18.7 without Docker (`KAKT_POSTGRES_URL`)
   lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
@@ -80,6 +80,14 @@ apps:
     env:
       DATABASE_URL: "${binding.KAKT_POSTGRES_URL}"
       GATEWAY_URL: "${binding.KAKT_GATEWAY_URL}"
+    # Its own telemetry (ADR-078 addendum 12), as workload.telemetry on a cluster.
+    # Needs capabilities.observability and `kakt emu fetch observability`.
+    # otlp: OTEL_EXPORTER_OTLP_ENDPOINT/_PROTOCOL and OTEL_TRACES_EXPORTER=none
+    # query: OBSERVABILITY_QUERY_URL and OBSERVABILITY_QUERY_TOKEN
+    # Setting any of these in env is refused.
+    telemetry:
+      otlp: true
+      query: true
     readiness:
       http:
         port: http
