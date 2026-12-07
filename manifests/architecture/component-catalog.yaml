@@ -197,6 +197,13 @@ components:
           template under a new name, not an edit, because editing one wedges the reconciliation
           of every cluster already built from it. So it moves with a template revision and the
           contract parity check, not on its own.
+  - name: Cluster API provider for Docker
+    description: Runs local development workload clusters on Docker (CAPD) for kakt local.
+    license: Apache-2.0
+    repo: kubernetes-sigs/cluster-api
+    layer: machinery
+    match: ["gcr.io/k8s-staging-cluster-api/capd-manager"]
+    ref: docs/adr/122-the-local-provider-runs-managed-clusters-on-capd.md
   - name: cert-manager
     description: Issues and renews the TLS certificates for every gateway and webhook.
     license: Apache-2.0
