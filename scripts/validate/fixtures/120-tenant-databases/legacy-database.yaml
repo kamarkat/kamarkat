@@ -1,0 +1,6 @@
+tenantId: example
+appId: probe-a
+clusterName: dev
+host: probe-a.example.test
+database:
+  name: legacy_db

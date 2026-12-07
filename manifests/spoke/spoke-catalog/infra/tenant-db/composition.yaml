@@ -326,6 +326,7 @@ spec:
                         parameters:
                           max_client_conn: "300"
                           default_pool_size: ""  # Patched from spec.pooler.maxConnections
+                          max_prepared_statements: "200"
                           ignore_startup_parameters: "search_path, extra_float_digits"
                       template:
                         spec:
