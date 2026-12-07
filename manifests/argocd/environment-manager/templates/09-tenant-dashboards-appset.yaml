@@ -1,0 +1,176 @@
+---
+# ADR-078 addendum 12 §6: an application's dashboards in the hub's Grafana, one
+# child folder per group file under environments/<env>/<app>/dashboards/.
+#
+# TWO APPLICATIONSETS, RENDERED ON THE HUB, because the two kinds of object have
+# different owners and an object with two declaring Applications is overwritten
+# by each in turn (ADR-096):
+#
+#   tenant-dashboards-folder  one per (environment, application) that HAS a
+#                             dashboards/ directory: the application's folder
+#                             for that environment, uid <appId>-<env>
+#   tenant-dashboards-group   one per group file: its child folder, uid
+#                             <appId>-<env>-<group>, and its dashboards
+#
+# Removing a group file removes its Application, and prune removes its folder
+# and dashboards. Removing the directory removes the application's folder.
+#
+# The tenant-app-xr Application (05) cannot carry the folder: it exists once per
+# (environment, application, CLUSTER), so two clusters serving one environment
+# would both declare it.
+#
+# tenantId and appId come from the application's own values.yaml, addressed
+# exactly as 05 addresses it; the environment and group from the path.
+
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenant-dashboards-folder
+  namespace: platform-ops
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+  generators:
+    - matrix:
+        generators:
+          # Only applications with a dashboards/ directory, at exactly the
+          # application's depth. `*` crosses `/` (see 05), so the deeper match --
+          # a workload's own directory -- is excluded explicitly.
+          - git:
+              repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+              revision: main
+              pathParamPrefix: dashdir
+              directories:
+                - path: 'environments/*/*/dashboards'
+                - path: 'environments/*/*/*/dashboards'
+                  exclude: true
+          - git:
+              repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+              revision: main
+              files:
+                - path: '{{"{{"}} .dashdir.path.path | dir {{"}}"}}/values.yaml'
+  template:
+    metadata:
+      name: '{{"{{"}} .tenantId {{"}}"}}-{{"{{"}} .appId {{"}}"}}-{{"{{"}} index .dashdir.path.segments 1 {{"}}"}}-dashboards'
+      namespace: platform-ops
+      labels:
+        tenant-id: '{{"{{"}} .tenantId {{"}}"}}'
+        app-id: '{{"{{"}} .appId {{"}}"}}'
+        environment-slug: '{{"{{"}} index .dashdir.path.segments 1 {{"}}"}}'
+        resource-type: tenant-dashboards
+    spec:
+      project: boundary-05
+      sources:
+        - {{ include "environment-manager.chartSource" (dict "root" $ "chart" "tenant-dashboards") | indent 10 | trim }}
+          helm:
+            valueFiles:
+              - $values/{{"{{"}} .dashdir.path.path | dir {{"}}"}}/values.yaml
+            parameters:
+              - name: mode
+                value: folder
+              - name: environment
+                value: '{{"{{"}} index .dashdir.path.segments 1 {{"}}"}}'
+        - repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+          targetRevision: main
+          ref: values
+      destination:
+        # The HUB, where Grafana runs.
+        server: https://kubernetes.default.svc
+        namespace: 'tenant-{{"{{"}} .tenantId {{"}}"}}-{{"{{"}} .appId {{"}}"}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+        retry:
+          limit: 5
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 3m
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenant-dashboards-group
+  namespace: platform-ops
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+  generators:
+    - matrix:
+        generators:
+          - matrix:
+              generators:
+                # The application's dashboards/ directory, depth pinned as above.
+                - git:
+                    repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+                    revision: main
+                    pathParamPrefix: dashdir
+                    directories:
+                      - path: 'environments/*/*/dashboards'
+                      - path: 'environments/*/*/*/dashboards'
+                        exclude: true
+                # Each group file directly in it. Prefixed so its `.path` does
+                # not collide with the values file's below.
+                - git:
+                    repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+                    revision: main
+                    pathParamPrefix: group
+                    files:
+                      - path: '{{"{{"}} .dashdir.path.path {{"}}"}}/*.yaml'
+          - git:
+              repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+              revision: main
+              files:
+                - path: '{{"{{"}} .dashdir.path.path | dir {{"}}"}}/values.yaml'
+  template:
+    metadata:
+      name: '{{"{{"}} .tenantId {{"}}"}}-{{"{{"}} .appId {{"}}"}}-{{"{{"}} index .group.path.segments 1 {{"}}"}}-dashboards-{{"{{"}} .group.path.filename | trimSuffix ".yaml" {{"}}"}}'
+      namespace: platform-ops
+      labels:
+        tenant-id: '{{"{{"}} .tenantId {{"}}"}}'
+        app-id: '{{"{{"}} .appId {{"}}"}}'
+        environment-slug: '{{"{{"}} index .group.path.segments 1 {{"}}"}}'
+        resource-type: tenant-dashboards
+    spec:
+      project: boundary-05
+      sources:
+        - {{ include "environment-manager.chartSource" (dict "root" $ "chart" "tenant-dashboards") | indent 10 | trim }}
+          helm:
+            valueFiles:
+              - $values/{{"{{"}} .group.path.path | dir {{"}}"}}/values.yaml
+              - $values/{{"{{"}} .group.path.path {{"}}"}}/{{"{{"}} .group.path.filename {{"}}"}}
+            parameters:
+              - name: mode
+                value: group
+              - name: environment
+                value: '{{"{{"}} index .group.path.segments 1 {{"}}"}}'
+              - name: group
+                value: '{{"{{"}} .group.path.filename | trimSuffix ".yaml" {{"}}"}}'
+        - repoURL: {{ include "environment-manager.instanceRepoURL" . | quote }}
+          targetRevision: main
+          ref: values
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'tenant-{{"{{"}} .tenantId {{"}}"}}-{{"{{"}} .appId {{"}}"}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+        retry:
+          limit: 5
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 3m

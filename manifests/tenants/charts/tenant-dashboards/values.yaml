@@ -1,0 +1,14 @@
+# Supplied by the environment's ApplicationSet (09-tenant-dashboards-appset.yaml)
+# from the application's own values.yaml and the path it is declared under;
+# never by the application.
+tenantId: ""
+appId: ""
+environment: ""
+# folder: the application's folder for this environment.
+# group:  one group file, rendered as a child folder of it.
+mode: ""
+group: ""
+observability:
+  dashboards: false
+# From environments/<env>/<app>/dashboards/<group>.yaml, in group mode only.
+dashboards: []

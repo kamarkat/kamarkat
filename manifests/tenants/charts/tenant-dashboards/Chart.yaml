@@ -1,0 +1,5 @@
+apiVersion: v2
+name: tenant-dashboards
+description: An application's dashboards in the hub Grafana, one child folder per declared group (ADR-078 addendum 12 §6)
+type: application
+version: 0.1.0

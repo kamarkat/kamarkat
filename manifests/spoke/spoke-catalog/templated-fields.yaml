@@ -445,6 +445,16 @@
       type: int
       value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
 
+# ADR-078 add.12 §4: the application route, on the same replica ladder.
+- kind: VMAuth
+  name: application
+  fields:
+    - path: [spec, topologySpreadConstraints, 0, whenUnsatisfiable]
+      value: '{{ if eq .Values.global.environmentSlug "dev" }}ScheduleAnyway{{ else }}DoNotSchedule{{ end }}'
+    - path: [spec, replicaCount]
+      type: int
+      value: '{{ if eq .Values.global.environmentSlug "dev" }}1{{ else if eq .Values.global.environmentSlug "stg" }}2{{ else }}3{{ end }}'
+
 - kind: VMAlert
   name: platform
   fields:

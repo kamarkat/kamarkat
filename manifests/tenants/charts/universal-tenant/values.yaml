@@ -289,6 +289,32 @@ region: fsn1
 #     maxConnections  optional integer >= 1 (default set in the hub XRD)
 databases: []
 
+# The environment this release serves, from the path it is declared under.
+# Supplied by the environment's ApplicationSet, never by the application.
+environment: ""
+
+# This application's own telemetry (ADR-078 addendum 12). Each is off unless the
+# application declares it, and each is a grant the platform makes, never a
+# setting the application tunes.
+#
+#   otlp        the cluster's OTLP/HTTP receiver: the namespace is opted in, and
+#               a workload that declares telemetry.otlp (platform-workload) may
+#               send. The platform overwrites every identity label (§3).
+#   query       read-only queries over this application's own namespace's
+#               metrics, on the cluster it runs on, through the in-cluster
+#               application route. The namespace is enforced by the platform
+#               and cannot be widened by the caller (§4). A workload that
+#               declares telemetry.query receives the endpoint and credential.
+#   dashboards  this application's folder in the hub Grafana; its dashboards
+#               are declared one file per group under
+#               environments/<env>/<app>/dashboards/ (§6).
+#
+# Whatever is on is published to the namespace as <appId>-observability (§7).
+observability:
+  otlp: false
+  query: false
+  dashboards: false
+
 
 # ADR-047 Tier 2: Platform-rendered namespaced RBAC for application workloads.
 # Rendered only when deployXR=false (spoke provisioning). Each entry binds a

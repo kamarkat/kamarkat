@@ -1,0 +1,213 @@
+{{- /*
+ADR-078 addendum 12: an application emits, reads and organises its own
+telemetry. Three grants, each off unless declared (values.yaml `observability`):
+
+  otlp        §3  the namespace label (namespace.yaml) and the published endpoint
+  query       §4  a per-application VMAuth user on the application route, whose
+                  every request carries extra_label=namespace=<this namespace>;
+                  its token, generated in the cluster and delivered here
+  dashboards  §6  published here as the folder uid; the folders themselves are
+                  rendered on the hub by the tenant-dashboards ApplicationSets
+
+and §7: whatever is on is published as <appId>-observability.
+*/ -}}
+{{- $o := .Values.observability | default dict -}}
+{{- $ns := include "universal-tenant.namespace" . -}}
+{{- $t := include "universal-tenant.tenantId" . -}}
+{{- $a := include "universal-tenant.appId" . -}}
+{{- $id := printf "%s-%s" $t $a -}}
+{{- if not .Values.deployXR }}
+{{- if $o.query }}
+---
+# §4: the token, generated in the cluster by ESO and never stored outside it,
+# as the service route's tokens are (addendum 5 §7). It lives beside the VMUser
+# that reads it, in the platform's namespace, where no tenant writes.
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: vmauth-app-{{ $id }}
+  namespace: platform-observability
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+spec:
+  length: 48
+  digits: 8
+  symbols: 0
+  noUpper: false
+  allowRepeat: true
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: vmauth-app-{{ $id }}
+  namespace: platform-observability
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+spec:
+  # As vmauth-vmalert: recreated if deleted, never rewritten under a running
+  # consumer (ADR-030 #1). Rotation is deleting the Secret.
+  refreshInterval: 24h
+  refreshPolicy: CreatedOnce
+  target:
+    name: vmauth-app-{{ $id }}
+    creationPolicy: Owner
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: vmauth-app-{{ $id }}
+---
+# §4: the application caller. Read-only paths only, and every request is sent
+# to the store with this namespace as a mandatory extra_label, which VMAuth
+# adds to the target URL. Nothing the caller sends removes it: an extra_label
+# the caller adds is ANDed with it, and extra_filters[] only narrow.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMUser
+metadata:
+  name: app-{{ $id }}
+  namespace: platform-observability
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    observability.platform.io/vmauth: application
+spec:
+  tokenRef:
+    name: vmauth-app-{{ $id }}
+    key: password
+  load_balancing_policy: first_available
+  retry_status_codes: [500, 502, 503, 504]
+  targetRefs:
+    - static:
+        urls:
+          - http://vmsingle-platform-a.platform-observability.svc:8429
+          - http://vmsingle-platform-b.platform-observability.svc:8429
+      paths:
+        - /api/v1/query
+        - /api/v1/query_range
+        - /api/v1/series
+        - /api/v1/labels
+        - /api/v1/label/.+/values
+      target_path_suffix: {{ printf "/?extra_label=namespace=%s" $ns | quote }}
+---
+# §4: the token reaches this namespace by ESO's Kubernetes provider, reading the
+# one Secret above and nothing else in platform-observability.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $a }}-observability-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: app-{{ $id }}-query-token
+  namespace: platform-observability
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["vmauth-app-{{ $id }}"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: app-{{ $id }}-query-token
+  namespace: platform-observability
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: app-{{ $id }}-query-token
+subjects:
+  - kind: ServiceAccount
+    name: {{ $a }}-observability-query
+    namespace: {{ $ns }}
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: {{ $a }}-observability-query
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+spec:
+  provider:
+    kubernetes:
+      remoteNamespace: platform-observability
+      server:
+        url: https://kubernetes.default.svc
+        caProvider:
+          type: ConfigMap
+          name: kube-root-ca.crt
+          key: ca.crt
+      auth:
+        serviceAccount:
+          name: {{ $a }}-observability-query
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $a }}-observability-query
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: {{ $a }}-observability-query
+    kind: SecretStore
+  target:
+    name: {{ $a }}-observability-query
+    creationPolicy: Owner
+  data:
+    - secretKey: token
+      remoteRef:
+        key: vmauth-app-{{ $id }}
+        property: password
+{{- end }}
+{{- if or $o.otlp $o.query $o.dashboards }}
+{{- $hub := required "hubDomain must be supplied: the published Grafana URL is the box's (ADR-078 add.12 §7)" .Values.hubDomain }}
+{{- $cluster := required "clusterName must be supplied: the published datasource names are this cluster's (ADR-078 add.12 §7)" .Values.clusterName }}
+---
+# §7 (ADR-087's published values): where this application's telemetry goes and
+# where it is read. Not secret; the query credential is its own Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $a }}-observability
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+data:
+  GRAFANA_URL: {{ printf "https://grafana.%s" $hub | quote }}
+  GRAFANA_METRICS_DATASOURCE: {{ printf "%s-metrics" $cluster | quote }}
+  GRAFANA_LOGS_DATASOURCE: {{ printf "%s-logs" $cluster | quote }}
+  {{- if $o.dashboards }}
+  GRAFANA_FOLDER_UID: {{ printf "%s-%s" $a (required "environment must be supplied: the application's folder is per environment (ADR-078 add.12 §6)" .Values.environment) | quote }}
+  {{- end }}
+  {{- if $o.otlp }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://grafana-alloy-otlp.platform-observability.svc:4318"
+  OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf"
+  {{- end }}
+  {{- if $o.query }}
+  OBSERVABILITY_QUERY_URL: "http://vmauth-application.platform-observability.svc:8427"
+  OBSERVABILITY_QUERY_TOKEN_SECRET: {{ printf "%s-observability-query" $a | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}

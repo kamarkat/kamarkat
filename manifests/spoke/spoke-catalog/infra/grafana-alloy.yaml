@@ -376,14 +376,162 @@ data:
     // excludes them on cost at ADR-070's minimum box, and no trace store exists
     // to accept them. An SDK sending spans gets an error rather than a 200 and
     // a black hole.
+    //
+    // ADR-078 add.12 §3: OTLP/HTTP only, reached through the node-local Service
+    // grafana-alloy-otlp, so the sender is always a pod on this node and the
+    // pod cache below is filtered to this node.
     otelcol.receiver.otlp "tenant" {
-      grpc { endpoint = "0.0.0.0:4317" }
       http { endpoint = "0.0.0.0:4318" }
 
       output {
+        metrics = [otelcol.processor.transform.otlp_strip.input]
+        logs    = [otelcol.processor.transform.otlp_strip.input]
+        traces  = []
+      }
+    }
+
+    // ADR-078 add.12 §3: THE SENDER'S IDENTITY IS NEVER TRUSTED. Every resource
+    // attribute the sender set is removed before the platform attaches its own,
+    // and every data-point or log attribute that would become a platform-owned
+    // label (or any label starting with an underscore) is removed.
+    otelcol.processor.transform "otlp_strip" {
+      error_mode = "propagate"
+      metric_statements {
+        context    = "resource"
+        statements = [`keep_keys(attributes, [])`]
+      }
+      metric_statements {
+        context    = "datapoint"
+        statements = [`delete_matching_keys(attributes, "^(namespace|pod|workload|tenant|app|cluster|cell_id|job|instance|_.*)$")`]
+      }
+      log_statements {
+        context    = "resource"
+        statements = [`keep_keys(attributes, [])`]
+      }
+      log_statements {
+        context    = "log"
+        statements = [`delete_matching_keys(attributes, "^(namespace|pod|workload|tenant|app|cluster|cell_id|job|instance|_.*)$")`]
+      }
+      output {
+        metrics = [otelcol.processor.k8sattributes.tenant.input]
+        logs    = [otelcol.processor.k8sattributes.tenant.input]
+      }
+    }
+
+    // The sending pod, resolved from the connection's source address alone.
+    // tenant and app come from the NAMESPACE's labels (written by
+    // universal-tenant); workload from the pod's `app` label. The opt-in is read
+    // from the namespace (the platform's grant) and the pod (the workload's
+    // declaration), and the filter below needs both.
+    otelcol.processor.k8sattributes "tenant" {
+      auth_type   = "serviceAccount"
+      passthrough = false
+
+      pod_association {
+        source {
+          from = "connection"
+        }
+      }
+
+      filter {
+        node = sys.env("NODE_NAME")
+      }
+
+      extract {
+        metadata = ["k8s.namespace.name", "k8s.pod.name"]
+        label {
+          from     = "pod"
+          key      = "app"
+          tag_name = "platform.workload"
+        }
+        label {
+          from     = "pod"
+          key      = "observability.platform.io/otlp-sender"
+          tag_name = "platform.sender"
+        }
+        label {
+          from     = "namespace"
+          key      = "tenant-id"
+          tag_name = "platform.tenant"
+        }
+        label {
+          from     = "namespace"
+          key      = "app-id"
+          tag_name = "platform.app"
+        }
+        label {
+          from     = "namespace"
+          key      = "observability.platform.io/otlp"
+          tag_name = "platform.otlp"
+        }
+      }
+
+      output {
+        metrics = [otelcol.processor.filter.otlp_unattributed.input]
+        logs    = [otelcol.processor.filter.otlp_unattributed.input]
+      }
+    }
+
+    // ADR-078 add.2 §4: telemetry that cannot be attributed to a declaring pod
+    // in an opted-in namespace is REJECTED, not stored unlabelled.
+    otelcol.processor.filter "otlp_unattributed" {
+      error_mode = "propagate"
+      metrics {
+        metric = [
+          `resource.attributes["k8s.pod.name"] == nil`,
+          `resource.attributes["platform.otlp"] != "enabled"`,
+          `resource.attributes["platform.sender"] != "true"`,
+          `resource.attributes["platform.tenant"] == nil`,
+          `resource.attributes["platform.app"] == nil`,
+          `resource.attributes["platform.workload"] == nil`,
+        ]
+      }
+      logs {
+        log_record = [
+          `resource.attributes["k8s.pod.name"] == nil`,
+          `resource.attributes["platform.otlp"] != "enabled"`,
+          `resource.attributes["platform.sender"] != "true"`,
+          `resource.attributes["platform.tenant"] == nil`,
+          `resource.attributes["platform.app"] == nil`,
+          `resource.attributes["platform.workload"] == nil`,
+        ]
+      }
+      output {
+        metrics = [otelcol.processor.transform.otlp_identity.input]
+        logs    = [otelcol.processor.transform.otlp_identity.input]
+      }
+    }
+
+    // The platform's identity, under the label names every other pipeline on
+    // this cluster uses, and nothing else from the resource.
+    otelcol.processor.transform "otlp_identity" {
+      error_mode = "propagate"
+      metric_statements {
+        context    = "resource"
+        statements = [
+          `set(attributes["namespace"], attributes["k8s.namespace.name"])`,
+          `set(attributes["pod"], attributes["k8s.pod.name"])`,
+          `set(attributes["workload"], attributes["platform.workload"])`,
+          `set(attributes["tenant"], attributes["platform.tenant"])`,
+          `set(attributes["app"], attributes["platform.app"])`,
+          `keep_keys(attributes, ["namespace", "pod", "workload", "tenant", "app"])`,
+        ]
+      }
+      log_statements {
+        context    = "resource"
+        statements = [
+          `set(attributes["namespace"], attributes["k8s.namespace.name"])`,
+          `set(attributes["pod"], attributes["k8s.pod.name"])`,
+          `set(attributes["workload"], attributes["platform.workload"])`,
+          `set(attributes["tenant"], attributes["platform.tenant"])`,
+          `set(attributes["app"], attributes["platform.app"])`,
+          `keep_keys(attributes, ["namespace", "pod", "workload", "tenant", "app"])`,
+          `set(attributes["loki.resource.labels"], "namespace, pod, workload, tenant, app")`,
+        ]
+      }
+      output {
         metrics = [otelcol.exporter.prometheus.tenant.input]
         logs    = [otelcol.processor.filter.genai_content.input]
-        traces  = []
       }
     }
 
@@ -424,8 +572,30 @@ data:
       }
     }
 
+    // Resource attributes are, after otlp_identity, exactly the platform's five
+    // identity labels; resource_to_telemetry_conversion makes them labels on
+    // every series. No target_info or scope series. An application's own
+    // attributes become labels only as data-point attributes (add.12 §3).
     otelcol.exporter.prometheus "tenant" {
+      resource_to_telemetry_conversion = true
+      include_target_info              = false
+      include_scope_info               = false
+      include_scope_labels             = false
+      forward_to                       = [prometheus.relabel.tenant_otlp.receiver]
+    }
+
+    // cluster and cell_id, as on every other series. NOT the platform metric
+    // allowlist: an application's declared metrics are its own (add.12 §5).
+    prometheus.relabel "tenant_otlp" {
       forward_to = [prometheus.remote_write.platform.receiver]
+      rule {
+        target_label = "cell_id"
+        replacement  = sys.env("CELL_ID")
+      }
+      rule {
+        target_label = "cluster"
+        replacement  = sys.env("CELL_ID")
+      }
     }
 
     otelcol.exporter.loki "tenant" {
@@ -639,6 +809,27 @@ spec:
         - name: host-root
           hostPath:
             path: /
+---
+# ADR-078 add.12 §3: the OTLP/HTTP receiver, the one address a declaring
+# workload sends to (platform-workload injects it). Node-local: a sender always
+# reaches the agent on its own node, which resolves the sender from the
+# connection's source address against a pod cache filtered to that node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana-alloy-otlp
+  namespace: platform-observability
+  labels:
+    app.kubernetes.io/managed-by: platform
+spec:
+  selector:
+    app: grafana-alloy
+  internalTrafficPolicy: Local
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
 ---
 # The CLUSTER agent (ADR-078 add.1 §5): one replica for cluster-scoped targets,
 # which the node agents must not scrape -- each would store the same series

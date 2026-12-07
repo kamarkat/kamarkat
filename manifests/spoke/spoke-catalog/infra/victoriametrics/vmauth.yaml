@@ -63,6 +63,58 @@ spec:
     limits:
       memory: 128Mi
 ---
+# ADR-078 add.12 §4: the APPLICATION route, a third VMAuth beside `platform` and
+# `viewer`. In-cluster only (no listener, no route); admitted only from a
+# declaring pod in an opted-in namespace (observability-network-policy.yaml).
+# Its users are rendered per application by universal-tenant, each pinning that
+# application's namespace as a mandatory extra_label.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAuth
+metadata:
+  name: application
+  namespace: platform-observability
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    app.kubernetes.io/managed-by: platform
+    app.kubernetes.io/part-of: observability
+spec:
+  image:
+    tag: v1.152.0
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  # 2 in staging and production, 1 in development (templated-fields.yaml).
+  replicaCount: 2
+  selectAllByDefault: false
+  disableSelfServiceScrape: true
+  # Users live only in platform-observability, where no tenant writes.
+  userNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: platform-observability
+  userSelector:
+    matchLabels:
+      observability.platform.io/vmauth: application
+  podMetadata:
+    labels:
+      observability.platform.io/component: vmauth-application
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          observability.platform.io/component: vmauth-application
+  podDisruptionBudget:
+    maxUnavailable: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+---
 # The query paths every service route admits.
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMUser

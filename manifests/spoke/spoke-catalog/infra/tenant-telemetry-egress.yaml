@@ -1,0 +1,70 @@
+# An application's own telemetry paths, granted by the platform (ADR-078 add.12).
+#
+# Tenant workloads are default-deny on egress: every policy that selects them
+# carries egress rules (tenant-dns-egress.yaml), and Cilium denies what none of
+# them allows. These two grants open exactly the two telemetry addresses, and
+# only for a pod that is BOTH in a namespace the platform opted in (the
+# namespace label universal-tenant writes) AND declares the path itself (the pod
+# label platform-workload writes). A sandbox in the same namespace carries
+# neither pod label, so it reaches neither address. The ingress side is the
+# mirror of this, in observability-network-policy.yaml; both must allow a flow.
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: tenant-otlp-egress
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      observability.platform.io/otlp-sender: "true"
+      k8s:io.cilium.k8s.namespace.labels.observability.platform.io/otlp: enabled
+    matchExpressions:
+      - key: tenant-id
+        operator: Exists
+      # Never a sandbox or a session peer, whatever labels it carries: the
+      # tenant-wide grants exclude them the same way (ADR-106 S3).
+      - key: agents.x-k8s.io/sandbox
+        operator: DoesNotExist
+      - key: compute.nutgraf.in/session-peer
+        operator: DoesNotExist
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-observability
+            k8s:app: grafana-alloy
+      toPorts:
+        - ports:
+            - port: "4318"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: tenant-observability-query-egress
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      observability.platform.io/query-client: "true"
+      k8s:io.cilium.k8s.namespace.labels.observability.platform.io/query: enabled
+    matchExpressions:
+      - key: tenant-id
+        operator: Exists
+      # Never a sandbox or a session peer, whatever labels it carries: the
+      # tenant-wide grants exclude them the same way (ADR-106 S3).
+      - key: agents.x-k8s.io/sandbox
+        operator: DoesNotExist
+      - key: compute.nutgraf.in/session-peer
+        operator: DoesNotExist
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-observability
+            k8s:observability.platform.io/component: vmauth-application
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP

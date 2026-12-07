@@ -1,0 +1,118 @@
+{{- /*
+ADR-078 addendum 12 §6: an application's dashboards, grouped.
+
+  folder mode   the application's folder for this environment,
+                uid <appId>-<environment>
+  group mode    one group file -> one child folder, uid
+                <appId>-<environment>-<group>, and its dashboards
+
+Reconciled by grafana-operator alone (no sidecar, no Git Sync). The platform
+knows applications, groups, folders and dashboards, and never what a group
+means to the application.
+*/ -}}
+{{- $t := required "tenantId must be supplied by the environment (ADR-088)" .Values.tenantId -}}
+{{- $a := required "appId must be supplied by the environment (ADR-088)" .Values.appId -}}
+{{- $env := required "environment must be supplied by the environment's path" .Values.environment -}}
+{{- if not (.Values.observability).dashboards -}}
+{{- fail (printf "%s declares dashboards under environments/%s/%s/dashboards/ but not observability.dashboards in its values.yaml: declare it, or remove the directory (ADR-078 add.12 §6)" $a $env $a) -}}
+{{- end -}}
+{{- $ns := printf "tenant-%s-%s" $t $a -}}
+{{- $appFolder := printf "%s-%s" $a $env -}}
+{{- if eq .Values.mode "folder" }}
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaFolder
+metadata:
+  name: {{ $appFolder }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    tenant-id: {{ $t }}
+    app-id: {{ $a }}
+spec:
+  uid: {{ $appFolder }}
+  title: {{ printf "%s (%s)" $a $env }}
+  allowCrossNamespaceImport: true
+  instanceSelector:
+    matchLabels:
+      dashboards: platform
+{{- else if eq .Values.mode "group" }}
+{{- $g := .Values.group -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $g) -}}
+{{- fail (printf "dashboard group %q must be a lowercase DNS label: it is the file name under dashboards/ and part of a folder uid" $g) -}}
+{{- end -}}
+{{- $folder := printf "%s-%s" $appFolder $g -}}
+{{- if gt (len $folder) 40 -}}
+{{- fail (printf "folder uid %q is longer than Grafana's 40-character uid limit: shorten the group name" $folder) -}}
+{{- end -}}
+{{- $ds := .Values.dashboards -}}
+{{- if not $ds -}}
+{{- fail (printf "dashboards/%s.yaml declares no dashboards: a group file without dashboards is an empty folder; remove the file instead" $g) -}}
+{{- end -}}
+{{- if gt (len $ds) 50 -}}
+{{- fail (printf "dashboards/%s.yaml declares %d dashboards; at most 50 per group" $g (len $ds)) -}}
+{{- end }}
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaFolder
+metadata:
+  name: {{ $folder }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    tenant-id: {{ $t }}
+    app-id: {{ $a }}
+spec:
+  uid: {{ $folder }}
+  title: {{ $g }}
+  parentFolderUID: {{ $appFolder }}
+  allowCrossNamespaceImport: true
+  instanceSelector:
+    matchLabels:
+      dashboards: platform
+{{- $seen := dict }}
+{{- range $i, $d := $ds }}
+{{- $uid := required (printf "dashboards/%s.yaml entry %d has no uid" $g $i) $d.uid }}
+{{- $_ := required (printf "dashboards/%s.yaml dashboard %s has no title" $g $uid) $d.title }}
+{{- if not (hasPrefix (printf "%s-" $folder) $uid) }}
+{{- fail (printf "dashboard uid %q must start with its folder's uid %q, so no application overwrites another's or a platform dashboard (ADR-078 add.2 §9)" $uid (printf "%s-" $folder)) }}
+{{- end }}
+{{- if gt (len $uid) 40 }}
+{{- fail (printf "dashboard uid %q is longer than Grafana's 40-character uid limit" $uid) }}
+{{- end }}
+{{- if hasKey $seen $uid }}
+{{- fail (printf "dashboard uid %q is declared twice in dashboards/%s.yaml" $uid $g) }}
+{{- end }}
+{{- $_ := set $seen $uid true }}
+{{- $json := toJson $d }}
+{{- if gt (len $json) 1048576 }}
+{{- fail (printf "dashboard %s is %d bytes; at most 1 MiB" $uid (len $json)) }}
+{{- end }}
+{{- range $m := regexFindAll "\"datasource\":\\{[^}]*\"uid\":\"[^\"]*\"" $json -1 }}
+{{- $u := regexReplaceAll ".*\"uid\":\"([^\"]*)\"" $m "${1}" }}
+{{- if not (or (hasPrefix "$" $u) (regexMatch "^[a-z0-9-]+-(metrics|logs)$" $u) (eq $u "-- Grafana --") (eq $u "grafana")) }}
+{{- fail (printf "dashboard %s names datasource %q: only the platform's <cluster>-metrics and <cluster>-logs datasources, or a template variable, may be used (ADR-078 add.2 §9)" $uid $u) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: {{ $uid }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    tenant-id: {{ $t }}
+    app-id: {{ $a }}
+spec:
+  folderUID: {{ $folder }}
+  allowCrossNamespaceImport: true
+  instanceSelector:
+    matchLabels:
+      dashboards: platform
+  json: {{ $json | quote }}
+{{- end }}
+{{- else }}
+{{- fail (printf "mode must be folder or group (got %q): it is set by the environment's ApplicationSet" .Values.mode) }}
+{{- end }}

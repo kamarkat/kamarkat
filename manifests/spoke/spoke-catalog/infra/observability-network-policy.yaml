@@ -42,15 +42,57 @@ spec:
     # health endpoints. The set is closed.
     - from:
         - podSelector: {}
-    # The OTLP receiver, from namespaces the tenant has opted in (ADR-078 §7.2).
-    # Opting a namespace in is what grants it this path; a namespace without the
-    # label reaches nothing here.
+    # The OTLP/HTTP receiver (ADR-078 add.12 §3), from a pod that BOTH sits in
+    # a namespace the platform opted in (universal-tenant writes the namespace
+    # label) AND declares itself a sender (platform-workload writes the pod
+    # label). One `from` entry with both selectors is their AND. A sandbox in
+    # the same namespace carries no sender label and reaches nothing here.
     - from:
         - namespaceSelector:
             matchLabels:
               observability.platform.io/otlp: enabled
+          podSelector:
+            matchLabels:
+              observability.platform.io/otlp-sender: "true"
+            matchExpressions:
+              - key: agents.x-k8s.io/sandbox
+                operator: DoesNotExist
+              - key: compute.nutgraf.in/session-peer
+                operator: DoesNotExist
       ports:
         - protocol: TCP
-          port: 4317
-        - protocol: TCP
           port: 4318
+---
+# ADR-078 add.12 §4: the application query route, from a pod that BOTH sits in
+# a namespace the platform opted in AND declares itself a query client. Only
+# the application VMAuth's port; the stores and the other routes stay closed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: platform-observability-application-query
+  namespace: platform-observability
+  labels:
+    app.kubernetes.io/managed-by: platform
+spec:
+  podSelector:
+    matchLabels:
+      observability.platform.io/component: vmauth-application
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              observability.platform.io/query: enabled
+          podSelector:
+            matchLabels:
+              observability.platform.io/query-client: "true"
+            matchExpressions:
+              - key: agents.x-k8s.io/sandbox
+                operator: DoesNotExist
+              - key: compute.nutgraf.in/session-peer
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8427
+

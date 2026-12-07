@@ -47,6 +47,16 @@ extraVolumes: []
 extraVolumeMounts: []
 podLabels: {}
 terminationGracePeriodSeconds: 30
+# ADR-078 add.12: this workload's own telemetry. Each needs the application's
+# universal-tenant `observability` grant as well; the pod label alone reaches
+# nothing.
+#   otlp   send OTLP/HTTP to the cluster's receiver: the sender label and the
+#          standard OTEL_EXPORTER_OTLP_* variables. Traces are not accepted.
+#   query  read this application's own namespace's metrics: the client label,
+#          OBSERVABILITY_QUERY_URL and OBSERVABILITY_QUERY_TOKEN.
+telemetry:
+  otlp: false
+  query: false
 spreadAcrossNodes: true
 serviceAccount:
   automountToken: false
@@ -96,5 +106,32 @@ migration:
 {{- if and $v.migration.enabled (not $v.migration.command) -}}
 {{- fail "workload.migration.command is required when workload.migration.enabled" -}}
 {{- end -}}
+{{- range $k, $_ := $v.podLabels -}}
+{{- if hasPrefix "observability.platform.io/" $k -}}
+{{- fail (printf "workload.podLabels may not set %s: it is a platform grant, written from workload.telemetry (ADR-078 add.12)" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $telemetryEnv := list -}}
+{{- if $v.telemetry.otlp -}}
+{{- $_ := set $v.podLabels "observability.platform.io/otlp-sender" "true" -}}
+{{- $telemetryEnv = concat $telemetryEnv (list
+  (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" "http://grafana-alloy-otlp.platform-observability.svc:4318")
+  (dict "name" "OTEL_EXPORTER_OTLP_PROTOCOL" "value" "http/protobuf")
+  (dict "name" "OTEL_TRACES_EXPORTER" "value" "none")) -}}
+{{- end -}}
+{{- if $v.telemetry.query -}}
+{{- $_ := set $v.podLabels "observability.platform.io/query-client" "true" -}}
+{{- $telemetryEnv = concat $telemetryEnv (list
+  (dict "name" "OBSERVABILITY_QUERY_URL" "value" "http://vmauth-application.platform-observability.svc:8427")
+  (dict "name" "OBSERVABILITY_QUERY_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" (printf "%s-observability-query" $.Values.appId) "key" "token")))) -}}
+{{- end -}}
+{{- range $e := $telemetryEnv -}}
+{{- range $own := $v.env -}}
+{{- if eq $own.name $e.name -}}
+{{- fail (printf "workload.env sets %s, which workload.telemetry provides: remove it from env (ADR-078 add.12)" $e.name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $v "env" (concat $v.env $telemetryEnv) -}}
 {{- toJson $v -}}
 {{- end -}}

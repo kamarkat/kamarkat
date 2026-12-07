@@ -30,6 +30,7 @@ var RequiredBundleCharts = []string{
 	"tenant-public-tls",
 	"platform-spoke-gateway",
 	"platform-spoke-datasources",
+	"tenant-dashboards",
 }
 
 // ComputeDevBundleVersion derives a deterministic semver pre-release version

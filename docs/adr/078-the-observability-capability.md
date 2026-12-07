@@ -20,6 +20,8 @@ is the one read interface, and a spoke uses no third-party cloud infrastructure.
 Supersedes addendum 5 §2's external per-cluster heartbeat and addendum 7's per-cell
 alert credentials.*
 
+*Amended by: addendum 12 (2026-12-07) — an application emits OTLP with platform-enforced identity, reads its own namespace's metrics as a third query caller, declares its metrics in an OpenTelemetry Weaver registry, groups its dashboards in child folders reconciled by grafana-operator, and receives its observability settings as published values. Amends add.1 §9, add.2 §4, §5, §9, §12 and add.5 §7; add.1 §4, add.2 §1 and add.10 §3 stand.*
+
 *Amended by: addendum 11 (2026-12-07) — Loki runs multi-tenant on every cluster: the box's telemetry is tenant `box`, and each data-enabled application has a query-event tenant it reads through the Loki gateway (ADR-118 §8). Amends add.1 §9 and §10 and add.5 §4; add.1 §4 stands.*
 
 *Amended by: ADR-098 (Metering Sources over Spoke Egress and Records in Lago) — add.1
@@ -2496,3 +2498,125 @@ On a spoke with the lakehouse enabled and two data-enabled applications:
   - Every Loki reader and writer now names a tenant, and a missed one fails. The implementation lists them all; this repository has Alloy and `vmauth` on every cluster.
   - The gateway, the event-receiving port and the per-application assembly are new surfaces on each spoke while the lakehouse is enabled.
   - Application tenants may hold records longer than 7 days, so the log bucket grows with resolution windows.
+
+## Addendum 12: an application emits, reads and organises its own telemetry (2026-12-07) — Accepted as design
+
+**Status: Accepted as design (2026-12-07); not implemented.** Requested by Waypoint, so that its customer-facing Insights can read the box's observability stack. Implementation follows the verification in §8. Accepting this addendum doesn't approve implementation by itself.
+
+**Amends** addendum 1 §9 (who may reach `platform-observability`), addendum 2 §4 (OTLP delivery and identity), §5 (what "a metric the app declares" is), §9 (dashboard grouping and its reconciler) and §12 (two OTLP gaps), and addendum 5 §7 (the callers of the query route). **Unchanged:** addendum 1 §4 and addendum 2 §1. There is still no isolation between app teams for people in Grafana. The hub's Grafana remains the one read interface for people (addendum 10 §3).
+
+### 1. Why
+
+- An application that serves its own users from its telemetry must read the store. The query route admits only people in Grafana and two platform services, and `platform-observability` admits only its own pods.
+- What an application reads must be limited to its own namespace. The application serves its customers, not the box's app teams, so the box-internal trust model of addendum 2 §1 does not cover it. Addendum 11 §4 set the same rule for query events.
+- That limit is only meaningful if the `namespace` label can't be forged. Today the OTLP path keeps whatever identity the sender sends (addendum 2 §12).
+
+### 2. What this addendum does not add
+
+- No new metrics backend, query service, Grafana organisation or authentication component.
+- No unrestricted query access for any application.
+- No per-request labels.
+- No change to the platform's ownership of observability, or to the hub's and spokes' observability responsibilities.
+
+### 3. Trusted OTLP identity (completes addendum 2 §4; closes two of §12's gaps)
+
+- **Endpoint:** a platform-workload chart value (ADR-102) injects the standard OpenTelemetry endpoint and protocol variables into the workloads that declare it. They point at the cluster's own receiver, over OTLP/HTTP.
+- **Identity:** the receiver resolves the sending pod from the connection address. It **overwrites** every platform-owned label (`cluster`, `tenant-id`, `app-id`, `namespace`, `pod`, `workload`) with the values derived from Kubernetes. Telemetry it can't attribute to a pod in an opted-in namespace is rejected.
+- **Application attributes:**
+  - an application's own attributes become labels only when sent on each data point, under the stored names that the platform's OTLP-to-Prometheus translation gives them at the pinned version;
+  - resource attributes are not promoted, apart from the platform's own identity;
+  - an application can never set a platform-owned label.
+- **Limits:** addendum 2 §4's per-target sample cap and its ban on per-request labels apply. Exceeding the cap drops data; the cap is not raised to fit.
+- **Who may send:** only pods of a declaring workload in an opted-in namespace reach the receiver. Sandboxes (ADR-106) never do.
+
+### 4. The application as a third query caller (amends addendum 5 §7 and addendum 1 §9)
+
+| Caller | Who | Credential | Route |
+|---|---|---|---|
+| Viewer | a person in Grafana | unchanged | unchanged |
+| Service | vmalert; the hub's own Grafana datasources | unchanged | unchanged |
+| **Application** | a workload the application declares, on the cluster where it runs | a per-application bearer credential | in-cluster only |
+
+- **Scope is the platform's:**
+  - the application's route adds its namespace as a mandatory `extra_label`, derived once from the application;
+  - nothing the caller sends can remove, replace or widen it.
+
+  This is the only namespace boundary. Filters the application sends itself (`extra_filters[]`) are passed through, and can only narrow the result.
+- **Separation of responsibility:**
+  - the platform guarantees the namespace;
+  - the application guarantees its own tenant and project authorization (Waypoint ADR-074), before it sends a query.
+- **Paths:**
+  - only `query`, `query_range`, `series`, `labels` and label values;
+  - write, import, export, remote read, delete, admin and status paths are not routed for this caller.
+- **Credential:** generated per application at the application's OpenBao scope. ESO delivers it to the observability namespace and to the declared workload, and to nothing else.
+- **Network:** `platform-observability` admits the query route's in-cluster port from the declared workload only. Every other port stays closed to tenant workloads.
+- **Sequence:** the route is not enabled for an application until §3's identity holds on its cluster. Without it, the namespace is not a security boundary.
+- **Version note:** at the pinned VictoriaMetrics v1.152.0, several `extra_filters[]` combine with OR; AND semantics arrive in v1.158.0. The boundary therefore depends only on `extra_label`. An application that sends several filters of its own gets their union, within its namespace, and accounts for that in its own authorization.
+
+### 5. The application's metric declaration (defines addendum 2 §5's "a metric the app declares")
+
+- **Format:** an OpenTelemetry Weaver registry, in the application's own repository, versioned with the application. It is the application's **single** telemetry declaration. Any other metric list the application keeps is generated from it, or validated against it.
+- **Pinned:** the Weaver version the platform supports, and the upstream semantic-convention version the registry depends on.
+- **Validation in tenant CI:**
+  - registry names and attributes are translated to stored names by the same rules as §3's ingestion path;
+  - a rule or dashboard input that is neither a published rule (addendum 2 §3) nor a declared metric is refused;
+  - a registry may not declare a platform-owned label;
+  - a breaking change to a declared metric requires a registry version change.
+- **Cardinality and sample limits stay the platform's;** a declaration never raises them.
+
+### 6. Grouped dashboards (amends addendum 2 §9)
+
+- **Layout:** an application's dashboards are declared one file per group, `environments/<env>/<app>/dashboards/<group>.yaml`.
+- **Folders:**
+  - each file becomes a child folder of the application's folder, with uid `<appId>-<group>`;
+  - each dashboard's uid is prefixed by its folder's uid;
+  - the platform knows only applications, groups, folders and dashboards, never what a group means to the application.
+- **One reconciler:** grafana-operator, through its folder and dashboard resources, with no Git Sync. The Grafana sidecar is not used for tenant dashboards. This settles the conflict between §9's sidecar and addendum 5 §6.
+- **Lifecycle:**
+  - adding a file creates its folder and dashboards;
+  - removing it removes them;
+  - folder uids are stable across reconciliation.
+- **Checks:** §9's render checks apply per file.
+
+### 7. Published observability settings (ADR-087)
+
+- **A ConfigMap in the application's namespace** holds:
+  - the Grafana URL;
+  - the application's folder uid;
+  - the datasource names per cluster;
+  - the in-cluster query endpoint of §4;
+  - the OTLP endpoint of §3.
+- **Not secret:** the §4 credential stays in its own Secret.
+- **Proof of delivery:** each name is proven by the platform's delivery check, for presence and for delivery to the declaring workload.
+- **No other channel:** the application reads no hand-set observability variables.
+
+### 8. Verification before implementation is accepted
+
+Each item is proven on the pinned deployment by the platform's validation modules.
+
+1. **§3 identity:** a sender cannot forge or overwrite `namespace`, `pod`, `cluster` or any other platform-owned label; unattributable telemetry is rejected; a sandbox cannot reach the receiver.
+2. **§4 isolation, at v1.152.0:**
+   - only the application's namespace is returned, on every allowed path, with conflicting and repeated `extra_label`, extra `extra_filters[]`, regex selectors, `or`, `unless` and subqueries;
+   - every write, import, export, remote-read, delete, admin and status path is refused;
+   - another workload, another application's credential, and a missing or wrong credential are refused.
+3. **§6 on grafana-operator v5.24.0 and Grafana 13.3.1:** parent and child folder creation, dashboard placement in the child, stable uids across reconciliation, and removal of a child folder.
+4. **§5:** the pinned Weaver version, and stored names in tenant CI identical to those §3 produces.
+5. **§7:** the ConfigMap's presence, and its delivery to the declaring workload.
+
+### 9. Order
+
+1. §3 first. §5 may proceed alongside it.
+2. §4, only once item 1 of §8 holds.
+3. §6.
+4. §7.
+
+### 10. Consequences
+
+- **Positive:**
+  - applications are authorised consumers of the observability the platform already owns;
+  - they build no observability stack or provisioning path of their own;
+  - the OTLP path stops trusting what senders say about themselves.
+- **Negative:**
+  - the query route gains a caller class and one credential per declaring application;
+  - every application's telemetry declaration becomes part of its CI contract;
+  - several application-sent filters combine with OR until the store is upgraded to v1.158.0 or later.

@@ -12,6 +12,16 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
+{{- if (.Values.observability | default dict).otlp }}
+    # ADR-078 add.12 §3: the namespace's grant to the OTLP receiver. A pod
+    # still needs its own sender label (platform-workload telemetry.otlp).
+    observability.platform.io/otlp: enabled
+{{- end }}
+{{- if (.Values.observability | default dict).query }}
+    # ADR-078 add.12 §4: the namespace's grant to the application query route.
+    # A pod still needs its own client label (platform-workload telemetry.query).
+    observability.platform.io/query: enabled
+{{- end }}
 {{- if (.Values.burstCompute | default dict).enabled }}
     # ADR-052 §4: the capability grant. The burst placement policy matches on
     # this label, so a sandbox pod in this namespace is mutated onto burst

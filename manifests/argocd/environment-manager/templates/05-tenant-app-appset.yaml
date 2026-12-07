@@ -385,6 +385,11 @@ spec:
                 value: {{ include "environment-manager.oidcIssuer" $ | quote }}
               - name: oidcJwksUrl
                 value: {{ include "environment-manager.oidcJwksUrl" $ | quote }}
+              # ADR-078 add.12 §6: the environment, from the path the application
+              # is declared under, so the published folder uid names the folder
+              # the dashboards ApplicationSet renders for this environment.
+              - name: environment
+                value: '{{"{{"}} index (splitList "/" .path.path) 1 {{"}}"}}'
 {{- if .Values.capabilities.credits.enabled }}
               # ADR-109: where an application that declares capabilities.credits reaches
               # the box's Credit Authority. The same hubDomain the route is built
@@ -517,6 +522,12 @@ spec:
                     pathParamPrefix: app
                     directories:
                       - path: '{{"{{"}} .path.path {{"}}"}}/*'
+                      # ADR-078 add.12 §6: an application's dashboard groups are
+                      # rendered on the hub by 09-tenant-dashboards-appset.yaml.
+                      # The directory is not a workload; as one it would be
+                      # applied to the spoke as manifests it does not contain.
+                      - path: '{{"{{"}} .path.path {{"}}"}}/dashboards'
+                        exclude: true
 
           - clusters:
               selector:
