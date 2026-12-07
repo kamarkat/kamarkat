@@ -356,6 +356,8 @@ spec:
         urls:
           - http://loki.platform-observability.svc:3100
       drop_src_path_prefix_parts: 1
+      headers:
+        - "X-Scope-OrgID: box"
       paths:
         - /logs/loki/api/v1/query
         - /logs/loki/api/v1/query_range

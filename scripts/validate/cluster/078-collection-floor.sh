@@ -35,7 +35,7 @@ _c078_check() {
     nodes=$(kubectl --kubeconfig="$kubeconfig" get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
 
     out=$(C078_KUBECONFIG="$kubeconfig" C078_JOBS="$jobs" C078_CLUSTER="$expected" C078_NODES="$nodes" python3 - <<'PY'
-import atexit, json, os, re, subprocess, time, urllib.parse, urllib.request
+import atexit, json, os, re, subprocess, time, urllib.error, urllib.parse, urllib.request
 
 cluster = os.environ["C078_CLUSTER"]
 jobs = os.environ["C078_JOBS"].split()
@@ -83,10 +83,13 @@ def _local(service):
             break
     raise Unreachable(f"no port-forward to {service}: {(line or '').strip() or 'kubectl exited'}")
 
-def raw(service, path):
+def raw(service, path, headers=None):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{_local(service)}{path}", timeout=30) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{_local(service)}{path}", headers=headers or {})
+        with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise Unreachable(f"HTTP {e.code}")
     except (OSError, ValueError) as e:
         raise Unreachable(str(e))
 
@@ -133,9 +136,10 @@ for store in STORES:
 try:
     now = int(time.time())
     res = raw("loki:3100", "/loki/api/v1/query_range?" + urllib.parse.urlencode({
-        "query": f'sum(count_over_time({{{c}}}[10m]))', "start": now - 900, "end": now, "step": 300}))["data"]["result"]
-    print(f"PASS C5 logs from {cluster} are queryable in its Loki" if res
-          else f"FAIL C5 no log lines from {cluster} in its Loki in the last 15 minutes")
+        "query": f'sum(count_over_time({{{c}}}[10m]))', "start": now - 900, "end": now, "step": 300}),
+        headers={"X-Scope-OrgID": "box"})["data"]["result"]
+    print(f"PASS C5 logs from {cluster} are queryable in its Loki (tenant 'box')" if res
+          else f"FAIL C5 no log lines from {cluster} in its Loki (tenant 'box') in the last 15 minutes")
 except Unreachable as e:
     print(f"FAIL C5 Loki did not answer a query: {e}")
 

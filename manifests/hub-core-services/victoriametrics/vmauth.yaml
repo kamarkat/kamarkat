@@ -169,6 +169,8 @@ spec:
         - /api/v1/status/buildinfo
     - static:
         url: http://loki.platform-observability.svc:3100
+      headers:
+        - "X-Scope-OrgID: box"
       paths:
         - /loki/api/v1/query
         - /loki/api/v1/query_range

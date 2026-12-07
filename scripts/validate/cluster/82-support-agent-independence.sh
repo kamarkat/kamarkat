@@ -147,6 +147,9 @@ for c in yaml.safe_load(sys.stdin) or []:
               f"ADR-078 §8 keeps the paths independent -- collect from the component's "
               f"own /metrics, which is the source the store also reads")
 
+    if "loki" in (src.get("url") or "").lower() or "loki" in query.lower() or "x-scope-orgid" in yaml.safe_dump(c).lower():
+        print(f"PROBLEM=collector {name!r} references Loki or multi-tenant query header; ADR-078 §8/add.11 forbids reading the log store")
+
     if kind == "metrics":
         if not query:
             print(f"PROBLEM=collector {name!r} is kind: metrics with no query; a "

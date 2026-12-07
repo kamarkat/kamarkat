@@ -73,6 +73,23 @@ validate_observability_tenant_scoping() {
             warn "$rel scrapes kube-state-metrics with no namespace keep rule (ADR-078 addendum 1 §6)"
             (( issues++ ))
         fi
+
+        # 4. Loki writers stamp tenant_id = "box" (ADR-078 addendum 11).
+        if grep -q 'loki.write "platform"' "$f" \
+           && ! grep -q 'tenant_id *= *"box"' "$f"; then
+            hard_fail "$rel loki.write platform does not set tenant_id = \"box\" (ADR-078 addendum 11)"
+            return 0
+        fi
+    done
+
+    local loki_cfg
+    for loki_cfg in \
+        "$VALIDATE_ROOT/manifests/hub-core-services/loki/loki.yaml" \
+        "$VALIDATE_ROOT/manifests/spoke/spoke-catalog/infra/loki/loki.yaml"; do
+        if [[ -f "$loki_cfg" ]] && grep -q 'auth_enabled: false' "$loki_cfg"; then
+            hard_fail "${loki_cfg#$VALIDATE_ROOT/} has auth_enabled: false; Loki must enforce multi-tenancy (ADR-078 add.11)"
+            return 0
+        fi
     done
 
     if (( found == 0 )); then

@@ -81,9 +81,10 @@ data:
     // its persisted positions (storage.path) after a restart or an outage.
     loki.write "platform" {
 
-      // ADR-078 add.5 §4: this cluster's Loki, through its native Service.
+      // ADR-078 add.5 §4, add.11 §2: this cluster's Loki in tenant `box`.
       endpoint {
-        url = "http://loki.platform-observability.svc:3100/loki/api/v1/push"
+        url       = "http://loki.platform-observability.svc:3100/loki/api/v1/push"
+        tenant_id = "box"
       }
       external_labels = {
         cluster = sys.env("CLUSTER_NAME"),
