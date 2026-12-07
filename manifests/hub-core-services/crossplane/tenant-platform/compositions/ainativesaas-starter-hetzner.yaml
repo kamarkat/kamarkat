@@ -41,7 +41,6 @@ spec:
                       scopeId: ""        # Patched: <tenant>-<app>, what names are built from
                       databaseName: ""   # Patched: database.name
                       dbRoleName: ""     # Patched: the postgres role, composed by the chart
-                      dbOwnerRoleName: "" # Patched: the OWNER role (ADR-093)
                 providerConfigRef:
                   name: ""  # Patched: cellId (provider-kubernetes ProviderConfig for Spoke)
             readinessChecks:
@@ -82,9 +81,6 @@ spec:
             - type: FromCompositeFieldPath
               fromFieldPath: spec.dbRoleName
               toFieldPath: spec.forProvider.manifest.spec.dbRoleName
-            - type: FromCompositeFieldPath
-              fromFieldPath: spec.dbOwnerRoleName
-              toFieldPath: spec.forProvider.manifest.spec.dbOwnerRoleName
             - type: FromCompositeFieldPath
               fromFieldPath: spec.clusterName
               toFieldPath: spec.forProvider.manifest.spec.clusterName

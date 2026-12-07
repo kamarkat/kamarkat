@@ -100,32 +100,6 @@ spec:
                   encoding injective.
                 pattern: '^tenant_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9]*[a-z0-9])?_user$'
                 maxLength: 63
-              dbOwnerRoleName:
-                type: string
-                description: >-
-                  DEPRECATED 2026-10-01 (ADR-099), and ignored. The platform
-                  provisions a database and a role; it creates nothing inside the
-                  database, so there is no second role to own anything and none is
-                  created. The field is retained so XRs written before this date
-                  still validate, and is removed once none carries it.
-
-
-                  The postgres role that owns this app's objects and runs its
-                  migrations: "tenant_<tenantId>_<appId>_owner" (ADR-093).
-
-
-                  Separate from dbRoleName because PostgreSQL exempts a table's
-                  OWNER from its own row-level security policies. While the
-                  application connected as the owner, every policy the tenant
-                  baseline ships was inert, and setting the RLS context correctly
-                  changed nothing because the policies were never evaluated.
-
-
-                  DERIVED, NOT DECLARED, on the same terms as dbRoleName, and
-                  bound by the same budget -- which this name, not dbRoleName, is
-                  what makes 49 rather than 50.
-                pattern: '^tenant_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9]*[a-z0-9])?_owner$'
-                maxLength: 63
               tier:
                 type: string
                 description: "Tenant tier: starter or enterprise"
