@@ -381,8 +381,8 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OTLP:          otlpURL,
 		MCP:           ctrlURL + "/__emu/mcp",
 	}
-	if emu.Postgres != nil {
-		ep.Postgres = emu.Postgres.URL
+	if emu.Postgres != nil && len(emu.Postgres.DatabaseURLs) > 0 {
+		ep.Databases = emu.Postgres.DatabaseURLs
 	}
 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {

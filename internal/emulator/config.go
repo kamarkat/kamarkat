@@ -44,6 +44,7 @@ type Config struct {
 	AllowedEgressHosts []string                     `yaml:"allowedEgressHosts,omitempty" json:"allowedEgressHosts,omitempty"`
 	Ports              map[string]int               `yaml:"ports,omitempty" json:"ports,omitempty"`
 	Capabilities       CapabilitiesConfig           `yaml:"capabilities" json:"capabilities"`
+	Databases          []DatabaseDecl               `yaml:"databases,omitempty" json:"databases,omitempty"`
 	Lakehouse          LakehouseConfig              `yaml:"lakehouse,omitempty" json:"lakehouse,omitempty"`
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
@@ -142,16 +143,28 @@ type WebhookSourceSpec struct {
 	Algorithm       string `yaml:"algorithm,omitempty" json:"algorithm,omitempty"`
 }
 
+// DatabaseDecl declares a PostgreSQL database provisioned by the emulator
+// using the exact same shape as universal-tenant values.yaml (ADR-120 §6).
+type DatabaseDecl struct {
+	Key    string              `yaml:"key" json:"key"`
+	Pooler *DatabasePoolerSpec `yaml:"pooler,omitempty" json:"pooler,omitempty"`
+}
+
+// DatabasePoolerSpec declares optional pooler concurrency settings for a database.
+type DatabasePoolerSpec struct {
+	MaxConnections *int `yaml:"maxConnections,omitempty" json:"maxConnections,omitempty"`
+}
+
 // CapabilitiesConfig toggles Kamarkat selectable capabilities (ADR-066).
 // Consumer-facing machineries are always enabled.
 type CapabilitiesConfig struct {
-	Credits       bool `yaml:"credits" json:"credits"`
-	Billing       bool `yaml:"billing" json:"billing"`
-	OpenFGA       bool `yaml:"openfga" json:"openfga"`
-	Observability bool `yaml:"observability" json:"observability"`
-	PlatformMCP   bool `yaml:"platformMcp" json:"platformMcp"`
-	Postgres      bool `yaml:"postgres" json:"postgres"`
-	Lakehouse     bool `yaml:"lakehouse" json:"lakehouse"`
+	Credits       bool  `yaml:"credits" json:"credits"`
+	Billing       bool  `yaml:"billing" json:"billing"`
+	OpenFGA       bool  `yaml:"openfga" json:"openfga"`
+	Observability bool  `yaml:"observability" json:"observability"`
+	PlatformMCP   bool  `yaml:"platformMcp" json:"platformMcp"`
+	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
+	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
 }
 
 // LakehouseConfig configures the optional ADR-118 Iceberg lakehouse capability.

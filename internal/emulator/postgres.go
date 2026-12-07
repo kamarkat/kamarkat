@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -32,16 +33,21 @@ type PostgresArtifact struct {
 }
 
 // PostgresSupervisor manages either an external consumer-provided Postgres endpoint
-// (validated hard on startup) or an emulator-supervised native PostgreSQL process.
+// (validated hard on startup) or an emulator-supervised native PostgreSQL process
+// with one isolated database and role per declared databases[] key (ADR-120 §6).
 type PostgresSupervisor struct {
-	URL        string
-	Managed    bool
-	DataDir    string
-	Port       int
-	cmd        *exec.Cmd
-	pgid       int
-	logs       *bytes.Buffer
-	credential *syscall.Credential
+	URL          string
+	DatabaseURLs map[string]string
+	DatabaseKeys []string
+	TenantID     string
+	AppID        string
+	Managed      bool
+	DataDir      string
+	Port         int
+	cmd          *exec.Cmd
+	pgid         int
+	logs         *bytes.Buffer
+	credential   *syscall.Credential
 }
 
 // PinnedPostgresArtifact returns the Maven Central embedded-postgres binary bundle
@@ -200,15 +206,39 @@ func unpackPostgresJar(jarPath, destDir, wantSHA string) error {
 }
 
 // StartPostgresSupervisor validates an external postgresUrl (when provided) or
-// starts an isolated native PostgreSQL instance in stateDir (when capabilities.postgres is enabled).
+// starts an isolated native PostgreSQL instance in stateDir (when databases[] is non-empty).
 func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolvedExternalURL string) (*PostgresSupervisor, error) {
+	if cfg.Capabilities.Postgres != nil {
+		return nil, fmt.Errorf("capabilities.postgres is removed (ADR-120): declare entries in databases[] with key instead")
+	}
+	dbKeys := make([]string, 0, len(cfg.Databases))
+	for _, d := range cfg.Databases {
+		dbKeys = append(dbKeys, d.Key)
+	}
 	if strings.TrimSpace(resolvedExternalURL) != "" {
 		if err := pingPostgresURL(ctx, resolvedExternalURL, 8*time.Second); err != nil {
 			return nil, fmt.Errorf("postgresUrl is unreachable (%s): %w", RedactSecrets(resolvedExternalURL), err)
 		}
-		return &PostgresSupervisor{URL: resolvedExternalURL, Managed: false}, nil
+		urls := make(map[string]string, len(dbKeys))
+		for _, k := range dbKeys {
+			dbName := emuDatabaseName(cfg.TenantID, cfg.AppID, k)
+			_ = execPostgresSQL(ctx, resolvedExternalURL, fmt.Sprintf(`CREATE DATABASE %s`, quotePGIdent(dbName)))
+			if u, err := replaceURLDatabase(resolvedExternalURL, dbName); err == nil {
+				urls[k] = u
+			} else {
+				urls[k] = resolvedExternalURL
+			}
+		}
+		return &PostgresSupervisor{
+			URL:          resolvedExternalURL,
+			DatabaseURLs: urls,
+			DatabaseKeys: dbKeys,
+			TenantID:     cfg.TenantID,
+			AppID:        cfg.AppID,
+			Managed:      false,
+		}, nil
 	}
-	if !cfg.Capabilities.Postgres {
+	if len(dbKeys) == 0 {
 		return nil, nil
 	}
 
@@ -264,13 +294,17 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 	}
 	pgid, _ := syscall.Getpgid(pgCmd.Process.Pid)
 	sup := &PostgresSupervisor{
-		Managed:    true,
-		DataDir:    dataDir,
-		Port:       port,
-		cmd:        pgCmd,
-		pgid:       pgid,
-		logs:       logBuf,
-		credential: cred,
+		DatabaseURLs: make(map[string]string, len(dbKeys)),
+		DatabaseKeys: dbKeys,
+		TenantID:     cfg.TenantID,
+		AppID:        cfg.AppID,
+		Managed:      true,
+		DataDir:      dataDir,
+		Port:         port,
+		cmd:          pgCmd,
+		pgid:         pgid,
+		logs:         logBuf,
+		credential:   cred,
 	}
 
 	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port)
@@ -278,24 +312,72 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 		sup.Stop()
 		return nil, fmt.Errorf("supervised postgres failed readiness (%w); logs:\n%s", err, strings.TrimSpace(logBuf.String()))
 	}
-	if err := execPostgresSQL(ctx, adminURL, `CREATE DATABASE app`); err != nil {
-		sup.Stop()
-		return nil, fmt.Errorf("creating default app database: %w", err)
+	for _, k := range dbKeys {
+		dbName := emuDatabaseName(cfg.TenantID, cfg.AppID, k)
+		roleName := emuDatabaseRole(cfg.TenantID, cfg.AppID, k)
+		if err := createIsolatedDatabase(ctx, adminURL, dbName, roleName); err != nil {
+			sup.Stop()
+			return nil, fmt.Errorf("creating database %q: %w", k, err)
+		}
+		sup.DatabaseURLs[k] = fmt.Sprintf("postgres://%s@127.0.0.1:%d/%s?sslmode=disable", roleName, port, dbName)
 	}
-	sup.URL = fmt.Sprintf("postgres://kakt@127.0.0.1:%d/app?sslmode=disable", port)
+	if len(dbKeys) > 0 {
+		sup.URL = sup.DatabaseURLs[dbKeys[0]]
+	}
 	return sup, nil
 }
 
-// Reset wipes and recreates the "app" database on a supervised Postgres instance.
+func emuDatabaseName(tenantID, appID, key string) string {
+	return fmt.Sprintf("%s-%s-%s-db", tenantID, appID, key)
+}
+
+func emuDatabaseRole(tenantID, appID, key string) string {
+	return fmt.Sprintf("tenant_%s_%s_%s_user", tenantID, appID, key)
+}
+
+func replaceURLDatabase(rawURL, dbName string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	u.Path = "/" + dbName
+	return u.String(), nil
+}
+
+func createIsolatedDatabase(ctx context.Context, adminURL, dbName, roleName string) error {
+	qRole := quotePGIdent(roleName)
+	qDB := quotePGIdent(dbName)
+	roleSQL := fmt.Sprintf(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s WITH LOGIN; END IF; END $$;`, strings.ReplaceAll(roleName, "'", "''"), qRole)
+	if err := execPostgresSQL(ctx, adminURL, roleSQL); err != nil {
+		return err
+	}
+	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`CREATE DATABASE %s OWNER %s`, qDB, qRole)); err != nil {
+		return err
+	}
+	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`REVOKE ALL ON DATABASE %s FROM PUBLIC`, qDB)); err != nil {
+		return err
+	}
+	return execPostgresSQL(ctx, adminURL, fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s`, qDB, qRole))
+}
+
+// Reset wipes and recreates each declared database on a supervised Postgres instance.
 func (s *PostgresSupervisor) Reset(ctx context.Context) error {
 	if s == nil || !s.Managed || s.Port <= 0 {
 		return nil
 	}
 	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", s.Port)
-	if err := execPostgresSQL(ctx, adminURL, `DROP DATABASE IF EXISTS app WITH (FORCE)`); err != nil {
-		return err
+	for _, k := range s.DatabaseKeys {
+		dbName := emuDatabaseName(s.TenantID, s.AppID, k)
+		roleName := emuDatabaseRole(s.TenantID, s.AppID, k)
+		qDB := quotePGIdent(dbName)
+		if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, qDB)); err != nil {
+			return err
+		}
+		if err := createIsolatedDatabase(ctx, adminURL, dbName, roleName); err != nil {
+			return err
+		}
 	}
-	return execPostgresSQL(ctx, adminURL, `CREATE DATABASE app`)
+	return nil
 }
 
 // Stop cleanly shuts down a supervised Postgres process group.

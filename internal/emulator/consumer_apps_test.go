@@ -366,13 +366,58 @@ func TestPostgresCapabilityExternalOverrideAndFetchCache(t *testing.T) {
 		t.Fatalf("expected unreachable postgresUrl error, got %v", err)
 	}
 
-	// 3. capabilities.postgres without cached binaries must fail hard naming fetch command.
+	// 3. databases[] without cached binaries must fail hard naming fetch command.
 	t.Setenv("KAKT_EMU_POSTGRES_CACHE", filepath.Join(t.TempDir(), "empty-pg-cache"))
 	cfgCap := DefaultConfig()
 	cfgCap.Name = "pg-missing-cache"
-	cfgCap.Capabilities.Postgres = true
+	cfgCap.Databases = []DatabaseDecl{{Key: "main"}}
 	if _, err := Start(t.Context(), cfgCap, filepath.Join(t.TempDir(), "s2")); err == nil || !strings.Contains(err.Error(), "kakt emu fetch postgres") {
 		t.Fatalf("expected missing cached postgres error naming fetch command, got %v", err)
+	}
+
+	// 3b. Removed capabilities.postgres and KAKT_POSTGRES_URL must fail hard naming their replacements.
+	legacyOn := true
+	cfgOld := DefaultConfig()
+	cfgOld.Capabilities.Postgres = &legacyOn
+	if err := ValidateConfig(cfgOld); err == nil || !strings.Contains(err.Error(), "databases[]") {
+		t.Fatalf("expected capabilities.postgres removal error naming databases[], got %v", err)
+	}
+	cfgMulti := DefaultConfig()
+	cfgMulti.Databases = []DatabaseDecl{{Key: "main"}, {Key: "authz"}}
+	cfgMulti.Apps = []AppSpec{{
+		Name:     "api",
+		Artifact: AppArtifactSpec{Release: "api:v1", Source: &AppSourceSpec{Command: []string{"true"}}},
+		Env: map[string]string{
+			"DATABASE_URL":       "${binding.KAKT_POSTGRES_MAIN_URL}",
+			"AUTHZ_DATABASE_URL": "${binding.KAKT_POSTGRES_AUTHZ_URL}",
+		},
+	}}
+	cfgMulti.ImageMap = map[string]ImageTarget{"api:v1": {Command: []string{"true"}}}
+	if err := ValidateConfig(cfgMulti); err != nil {
+		t.Fatalf("valid multi-db config failed ValidateConfig: %v", err)
+	}
+	env := EnvMap(InstanceDescriptor{
+		Name: "test", TenantID: "local", AppID: "app", CACertPath: "/tmp/ca.crt",
+		Endpoints: Endpoints{Databases: map[string]string{
+			"main":  "postgres://u1@127.0.0.1:5432/local-app-main-db",
+			"authz": "postgres://u2@127.0.0.1:5432/local-app-authz-db",
+		}},
+	})
+	if env["KAKT_POSTGRES_MAIN_URL"] == "" || env["KAKT_POSTGRES_AUTHZ_URL"] == "" {
+		t.Fatalf("expected KAKT_POSTGRES_MAIN_URL and KAKT_POSTGRES_AUTHZ_URL in EnvMap, got %v", env)
+	}
+	cfgMulti.Apps[0].Env["DATABASE_URL"] = "${binding.KAKT_POSTGRES_URL}"
+	if err := ValidateConfig(cfgMulti); err == nil || !strings.Contains(err.Error(), "KAKT_POSTGRES_<KEY>_URL") {
+		t.Fatalf("expected legacy KAKT_POSTGRES_URL binding error, got %v", err)
+	}
+	cfgMulti.Apps[0].Env["DATABASE_URL"] = "${binding.KAKT_POSTGRES_MISSING_URL}"
+	if err := ValidateConfig(cfgMulti); err == nil || !strings.Contains(err.Error(), "databases[]") {
+		t.Fatalf("expected undeclared KAKT_POSTGRES_MISSING_URL binding error, got %v", err)
+	}
+	cfgDup := DefaultConfig()
+	cfgDup.Databases = []DatabaseDecl{{Key: "main"}, {Key: "main"}}
+	if err := ValidateConfig(cfgDup); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate key error, got %v", err)
 	}
 
 	// 4. Verify unpackPostgresJar extracts .txz inside .jar cleanly using Go xz + tar without external tools.

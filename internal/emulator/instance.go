@@ -25,9 +25,9 @@ type Endpoints struct {
 	PreviewHost          string `json:"previewHostUrl"`
 	S3                   string `json:"s3Url"`
 	WorkspaceSync        string `json:"workspaceSyncUrl"`
-	AgentVault           string `json:"agentVaultUrl"`
-	Postgres             string `json:"postgresUrl,omitempty"`
-	Credits              string `json:"creditsUrl,omitempty"`
+	AgentVault           string            `json:"agentVaultUrl"`
+	Databases            map[string]string `json:"databases,omitempty"`
+	Credits              string            `json:"creditsUrl,omitempty"`
 	Billing              string `json:"billingUrl,omitempty"`
 	OpenFGA              string `json:"openfgaUrl,omitempty"`
 	OTLP                 string `json:"otlpUrl,omitempty"`
@@ -284,8 +284,8 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		"KAKT_AGENT_VAULT_SECRET_NAME":           appPrefix + "-agent-vault-secrets",
 		"KAKT_K8S_AGENT_VAULT_IMAGE":             "infisical/agent-vault:0.38.0@sha256:fc6543c6eba800ba29365ed7813fc14ed9cf5bef5c4dba67aa63b761d4893c54",
 	}
-	if desc.Endpoints.Postgres != "" {
-		env["KAKT_POSTGRES_URL"] = desc.Endpoints.Postgres
+	for k, u := range desc.Endpoints.Databases {
+		env[PostgresBindingName(k)] = u
 	}
 	if desc.Endpoints.Credits != "" {
 		env["KAKT_CREDITS_URL"] = desc.Endpoints.Credits

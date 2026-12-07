@@ -55,7 +55,6 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_OPENFGA_API_URL":               "openfga",
 	"KAKT_OPENFGA_API_TOKEN":             "openfga",
 	"KAKT_OPENFGA_MAX_TUPLES_PER_WRITE":  "openfga",
-	"KAKT_POSTGRES_URL":                  "postgres",
 	"KAKT_TRINO_URL":                     "lakehouse",
 	"KAKT_TRINO_CA_BUNDLE":               "lakehouse",
 	"KAKT_TRINO_TRUSTSTORE_PATH":         "lakehouse",
@@ -72,10 +71,42 @@ var capabilityBindingNames = map[string]string{
 // AppPortTable maps appName -> portName -> allocated loopback port.
 type AppPortTable map[string]map[string]int
 
+var dbKeyPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// PostgresBindingName returns the exported binding environment variable for a
+// declared database key (ADR-120 §6), e.g. "main" -> "KAKT_POSTGRES_MAIN_URL".
+func PostgresBindingName(key string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(key), "-", "_"))
+	return "KAKT_POSTGRES_" + norm + "_URL"
+}
+
 // ValidateConfig performs static validation across execution mode, declared apps,
 // dependency cycles, routes, webhooks, and typed manifest references (${...}).
 // Any invalid declaration or unresolved reference returns an explicit error.
 func ValidateConfig(cfg Config) error {
+	if cfg.Capabilities.Postgres != nil {
+		return fmt.Errorf("capabilities.postgres is removed (ADR-120): declare entries in databases[] with key instead (for example: databases: [{key: main}])")
+	}
+	seenDBs := make(map[string]bool, len(cfg.Databases))
+	for i, db := range cfg.Databases {
+		k := strings.TrimSpace(db.Key)
+		if k == "" {
+			return fmt.Errorf("databases[%d].key is required (ADR-120)", i)
+		}
+		if !dbKeyPattern.MatchString(k) {
+			return fmt.Errorf("databases[%d].key %q must match ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", i, k)
+		}
+		if seenDBs[k] {
+			return fmt.Errorf("duplicate database key %q in databases[]", k)
+		}
+		seenDBs[k] = true
+		if len(cfg.TenantID)+len(cfg.AppID)+len(k) > 49 {
+			return fmt.Errorf("tenantId (%d), appId (%d) and databases[%q].key (%d) exceed 49 characters (postgres 63-byte identifier budget)", len(cfg.TenantID), len(cfg.AppID), k, len(k))
+		}
+		if db.Pooler != nil && db.Pooler.MaxConnections != nil && *db.Pooler.MaxConnections < 1 {
+			return fmt.Errorf("databases[%q].pooler.maxConnections must be at least 1 (got %d)", k, *db.Pooler.MaxConnections)
+		}
+	}
 	mode := cfg.EffectiveMode()
 	if mode != ModeRelease && mode != ModeSource {
 		return fmt.Errorf("invalid mode %q (expected %q or %q)", cfg.Mode, ModeRelease, ModeSource)
@@ -328,8 +359,23 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 			}
 		case strings.HasPrefix(expr, "binding."):
 			name := strings.TrimPrefix(expr, "binding.")
+			if name == "KAKT_POSTGRES_URL" {
+				return fmt.Errorf("%s: binding KAKT_POSTGRES_URL is removed (ADR-120): declare databases[] with key and reference ${binding.KAKT_POSTGRES_<KEY>_URL}", ctxLabel)
+			}
 			if requiredKnownBindings[name] {
 				continue
+			}
+			for _, db := range cfg.Databases {
+				if name == PostgresBindingName(db.Key) {
+					name = ""
+					break
+				}
+			}
+			if name == "" {
+				continue
+			}
+			if strings.HasPrefix(name, "KAKT_POSTGRES_") && strings.HasSuffix(name, "_URL") {
+				return fmt.Errorf("%s: unresolved reference %s (requires matching database key in databases[])", ctxLabel, token)
 			}
 			if capName, ok := capabilityBindingNames[name]; ok {
 				if !bindingCapabilityEnabled(cfg, capName) {
@@ -389,8 +435,6 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 		return cfg.Capabilities.Billing
 	case "openfga":
 		return cfg.Capabilities.OpenFGA
-	case "postgres":
-		return cfg.Capabilities.Postgres || strings.TrimSpace(cfg.PostgresURL) != ""
 	case "lakehouse":
 		return cfg.Capabilities.Lakehouse
 	default:

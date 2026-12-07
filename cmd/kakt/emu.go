@@ -566,7 +566,7 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 		name = cfg.Name
 	}
 	cfg.Name = name
-	if cfg.Capabilities.Postgres && strings.TrimSpace(cfg.PostgresURL) == "" {
+	if len(cfg.Databases) > 0 && strings.TrimSpace(cfg.PostgresURL) == "" {
 		if _, pErr := emulator.ResolveCachedPostgresDir(cfg); pErr != nil {
 			return emulator.InstanceDescriptor{}, false, pErr
 		}
@@ -634,7 +634,7 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 	if len(cfg.Apps) > 0 {
 		timeout += time.Duration(len(cfg.Apps)) * 30 * time.Second
 	}
-	if cfg.Capabilities.Postgres {
+	if len(cfg.Databases) > 0 {
 		timeout += 20 * time.Second
 	}
 	if cfg.Capabilities.Lakehouse {
