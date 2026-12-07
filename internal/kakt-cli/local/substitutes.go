@@ -738,6 +738,11 @@ func LocalSubstitutions() []Substitution {
 			Status:     "not verified locally",
 		},
 		{
+			Capability: "In-cluster hub DNS resolution",
+			Substitute: "CoreDNS regex rewrite of *.<hubDomain> to Cilium hub gateway",
+			Status:     "not verified locally",
+		},
+		{
 			Capability: "Infisical escrow permissions & token exchange",
 			Substitute: "file-backed escrow (~/.kamarkat/local/<name>/escrow)",
 			Status:     "not verified locally",

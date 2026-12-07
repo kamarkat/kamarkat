@@ -6,14 +6,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestRenderKindConfig(t *testing.T) {
@@ -71,20 +77,19 @@ func TestExpectedK8sMinor(t *testing.T) {
 }
 
 func TestCanonicalHashAndWarmReuse(t *testing.T) {
-	a := ConfigInput{BundleVersion: "0.3.21", Profile: ProfileMinimal}
-	b := ConfigInput{BundleVersion: "0.3.21", Profile: ProfileMinimal}
-	c := ConfigInput{BundleVersion: "0.3.21", Profile: ProfileFull}
+	a := ConfigInput{BundleVersion: "0.3.21", ExternalGitops: false}
+	b := ConfigInput{BundleVersion: "0.3.21", ExternalGitops: false}
+	c := ConfigInput{BundleVersion: "0.3.22", ExternalGitops: false}
 
 	if a.CanonicalHash() != b.CanonicalHash() {
 		t.Fatal("identical ConfigInput produced different hashes")
 	}
 	if a.CanonicalHash() == c.CanonicalHash() {
-		t.Fatal("changing profile did not change CanonicalHash")
+		t.Fatal("changing bundleVersion did not change CanonicalHash")
 	}
 
 	st := &InstanceState{
 		Name:          "dev1",
-		Profile:       ProfileMinimal,
 		BundleVersion: "0.3.21",
 		ConfigHash:    a.CanonicalHash(),
 	}
@@ -93,7 +98,7 @@ func TestCanonicalHashAndWarmReuse(t *testing.T) {
 	}
 	err := ValidateWarmReuse(st, c)
 	if err == nil {
-		t.Fatal("expected mismatched profile reuse to be refused")
+		t.Fatal("expected mismatched bundleVersion reuse to be refused")
 	}
 	if !strings.Contains(err.Error(), "kakt local reset --name dev1") {
 		t.Fatalf("mismatch error missing reset instruction: %v", err)
@@ -131,7 +136,7 @@ func TestSubstitutionReportMarksNotVerified(t *testing.T) {
 	var buf bytes.Buffer
 	FprintSubstitutionReport(&buf)
 	out := buf.String()
-	for _, needle := range []string{"SeaweedFS", "mkcert-ca", "Gitea", "file-backed escrow", "Public certificate trust", "agentgateway", "not verified locally"} {
+	for _, needle := range []string{"SeaweedFS", "mkcert-ca", "Gitea", "file-backed escrow", "Public certificate trust", "In-cluster hub DNS resolution", "CoreDNS", "agentgateway", "not verified locally"} {
 		if !strings.Contains(out, needle) {
 			t.Errorf("FprintSubstitutionReport missing %q\n%s", needle, out)
 		}
@@ -190,21 +195,30 @@ func TestHubOperatorLocalOverlayOnlyOnLocal(t *testing.T) {
 		chart := filepath.Join(stagedDir, "platform-bundle")
 		for _, tc := range []struct {
 			provider string
+			extra    []string
 		}{
-			{"hetzner"},
-			{"hybrid"},
-			{"local"},
+			{"hetzner", nil},
+			{"hybrid", nil},
+			{"local", []string{
+				"--set", "placement.class=hybrid",
+				"--set", "dns.externalDnsEnabled=false",
+				"--set", "ingress.local=true",
+				"--set", "hubOperator.configPath=operators/hub-operator/config/local",
+			}},
 		} {
-			out, err := exec.Command("helm", "template", "test", chart,
-				"--set", "provider="+tc.provider,
+			args := []string{
+				"template", "test", chart,
+				"--set", "provider=" + tc.provider,
 				"--set", "boxId=test-1",
 				"--set", "alerting.emailTo=dev@localtest.me",
 				"--set", "instanceRepoURL=https://github.com/acme/repo",
 				"--set", "domain=localtest.me",
 				"--set", "publicTlsIssuer=mkcert-ca",
 				"--set", "bundleVersion=0.0.0-test",
-				"--show-only", "templates/03-platform-services-appset.yaml",
-			).CombinedOutput()
+			}
+			args = append(args, tc.extra...)
+			args = append(args, "--show-only", "templates/03-platform-services-appset.yaml")
+			out, err := exec.Command("helm", args...).CombinedOutput()
 			if err != nil {
 				t.Fatalf("helm template (%s): %v\n%s", tc.provider, err, out)
 			}
@@ -512,5 +526,236 @@ func TestCombineCABundles(t *testing.T) {
 	}
 	if gotEmpty := string(CombineCABundles(nil, []byte("MKCERT"))); gotEmpty != "MKCERT\n" {
 		t.Fatalf("CombineCABundles(nil, MKCERT) = %q, want %q", gotEmpty, "MKCERT\n")
+	}
+}
+
+func TestCloudVsLocalRenderDiffAllowedPathsOnly(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm binary not found")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stagedDir := t.TempDir()
+	bundleCmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "package", "bundle-chart.sh"), "0.0.0-test", stagedDir)
+	bundleCmd.Dir = repoRoot
+	if out, err := bundleCmd.CombinedOutput(); err != nil {
+		t.Fatalf("bundle-chart.sh: %v\n%s", err, out)
+	}
+	chart := filepath.Join(stagedDir, "platform-bundle")
+
+	fixtureCmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "validate", "management-declaration-fixture.sh"))
+	fixtureCmd.Dir = repoRoot
+	fixtureBytes, err := fixtureCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("management-declaration-fixture.sh: %v\n%s", err, fixtureBytes)
+	}
+	fixtureFile := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(fixtureFile, fixtureBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	renderDocs := func(extraArgs ...string) map[string]map[string]any {
+		args := []string{"template", "test", chart, "-f", fixtureFile}
+		args = append(args, extraArgs...)
+		cmd := exec.Command("helm", args...)
+		cmd.Dir = repoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template %v: %v\n%s", extraArgs, err, out)
+		}
+		docs := map[string]map[string]any{}
+		dec := yaml.NewDecoder(bytes.NewReader(out))
+		for {
+			var doc map[string]any
+			if err := dec.Decode(&doc); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatalf("decode YAML: %v", err)
+			}
+			if len(doc) == 0 {
+				continue
+			}
+			meta, _ := doc["metadata"].(map[string]any)
+			key := fmt.Sprintf("%v/%v/%v", doc["kind"], meta["namespace"], meta["name"])
+			docs[key] = doc
+		}
+		return docs
+	}
+
+	cloudDocs := renderDocs("--set", "provider=hetzner")
+	localDocs := renderDocs(
+		"--set", "provider=local",
+		"--set", "placement.class=hybrid",
+		"--set", "dns.externalDnsEnabled=false",
+		"--set", "dns.internalGatewayHost=cilium-gateway-hub-gateway.platform-ops.svc.cluster.local",
+		"--set", "tls.caTrustConfigMap=public-tls-trust",
+		"--set", "ingress.local=true",
+		"--set", "hubOperator.configPath=operators/hub-operator/config/local",
+		"--set", "publicTlsIssuer=mkcert-ca",
+		"--set", "domain=localtest.me",
+		"--set", "subdomain=",
+		"--set", "previewDomain=preview.localtest.me",
+	)
+
+	var diffKeys []string
+	var walk func(prefix string, a, b any)
+	walk = func(prefix string, a, b any) {
+		if reflect.DeepEqual(a, b) {
+			return
+		}
+		if as, ok := a.(string); ok {
+			if bs, ok := b.(string); ok {
+				var ay, by map[string]any
+				if yaml.Unmarshal([]byte(as), &ay) == nil && yaml.Unmarshal([]byte(bs), &by) == nil && len(ay) > 0 && len(by) > 0 {
+					walk(prefix, ay, by)
+					return
+				}
+			}
+		}
+		am, aok := a.(map[string]any)
+		bm, bok := b.(map[string]any)
+		if aok && bok {
+			seen := map[string]bool{}
+			for k := range am {
+				seen[k] = true
+			}
+			for k := range bm {
+				seen[k] = true
+			}
+			keys := make([]string, 0, len(seen))
+			for k := range seen {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(prefix+"."+k, am[k], bm[k])
+			}
+			return
+		}
+		aa, aok := a.([]any)
+		ba, bok := b.([]any)
+		if aok && bok && len(aa) == len(ba) {
+			for i := range aa {
+				elemLabel := fmt.Sprintf("[%d]", i)
+				if em, ok := aa[i].(map[string]any); ok {
+					if appName, ok := em["appName"].(string); ok {
+						elemLabel = fmt.Sprintf("[appName=%s]", appName)
+					}
+				}
+				walk(prefix+elemLabel, aa[i], ba[i])
+			}
+			return
+		}
+		diffKeys = append(diffKeys, fmt.Sprintf("%s: cloud=%v local=%v", prefix, a, b))
+	}
+
+	allDocKeys := map[string]bool{}
+	for k := range cloudDocs {
+		allDocKeys[k] = true
+	}
+	for k := range localDocs {
+		allDocKeys[k] = true
+	}
+
+	// Verify 03-platform-services inline element list (generators[1]) membership diff:
+	// only platform-external-dns (omitted locally) and ingress-config <-> ingress-config-local may change.
+	cs03 := cloudDocs["ApplicationSet/platform-ops/03-platform-services"]["spec"].(map[string]any)["generators"].([]any)[1].(map[string]any)["list"].(map[string]any)["elements"].([]any)
+	ls03 := localDocs["ApplicationSet/platform-ops/03-platform-services"]["spec"].(map[string]any)["generators"].([]any)[1].(map[string]any)["list"].(map[string]any)["elements"].([]any)
+	indexElems := func(els []any) map[string]map[string]any {
+		m := map[string]map[string]any{}
+		for _, e := range els {
+			em := e.(map[string]any)
+			m[fmt.Sprint(em["appName"])] = em
+		}
+		return m
+	}
+	ce03, le03 := indexElems(cs03), indexElems(ls03)
+	for app := range ce03 {
+		if _, ok := le03[app]; !ok && app != "platform-external-dns" && app != "ingress-config" {
+			t.Errorf("local dropped unexpected 03-platform-services app %q", app)
+		}
+	}
+	for app := range le03 {
+		if _, ok := ce03[app]; !ok && app != "ingress-config-local" {
+			t.Errorf("local added unexpected 03-platform-services app %q", app)
+		}
+	}
+	if _, ok := le03["ingress-config-local"]; !ok {
+		t.Error("local missing ingress-config-local")
+	}
+
+	for k := range allDocKeys {
+		if k == "ApplicationSet/platform-ops/03-platform-services" {
+			walk(k+".spec.generators[0]",
+				cloudDocs[k]["spec"].(map[string]any)["generators"].([]any)[0],
+				localDocs[k]["spec"].(map[string]any)["generators"].([]any)[0])
+			for app, cem := range ce03 {
+				if lem, ok := le03[app]; ok {
+					walk(k+"[appName="+app+"]", cem, lem)
+				}
+			}
+			continue
+		}
+		walk(k, cloudDocs[k], localDocs[k])
+	}
+
+	allowedPaths := map[string]bool{
+		"ApplicationSet/platform-ops/tenant-public-tls.spec.template.spec.sources[0].helm.parameters[0].value":     true, // letsencrypt-prod -> mkcert-ca
+		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[2].value": true, // hubDomain
+		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[3].value": true, // oidcIssuer
+		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[4].value": true, // jwksURI
+		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[0].value":          true, // id.<hubDomain>
+		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[1].value":          true, // id.<hubDomain>
+		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[2].value":          true, // id.<hubDomain>
+		"ApplicationSet/platform-ops/platform-spoke-gateway.spec.template.spec.sources[0].helm.parameters[0].value":         true, // previewDomain
+		"ApplicationSet/platform-ops/platform-spoke-gateway.spec.template.spec.sources[0].helm.parameters[1].value":         true, // hubDomain
+		"ApplicationSet/platform-ops/platform-spoke-gateway.spec.template.spec.sources[0].helm.parameters[2].value":         true, // obs host
+		"ApplicationSet/platform-ops/platform-spoke-gateway.spec.template.spec.sources[0].helm.parameters[4].value":         true, // publicTlsIssuer
+		"ApplicationSet/platform-ops/03-platform-services[appName=hub-operator].path":                                      true, // config/default -> config/local
+		"ApplicationSet/platform-ops/03-platform-services[appName=infrastructure-provider].path":                           true, // manifests/providers/<provider>
+	}
+	allowedSuffixes := []string{
+		".helmValues.global.provider",
+		".helmValues.global.hubDomain",
+		".helmValues.global.oidcIssuer",
+		".helmValues.global.publicTlsIssuer",
+		".helmValues.global.previewDomain",
+		".helmValues.global.dns.internalGatewayHost",
+		".helmValues.global.tls.caTrustConfigMap",
+		".helmValues.values.global.provider",
+		".helmValues.values.global.hubDomain",
+		".helmValues.values.global.oidcIssuer",
+		".helmValues.values.global.publicTlsIssuer",
+		".helmValues.values.global.previewDomain",
+		".helmValues.values.global.dns.internalGatewayHost",
+		".helmValues.values.global.tls.caTrustConfigMap",
+		".helm.values.global.hubDomain",
+		".helm.values.global.oidcIssuer",
+		".helm.values.global.publicTlsIssuer",
+		".helm.values.global.previewDomain",
+		".helm.values.global.dns.internalGatewayHost",
+		".helm.values.global.tls.caTrustConfigMap",
+	}
+
+	isAllowed := func(d string) bool {
+		pathPart := strings.SplitN(d, ":", 2)[0]
+		if allowedPaths[pathPart] {
+			return true
+		}
+		for _, suf := range allowedSuffixes {
+			if strings.HasSuffix(pathPart, suf) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, d := range diffKeys {
+		if !isAllowed(d) {
+			t.Errorf("unexpected cloud vs local render diff: %s", d)
+		}
 	}
 }

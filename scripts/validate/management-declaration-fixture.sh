@@ -53,6 +53,10 @@ rendered=$(sed \
     -e 's|<PREVIEW_DOMAIN>|example-preview.test|g' \
     -e 's|<INTERNAL_GATEWAY_HOST>||g' \
     -e 's|<CA_TRUST_CONFIGMAP>||g' \
+    -e 's|<PLACEMENT_CLASS>||g' \
+    -e 's|<EXTERNAL_DNS_ENABLED>|true|g' \
+    -e 's|<LOCAL_INGRESS>|false|g' \
+    -e 's|<HUB_OPERATOR_CONFIG_PATH>|operators/hub-operator/config/default|g' \
     "$DECL")
 
 # A token this fixture has no value for would reach the chart as "<SOMETHING>",

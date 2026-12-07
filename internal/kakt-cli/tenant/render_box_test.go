@@ -451,9 +451,19 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	localDir := render(t, localSpec)
 
 	type mgmtValues struct {
+		Placement struct {
+			Class string `yaml:"class"`
+		} `yaml:"placement"`
 		DNS struct {
 			InternalGatewayHost string `yaml:"internalGatewayHost"`
+			ExternalDNSEnabled  bool   `yaml:"externalDnsEnabled"`
 		} `yaml:"dns"`
+		Ingress struct {
+			Local bool `yaml:"local"`
+		} `yaml:"ingress"`
+		HubOperator struct {
+			ConfigPath string `yaml:"configPath"`
+		} `yaml:"hubOperator"`
 		TLS struct {
 			CATrustConfigMap string `yaml:"caTrustConfigMap"`
 		} `yaml:"tls"`
@@ -472,7 +482,9 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	}
 
 	cmv := parseValues(cloudDir, testMgmt)
-	if cmv.DNS.InternalGatewayHost != "" || cmv.TLS.CATrustConfigMap != "" {
+	if cmv.DNS.InternalGatewayHost != "" || cmv.TLS.CATrustConfigMap != "" ||
+		cmv.Placement.Class != "" || !cmv.DNS.ExternalDNSEnabled || cmv.Ingress.Local ||
+		cmv.HubOperator.ConfigPath != "operators/hub-operator/config/default" {
 		t.Fatalf("cloud mgmt values unexpectedly set local fields: %+v", cmv)
 	}
 	lmv := parseValues(localDir, testMgmt)
@@ -483,5 +495,9 @@ func TestClusterTokensLocalVsCloudProviderValues(t *testing.T) {
 	if lmv.TLS.CATrustConfigMap != constants.PublicTLSTrustConfigMap {
 		t.Fatalf("local mgmt tls.caTrustConfigMap = %q, want %q",
 			lmv.TLS.CATrustConfigMap, constants.PublicTLSTrustConfigMap)
+	}
+	if lmv.Placement.Class != constants.ProviderHybrid || lmv.DNS.ExternalDNSEnabled || !lmv.Ingress.Local ||
+		lmv.HubOperator.ConfigPath != "operators/hub-operator/config/local" {
+		t.Fatalf("local mgmt provider values mismatch: %+v", lmv)
 	}
 }

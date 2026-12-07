@@ -20,7 +20,6 @@ import (
 // UpOptions parameterizes `kakt local up`.
 type UpOptions struct {
 	Name          string
-	Profile       string
 	GitopsDir     string
 	PlatformDir   string
 	BundleVersion string
@@ -86,13 +85,6 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if err := ValidateInstanceName(name); err != nil {
 		return nil, err
 	}
-	profile := strings.TrimSpace(opts.Profile)
-	if profile == "" {
-		profile = ProfileMinimal
-	}
-	if err := ValidateProfile(profile); err != nil {
-		return nil, err
-	}
 
 	tools, err := EnsureTools(ctx)
 	if err != nil {
@@ -150,7 +142,6 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	}
 	desired := ConfigInput{
 		BundleVersion:  bundleVer,
-		Profile:        profile,
 		ExternalGitops: externalGitops,
 		GitopsDir:      absGitops,
 	}
@@ -175,7 +166,6 @@ func Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 		st = &InstanceState{
 			Name:           name,
 			ClusterName:    ClusterName(name),
-			Profile:        profile,
 			BundleVersion:  bundleVer,
 			ConfigHash:     desired.CanonicalHash(),
 			GitopsDir:      gitopsDir,

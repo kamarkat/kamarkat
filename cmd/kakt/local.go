@@ -37,7 +37,6 @@ development and parity testing.`,
 func newLocalUpCmd() *cobra.Command {
 	var (
 		name          string
-		profile       string
 		gitopsDir     string
 		platformDir   string
 		bundleVersion string
@@ -53,7 +52,6 @@ func newLocalUpCmd() *cobra.Command {
 			self, _ := os.Executable()
 			opts := local.UpOptions{
 				Name:          name,
-				Profile:       profile,
 				GitopsDir:     gitopsDir,
 				PlatformDir:   platformDir,
 				BundleVersion: bundleVersion,
@@ -89,7 +87,6 @@ func newLocalUpCmd() *cobra.Command {
 
 	f := cmd.Flags()
 	f.StringVar(&name, "name", "default", "local instance name (isolates cluster, ports, state, escrow)")
-	f.StringVar(&profile, "profile", local.ProfileMinimal, "component profile: minimal or full")
 	f.StringVar(&gitopsDir, "gitops-dir", "", "reuse an existing local provider box GitOps checkout")
 	f.StringVar(&platformDir, "platform-dir", "", "platform checkout to package (defaults to working directory ancestor)")
 	f.StringVar(&bundleVersion, "bundle-version", "", "platform bundle version (default packages the working tree as 0.0.0-dev.<sha>[.dirty])")
@@ -148,7 +145,7 @@ func newLocalStatusCmd() *cobra.Command {
 				st := it.State
 				fmt.Printf("Instance: %s\n", st.Name)
 				fmt.Printf("  Cluster:    %s (running=%v)\n", st.ClusterName, it.ClusterRunning)
-				fmt.Printf("  Profile:    %s (bundle=%s)\n", st.Profile, st.BundleVersion)
+				fmt.Printf("  Bundle:     %s\n", st.BundleVersion)
 				fmt.Printf("  Registry:   localhost:%d (running=%v)\n", st.Ports.Registry, it.RegistryRunning)
 				fmt.Printf("  Gitea:      %s (running=%v)\n", st.GiteaHostURL, it.GiteaRunning)
 				fmt.Printf("  Ingress:    http=:%d https=:%d nodePorts=%d-%d\n",

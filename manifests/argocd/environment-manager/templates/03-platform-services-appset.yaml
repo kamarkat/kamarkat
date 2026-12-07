@@ -375,7 +375,7 @@ spec:
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
 
-          {{- if ne .Values.provider "local" }}
+          {{- if .Values.dns.externalDnsEnabled }}
           - boundary: '03'
             appName: 'platform-external-dns'
             destinationNamespace: 'platform-edge'
@@ -393,6 +393,8 @@ spec:
             helmReleaseName: ''
             ignoreDifferencesNamespace: ''
             extraManifestsPath: ''
+          {{- end }}
+          {{- if not .Values.ingress.local }}
           - boundary: '03'
             appName: 'ingress-config'
             destinationNamespace: 'platform-ops'
@@ -436,7 +438,7 @@ spec:
             isPlatformOwned: 'true'
             repoURL: ''
             targetRevision: ''
-            path: '{{- if eq .Values.provider "local" }}operators/hub-operator/config/local{{- else }}operators/hub-operator/config/default{{- end }}'
+            path: {{ .Values.hubOperator.configPath | default "operators/hub-operator/config/default" | quote }}
             chart: ''
             directoryRecurse: ''
             directoryInclude: ''

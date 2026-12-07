@@ -586,9 +586,13 @@ func (s Spec) clusterTokens() map[string]string {
 	envRevision := s.BundleVersion
 	return map[string]string{
 		"<BUNDLE_VERSION>":        envRevision,
-		"<PUBLIC_TLS_ISSUER>":     s.publicTLSIssuer(),
-		"<INTERNAL_GATEWAY_HOST>": s.internalGatewayHost(),
-		"<CA_TRUST_CONFIGMAP>":    s.caTrustConfigMap(),
+		"<PUBLIC_TLS_ISSUER>":        s.publicTLSIssuer(),
+		"<INTERNAL_GATEWAY_HOST>":    s.internalGatewayHost(),
+		"<CA_TRUST_CONFIGMAP>":       s.caTrustConfigMap(),
+		"<PLACEMENT_CLASS>":          s.placementClass(),
+		"<EXTERNAL_DNS_ENABLED>":     s.externalDnsEnabled(),
+		"<LOCAL_INGRESS>":            s.localIngress(),
+		"<HUB_OPERATOR_CONFIG_PATH>": s.hubOperatorConfigPath(),
 		"<HUB_DOMAIN>":            hubDomain(s.Subdomain, s.Domain),
 		// The parts as well as the join: the chart composes from these, and a
 		// person edits them rather than a pre-joined string (kubefirst stores
@@ -784,6 +788,34 @@ func (s Spec) caTrustConfigMap() string {
 		return constants.PublicTLSTrustConfigMap
 	}
 	return ""
+}
+
+func (s Spec) placementClass() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return constants.ProviderHybrid
+	}
+	return ""
+}
+
+func (s Spec) externalDnsEnabled() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return "false"
+	}
+	return "true"
+}
+
+func (s Spec) localIngress() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return "true"
+	}
+	return "false"
+}
+
+func (s Spec) hubOperatorConfigPath() string {
+	if strings.TrimSpace(s.Provider) == constants.ProviderLocal {
+		return "operators/hub-operator/config/local"
+	}
+	return "operators/hub-operator/config/default"
 }
 
 // hubDomain is the base domain this box publishes on, and the authority every

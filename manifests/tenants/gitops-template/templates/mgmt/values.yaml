@@ -196,7 +196,7 @@ workloads: {}
 # stateful service changing class is recreated and restored from backup. Read the
 # migration runbook before editing this on a cluster that holds data.
 placement:
-  class: ""
+  class: "<PLACEMENT_CLASS>"
 
 # DNS for this box, and for the apps you run on it (ADR-051).
 #
@@ -244,6 +244,13 @@ dns:
   provider: hetzner
   ownerId: "<BOX_ID>"
   internalGatewayHost: "<INTERNAL_GATEWAY_HOST>"
+  externalDnsEnabled: <EXTERNAL_DNS_ENABLED>
+
+ingress:
+  local: <LOCAL_INGRESS>
+
+hubOperator:
+  configPath: "<HUB_OPERATOR_CONFIG_PATH>"
 
 tls:
   caTrustConfigMap: "<CA_TRUST_CONFIGMAP>"

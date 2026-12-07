@@ -17,13 +17,6 @@ import (
 	"time"
 )
 
-const (
-	// ProfileMinimal runs control plane + core platform without full observability.
-	ProfileMinimal = "minimal"
-	// ProfileFull enables observability (Loki, VictoriaMetrics, Alloy, Grafana) alongside core.
-	ProfileFull = "full"
-)
-
 var validInstanceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // InstancePorts holds host-mapped ports allocated for a single local parity instance
@@ -41,7 +34,6 @@ type InstancePorts struct {
 // hash for warm-reuse validation (WP7).
 type ConfigInput struct {
 	BundleVersion  string `json:"bundleVersion"`
-	Profile        string `json:"profile"`
 	ExternalGitops bool   `json:"externalGitops"`
 	GitopsDir      string `json:"gitopsDir,omitempty"`
 }
@@ -58,7 +50,6 @@ func (c ConfigInput) CanonicalHash() string {
 type InstanceState struct {
 	Name            string            `json:"name"`
 	ClusterName     string            `json:"clusterName"`
-	Profile         string            `json:"profile"`
 	BundleVersion   string            `json:"bundleVersion"`
 	BundleRegistry  string            `json:"bundleRegistry,omitempty"`
 	ChartDigests    map[string]string `json:"chartDigests,omitempty"`
@@ -88,16 +79,6 @@ func ValidateInstanceName(name string) error {
 		return fmt.Errorf("invalid instance name %q: must match ^[a-z0-9][a-z0-9-]*$ and be <= 32 chars", name)
 	}
 	return nil
-}
-
-// ValidateProfile ensures profile is ProfileMinimal or ProfileFull.
-func ValidateProfile(profile string) error {
-	switch profile {
-	case ProfileMinimal, ProfileFull:
-		return nil
-	default:
-		return fmt.Errorf("invalid profile %q: must be %q or %q", profile, ProfileMinimal, ProfileFull)
-	}
 }
 
 // KamarkatHome returns $KAMARKAT_HOME or ~/.kamarkat.
@@ -211,12 +192,12 @@ func ValidateWarmReuse(existing *InstanceState, desired ConfigInput) error {
 	}
 	if existing.ConfigHash != desired.CanonicalHash() {
 		return fmt.Errorf(
-			"instance %q already exists with different configuration (bundle=%q profile=%q externalGitops=%v), "+
-				"requested (bundle=%q profile=%q externalGitops=%v).\n"+
+			"instance %q already exists with different configuration (bundle=%q externalGitops=%v), "+
+				"requested (bundle=%q externalGitops=%v).\n"+
 				"Recreate it with:\n  kakt local reset --name %s",
 			existing.Name,
-			existing.BundleVersion, existing.Profile, existing.ExternalGitops,
-			desired.BundleVersion, desired.Profile, desired.ExternalGitops,
+			existing.BundleVersion, existing.ExternalGitops,
+			desired.BundleVersion, desired.ExternalGitops,
 			existing.Name,
 		)
 	}

@@ -161,6 +161,13 @@ dns:
   provider: hetzner
   ownerId: ""
   internalGatewayHost: ""
+  externalDnsEnabled: true
+
+ingress:
+  local: false
+
+hubOperator:
+  configPath: operators/hub-operator/config/default
 
 tls:
   caTrustConfigMap: ""
