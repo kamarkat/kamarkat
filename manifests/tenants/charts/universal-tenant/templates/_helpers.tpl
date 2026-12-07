@@ -84,7 +84,7 @@ pooler capacity is NOT set here — it lives in one place, the hub XRD.
   {{- fail "database is removed (ADR-120): declare databases under databases[] with key (for example: databases: [{key: main}])" -}}
 {{- end -}}
 {{- if hasKey .Values "pooler" -}}
-  {{- fail "top-level pooler is removed (ADR-120): configure pooler.maxConnections on each entry of databases[] instead" -}}
+  {{- fail "top-level pooler is removed (ADR-120): configure databases[].pooler.maxConnections instead" -}}
 {{- end -}}
 {{- if hasKey .Values "poolMode" -}}
   {{- fail "poolMode is removed (ADR-120): PgBouncer always runs in transaction mode" -}}
