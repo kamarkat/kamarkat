@@ -138,6 +138,12 @@ The code is committed. What remains:
 
 ## 7. Part D: the lakehouse (ADR-118 revision 4)
 
+**HOLD (2026-12-07): the architecture review did not approve ADR-118 revision 4, and authorised no implementation.** Until the evidence in §7.5 is accepted and ADR-118's status records approval:
+- **Don't build any of D1–D12.** D1, D2 and D8a, released earlier today, are withdrawn. Nothing from Part D lands in `manifests/`, `operators/`, `internal/` or `cmd/`.
+- **§7.1–§7.4 stay as the design of record**, so the evidence tests the design that will be built.
+- **Only §7.5's evidence work is authorised.**
+
+
 ### 7.1 Ownership boundary (don't cross it)
 
 | Resource | Reconciler |
@@ -291,6 +297,66 @@ The code is committed. What remains:
   - Add `scripts/validate/preflight/118-lakehouse-isolation.sh`, covering exposure, impersonation, refusals, gating and `Delete=false`. Wire it into `kakt verify`.
   - Add runbooks: `lakekeeper-db` recovery, slot invalidation, turning the capability off (Retained), catalog restore.
 
+### 7.5 Evidence for the architecture review (ADR-118 §12)
+
+**Rules for evidence work:**
+- **Evidence, not product.** Harnesses, load generators and fixtures live only under `test/evidence/adr-118/`, and are never imported by or wired into the product. Each report is `test/evidence/adr-118/E<n>-report.md`.
+- **Pinned versions only:** Lakekeeper 0.15.1, OpenFGA 1.14.x, Trino 484, OPA with the 0.15.1 bridge policies, OLake 1.2.2, CNPG 1.30.1 and PostgreSQL 18.6.
+- **Cite every claim:** the upstream file and line at the pinned tag, the documentation page, or the test and its raw output.
+- **Reproducible:** each report starts with the one command that reproduces it, and states the machine, the versions and the resource limits it ran with.
+- **No workarounds, no replacements.** If a selected component cannot meet a requirement, stop and report it with the evidence. Don't propose another component.
+- **Short runs.** Any run over about 15 minutes, or anything on the Mac mini's full stack, goes to the RE as a numbered checklist with expected results.
+- **Commit your harness and reports**, path-limited, as usual.
+
+**Shared harness (E0):** a reproducible local stack: hub-side Lakekeeper, OpenFGA and PostgreSQL in the shape of `lakekeeper-db`, a Zitadel-compatible token issuer, and SeaweedFS. On the managed-cluster side, one or more Trino and OPA pairs with the bridge, PostgreSQL in the shapes of `shared-cnpg` and `analytics-cnpg`, and OLake. The resource limits are the `dev` values of D11. A plain container stack is enough wherever the finding doesn't need Kubernetes behaviour; E3 and E4 need the CAPD cluster where they test restarts, leases and CNPG.
+
+**E1: the OPA bridge's identity (review finding 1). Do this first; it decides §6.**
+- Read 0.15.1's bridge policies (`authz/opa-bridge/policies`) and the endpoints they call. List every call, and the permission Lakekeeper requires of the caller for each, from the handler code at the tag.
+- Find what upstream documents for the bridge's identity, including any `project_admin` requirement, and cite it.
+- **Test:** give the bridge identity the narrowest grant the code allows. Show that:
+  - checks for another principal succeed on the spoke's own Warehouses;
+  - they fail on another spoke's Warehouse;
+  - the identity cannot read data, list or change grants, or manage anything.
+  - Repeat with `project_admin`, if upstream requires it, and list exactly what it then can do that a check-only identity couldn't.
+- **Report:** the minimum grant, its scope (Project, or a single Warehouse), and the gap to §6, if any.
+
+**E2: hub authorization at scale (review finding 2).**
+- **First, measure the load one query generates:** for representative Waypoint queries, count the bridge's check calls per query, from OPA's decision logs on a real Trino.
+- **Then drive the hub with that call mix:**
+  - spokes: 1, 2, 4;
+  - data-enabled apps per spoke: 2, 5, 10, 20;
+  - concurrent queries per spoke: 10, 50, 100.
+  - Use one Trino and OPA pair per simulated spoke, or a load generator replaying the bridge's calls with per-spoke credentials. Say which you used, and why it's representative.
+- **Record at each point:**
+  - throughput, and P50, P95 and P99 check latency;
+  - end-to-end query latency, with and without authorization, on a real Trino;
+  - CPU and memory of Lakekeeper, OpenFGA and PostgreSQL, PostgreSQL connections, and the OpenFGA cache hit rate;
+  - where the knee is, and which component saturates first.
+- **Hub outage:** stop Lakekeeper, then OpenFGA, then `lakekeeper-db`. Show that queries and ingestion fail closed on the spokes while applications keep serving. After recovery within the WAL limit, OLake resumes without a reload.
+- **Report:** the curves, the saturation point, and the hub sizing each load level needs.
+
+**E3: static catalogs at growing application counts (review finding 3), on the CAPD cluster.**
+- At 2, 10, 25 and 50 catalogs on one spoke, measure:
+  - ESO assembly time, from a new app's labelled Secret to Trino's catalog Secret and OPA's data;
+  - the Trino coordinator's restart time and memory, per catalog;
+  - the rolling restart with the drain of §7.3, under active queries: how many complete, how many fail at the limit, and how long a new app's onboarding takes end to end;
+  - a failed assembly (a malformed entry), which must leave the running configuration unchanged and alert.
+- **Report:** the curves, the onboarding interruption per new app as the count grows, and the count at which a restart stops being acceptable, if any. Static catalogs stay. Don't trial dynamic catalogs.
+
+**E4: the CDC lifecycle (review finding 4), on the CAPD cluster.**
+- **The slot job:**
+  - two concurrent runs, of which exactly one holds the `Lease` and the other exits 0 without acting;
+  - a kill at each step, after which the next run converges with no duplicate slot or publication;
+  - a lease held by a dead pod, which expires and is taken over.
+- **Slot invalidation:** force it with a small `max_slot_wal_keep_size` in the test. Show the step-by-step recovery and that no row is lost or duplicated in `_raw`.
+- **Subscription recreation:** drop and recreate the subscription, and show the source slot is dropped and recreated with no data loss.
+- **Projection rebuild:** destroy `analytics-cnpg` and rebuild it from the source. Measure the time and WAL at three source sizes.
+- **Sizing:** at 2, 5, 10 and 20 data-enabled apps per spoke under a representative write load, measure WAL generation, retained WAL per slot, WAL senders, replication slots and lag. Report the formula for `max_replication_slots`, `max_wal_senders` and the retained-WAL bound as functions of app count. That formula replaces ADR-118 §9's limit of 2.
+
+**E5: Hetzner storage isolation (review finding 5). Not runnable under this brief's local scope.** It needs a Hetzner Object Storage project. The architect asks the user for that authorisation separately. Prepare the test plan only: the cases are both directions of refusal, rotation, revocation and `kakt teardown box`'s deletion and final check, each with commands and expected results.
+
+**Gate G-E:** the five reports are delivered to the architect, who presents them to the review. Part D resumes only when ADR-118's status records approval.
+
 ## 8. The delivery contract (for the Waypoint team)
 
 These are the keys the platform delivers into Waypoint's namespace on a managed cluster. **Before finalising key names, confirm them against what Waypoint's code reads, and report any difference.**
@@ -322,12 +388,11 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
 
 1. **Now, in parallel:**
    - A-W2, A-W3, A-W4;
-   - D1, D2 (the spikes are reported and ruled);
-   - D8a (Loki multi-tenant), which needs only the hub, and is verified before anything else touches Loki.
+   - E0, then E1 (it decides §6); E2–E4 as the harness allows; the E5 plan (no cluster needed). Part D's build is on hold (§7).
 2. **G-A:** the Phase 1 gate (A-W2), the instances (A-W4), multi-architecture images confirmed.
 3. **A-W5 and A-W5b, then G-B** (§5).
 4. **C2–C4, then G-C** (§6).
-5. **D3–D12, then G-D:** ADR-118 §11 items 1–18 on the Mac mini, as a numbered RE checklist with commands and expected results. Items 1, 4, 11, 13, 16 and 18 are proven locally here and repeated on cloud later (§9).
+5. **G-E (§7.5), then, only after ADR-118 is approved, D1–D12 and G-D:** ADR-118 §11 items 1–18 on the Mac mini, as a numbered RE checklist with commands and expected results. Items 1, 4, 11, 13, 16 and 18 are proven locally here and repeated on cloud later (§9).
 6. **G-W: Waypoint end to end, after the Waypoint team applies §8.** On the CAPD `dev` cluster:
    - Waypoint signs in through Zitadel;
    - an Authorizer check goes through its OpenFGA;
@@ -346,3 +411,7 @@ These are the keys the platform delivers into Waypoint's namespace on a managed 
   - D7 passes. The OPA data merge uses `conflictPolicy: Error`.
   - D4: Lakekeeper's only OpenBao login is `userpass`. The architect ruled a bounded exception (ADR-118 §6, ADR-117 header); D4 and D5 carry it.
   - D8: Loki through Alloy, made multi-tenant (ADR-078 addendum 11, ADR-118 §8). D8 is now D8a and D8b; §8 gains the query-event credential.
+- **2026-12-07, architecture review of ADR-118 revision 4: not approved; no implementation authorised.**
+  - Part D is on hold. D1, D2 and D8a are withdrawn.
+  - §7.5 adds evidence work E0–E5 for the review's five findings (ADR-118 §12). E5 needs Hetzner and is plan-only here.
+  - Parts A, B and C are unaffected.

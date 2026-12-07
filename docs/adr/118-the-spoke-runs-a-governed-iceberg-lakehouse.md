@@ -1,7 +1,7 @@
 # ADR-118: A Governed Iceberg Lakehouse: Catalog on the Hub, Data on Each Spoke
 
 **Date:** 2026-11-30
-**Status:** Accepted (2026-12-04). Revision 4 accepted as design on 2026-12-07; it is not implemented.
+**Status:** Accepted (2026-12-04). Revision 4 accepted as design on 2026-12-07. **Revision 4 was not approved at the architecture review of 2026-12-07:** its components and patterns are retained, and approval waits on the five evidence findings in §12. No implementation of revision 4 is authorised until then.
 **Revision 4 (2026-12-07)** places the lakehouse in the platform's capability pattern (ADR-066, ADR-078, ADR-109, ADR-113):
 - the lakehouse is a selectable box capability, `capabilities.lakehouse`, off by default;
 - Lakekeeper, its OpenFGA and their database `lakekeeper-db` run on the hub, and exist only while the capability is enabled;
@@ -477,6 +477,33 @@ Acceptance is proven on a `kakt local` box, with the capability on the hub and a
     - disabling the mount stops Lakekeeper's access to storage credentials.
 
 No claim of production-scale performance is made without a measured test.
+
+### 12. Evidence required before approval (architecture review, 2026-12-07)
+
+The review retained the architecture: Iceberg with the REST catalog; Lakekeeper with OpenFGA; Trino with OPA; the hub catalog with spoke-local data planes; logical replication through a rebuildable projection; OLake for CDC; GitOps-managed static catalogs and per-application resources; the capability lifecycle and purge semantics; and separate lakehouse and backup buckets and keys.
+
+It requires evidence from the pinned versions' documentation, their upstream implementation and reproducible integration tests. A finding is not resolved by replacing a selected component, adding a platform component, or proposing a custom alternative, unless the evidence shows the selected design cannot meet the requirement. The evidence must show the architecture holds beyond §9's initial limit of two data-enabled applications per spoke.
+
+1. **The OPA bridge's identity.**
+   - Establish the exact Lakekeeper permissions the bridge needs, at 0.15.1, to check another principal's permissions.
+   - Show whether an identity that can only check permissions is possible, and whether it can be confined to the Warehouses of its own spoke (§6).
+   - If upstream documents `project_admin` for the bridge, either show that a narrower grant works, or state the grant §6 must carry and what it exposes.
+2. **Hub authorization at scale.**
+   - Measure authorization throughput, and P95 and P99 latency, under representative concurrent queries from several spokes.
+   - Record Lakekeeper's, OpenFGA's and `lakekeeper-db`'s resource use at each load.
+   - Validate the hub-outage behaviour in the Consequences.
+   - This replaces §11 item 16 as a precondition of approval, not only of acceptance.
+3. **Static catalogs at growing application counts.**
+   - Measure onboarding, configuration assembly, rolling restarts and active-query draining as the number of catalogs on a spoke grows.
+   - Static catalogs are retained. Dynamic catalog management is not introduced without compelling evidence.
+4. **The CDC lifecycle.**
+   - Validate the lease-locked slot job under crash, concurrent runs and slot invalidation; subscription recreation; and projection rebuild.
+   - Size logical replication (slots, WAL senders and retained WAL) against application growth, from measured figures.
+5. **Object-storage isolation on Hetzner.**
+   - Prove bucket-policy enforcement against Hetzner Object Storage before any tenant data is enabled there.
+   - Cover both directions: the lakehouse key is refused by every other bucket, and other keys are refused by the lakehouse bucket. Cover rotation, revocation and teardown as well.
+
+When the evidence is accepted, the findings' results amend §6, §9 and §11, and the status records the approval.
 
 ### Phasing
 
