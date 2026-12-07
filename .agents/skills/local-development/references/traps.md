@@ -17,6 +17,11 @@ Every entry below reflects a real failure observed while building and running `k
 - [Workarounds (`kind load`, local builds) for `amd64`-only OCI images on Apple Silicon](#workarounds-kind-load-local-builds-for-amd64-only-oci-images-on-apple-silicon)
 - [Docker VM resource contention disguised as Kubernetes or Argo CD bugs](#docker-vm-resource-contention-disguised-as-kubernetes-or-argo-cd-bugs)
 - [Stale Cilium `deleteQueue` after an unclean Docker Desktop restart](#stale-cilium-deletequeue-after-an-unclean-docker-desktop-restart)
+- [CoreDNS internal rewrite regex missing trailing-dot FQDNs (`*.localtest.me.` → `127.0.0.1`)](#coredns-internal-rewrite-regex-missing-trailing-dot-fqdns-localtestme--127001)
+- [Kyverno `platform-ops` exclusion, `agentgateway` cold-boot race, and Cilium Envoy `403` on `kube-sbt`](#kyverno-platform-ops-exclusion-agentgateway-cold-boot-race-and-cilium-envoy-403-on-kube-sbt)
+- [OpenBao `Certificate`s stuck in 1h backoff between `pki-signed` and `boundary04`](#openbao-certificates-stuck-in-1h-backoff-between-pki-signed-and-boundary04)
+- [Grafana keeping `client_id=some_id` after `grafana-oidc` syncs](#grafana-keeping-client_idsome_id-after-grafana-oidc-syncs)
+- [`kakt verify --accept` failing on `:443`, `workload-location=on-prem`, and 0 CAPI `Machine`s](#kakt-verify---accept-failing-on-443-workload-locationon-prem-and-0-capi-machines)
 
 ---
 
@@ -147,3 +152,61 @@ Every entry below reflects a real failure observed while building and running `k
 **Why it fails:** Orphaned pod sandboxes cannot run CNI teardown while Cilium agent is dead, overflowing Cilium's CNI deletion queue.
 
 **Instead:** Do not keep fighting half-dead sandboxes in a corrupted local cluster. Run `kakt local reset --name <name>` to remove only that instance cleanly and re-run `kakt local up` (all host-cached `kindest/node`, registry, and Gitea base images stay fast).
+
+---
+
+## CoreDNS internal rewrite regex missing trailing-dot FQDNs (`*.localtest.me.` → `127.0.0.1`)
+
+**Looks like:** In-cluster pods (`kube-sbt`, `agentgateway`, `grafana`) still dial `127.0.0.1:443` even though `ConfigMap/coredns` carries `rewrite stop name regex ^(.*)\.localtest\.me$ cilium-gateway-hub-gateway.platform-ops.svc.cluster.local answer auto`.
+
+**Why it fails:** CoreDNS normalizes incoming query names with a trailing dot (`id.localtest.me.`). A regex anchored with `$` without `\.?$` never matches, so CoreDNS falls through to public DNS (`1.1.1.1` → `127.0.0.1`). NodeLocal DNSCache (`cache 30`) also forwards external zones through CoreDNS and caches the stale `127.0.0.1` answer for 30s.
+
+**Instead:** Anchor the rewrite in `manifests/hub-core-services/dns/templated-fields.yaml` as `^(.*)\.<escaped hubDomain>\.?$`. Keep the leading `{{` un-trimmed (not `{{-`) so the line keeps its `8`-space indentation after `template ANY AAAA { ... }`.
+
+---
+
+## Kyverno `platform-ops` exclusion, `agentgateway` cold-boot race, and Cilium Envoy `403` on `kube-sbt`
+
+**Looks like:**
+1. `ConfigMap/public-tls-trust` and Kyverno pod mutation never apply in `platform-ops` (`kube-sbt`).
+2. `agentgateway` in `platform-edge` starts `CrashLoopBackOff` with `PolicyViolation: mutation is not applied` on `MutatingPolicy/inject-public-tls-trust`.
+3. `kube-sbt` resolves `id.localtest.me` to `10.96.9.40`, completes TLS, and fails `GET /management/v1/orgs/me -> 403: Access denied` with `server: envoy` (`Zitadel` logs zero requests).
+
+**Why it fails:**
+1. `platform-kyverno` excludes its own `platform-ops` namespace in both `webhooks.namespaceSelector` and `resourceFilters`, so neither `GeneratingPolicy` nor `MutatingPolicy` touches `platform-ops`.
+2. `agentgateway` in boundary `03` can create its initial Pod seconds before Kyverno finishes registering `kyverno-resource-mutating-webhook-cfg`. Kubernetes does not re-invoke admission webhooks when restarting a Pod container.
+3. Under Cilium Gateway API, routing internally to Service `cilium-gateway-hub-gateway` preserves `kube-sbt`'s pod identity across Cilium Envoy (`reserved:ingress` -> `zitadel:8080`), so Cilium Envoy rejects `kube-sbt`'s egress against `NetworkPolicy/kube-sbt` (`443`-only external HTTPS rule).
+
+**Instead:**
+- Seed `public-tls-trust` directly into `cert-manager`, `platform-ops`, and `platform-edge` in `EnsureMkcertCA`, mount `public-tls-trust` via Helm `templated-fields.yaml` in `kube-sbt` and `api-gateway` (gated on `global.tls.caTrustConfigMap`), and keep Kyverno `GeneratingPolicy`/`MutatingPolicy` for operator-managed `grafana` (matching container by name, `failurePolicy: Fail`).
+- Gate `CiliumNetworkPolicy/kube-sbt-internal-gateway` (`toEntities: [ingress, cluster, world]`, ports `443` and `8080`) on `global.dns.internalGatewayHost` in `manifests/hub-core-services/security/templates/public-tls-trust.yaml`.
+
+---
+
+## OpenBao `Certificate`s stuck in 1h backoff between `pki-signed` and `boundary04`
+
+**Looks like:** All 15 ExternalSecrets and 52/54 Applications succeed, while `platform-argocd-principal-certs` (`argocd-agent-*`) and `support-agent` (`support-agent-client`) stay `Degraded` with `CertificateRequest` `unknown role: infrastructure-services` and `lastFailureTime` ~2 minutes after `pki-signed`.
+
+**Why it fails:** `hub-operator` writes OpenBao PKI roles (`infrastructure-services`, `signing-keys`) during `OpenBaoAuthorizationReconciled` in `boundary04`, after `PhasePKISigned` has already run `clearFailedCertificateRequests`. Any `Certificate` requested before those roles exist fails and enters `cert-manager`'s 1-hour backoff.
+
+**Instead:** `orchestrator.go` runs `clearFailedCertificateRequests` again at the end of `PhaseBoundary04` after `deployBoundaryN(4)` completes (`DatabaseRolesProvisioned` / `OpenBaoAuthorizationReconciled`). On an already-running cluster, deleting the failed `CertificateRequest` + `Certificate` lets Argo CD recreate and `cert-manager` reissue in ~5 seconds.
+
+---
+
+## Grafana keeping `client_id=some_id` after `grafana-oidc` syncs
+
+**Looks like:** `/login/generic_oauth` redirects to `https://id.localtest.me/oauth/v2/authorize?client_id=some_id&...` even though `secret/grafana-oidc` holds the real `clientId`.
+
+**Why it fails:** `manifests/hub-core-services/grafana/grafana.yaml` injects `GF_AUTH_GENERIC_OAUTH_CLIENT_ID` with `optional: true`, so `platform-deployment` starts before `grafana-oidc` exists. Without `secret.reloader.stakater.com/reload: "grafana-oidc"` on `spec.deployment.metadata.annotations`, nothing restarts Grafana when ESO writes `grafana-oidc`.
+
+**Instead:** Keep `secret.reloader.stakater.com/reload: "grafana-oidc"` on `Grafana.spec.deployment.metadata.annotations` (`grafana.yaml`, shared across cloud and local).
+
+---
+
+## `kakt verify --accept` failing on `:443`, `workload-location=on-prem`, and 0 CAPI `Machine`s
+
+**Looks like:** All cluster convergence checks pass, then acceptance reports `nothing accepts TLS on :443`, `home-lab.env not found`, or `1 module(s) applied and established nothing` on `management-state-backup-coverage`.
+
+**Why it fails:** Unprivileged macOS processes get `EACCES` binding `127.0.0.1:80/443`, so `kakt local` forwards `:18080/:18443`; local kind nodes carry `workload-location=on-prem`; and a kind-only management cluster has `0` CAPI `Machine` objects until CAPD creates workload clusters.
+
+**Instead:** `verify_accept.go` passes `LOCAL_GATEWAY_{HTTPS_PORT,HTTP_PORT,CA}` to `35-public-api-endpoints.sh`, `046-home-host-disk-headroom.sh` checks only non-`kind://` `on-prem` nodes, and `111-management-state-backup-coverage.sh` emits `inapplicable` when zero CAPI `Machine`s exist. Use `kakt local trust` (`ca`, `ports [--remove]`) when interactive browser access over `https://*.localtest.me` is desired.

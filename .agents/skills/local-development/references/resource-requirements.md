@@ -28,9 +28,25 @@ These numbers are empirically measured from running the **`minimal`** profile on
 - **CPU:** `4675m` (`46%` of 10 cores) requests / `8100m` (`81%`) limits
 - **Memory:** `10,930 MiB` (`10.67 GiB`, `67%`) requests / `23,446 MiB` (`22.9 GiB`, `144%`) limits
 
+### Settled Pod Footprint (`kubectl top pods -A`, all 54 Applications healthy)
+With multi-arch CI images live (`kube-sbt`, `auth-proxy`, `grafana` running alongside CoreDNS, Cilium, CAPI, OpenBao, Zitadel, 5 CNPG clusters, and observability), total measured pod memory across all namespaces settled at **`8876.0 MiB` (`8.67 GiB`)**:
+- `kube-system`: **`3878.0 MiB`**
+- `platform-ops`: **`2032.0 MiB`**
+- `platform-observability`: **`1469.0 MiB`**
+- `platform-data`: **`564.0 MiB`**
+- `platform-identity`: **`260.0 MiB`**
+- `platform-capi`: **`200.0 MiB`**
+- `platform-local-infra`: **`184.0 MiB`**
+- `cert-manager`: **`173.0 MiB`**
+- `cnpg-system`: **`77.0 MiB`**
+- `platform-edge`: **`20.0 MiB`**
+- `local-path-storage`: **`19.0 MiB`**
+
+Total VM budget (`minimal` profile, solo on `15.84 GiB` / 10-CPU `aarch64` Docker Desktop VM) remains ~**`11.1 GiB`** including Docker container overhead (`kamarkat-local-default-control-plane` + Gitea + registry); Target host per Decision A1 is **32 GiB RAM / ~24 GiB Docker allocation** to preserve headroom for workload clusters (`CAPD`).
+
 ### Real CAPI Core Controller Overhead (`platform-capi`, `kubectl top pods`)
 Running real CAPI `v1.13.7` core + `kubeadm` bootstrap/control-plane controllers (Decision 1) adds:
-- **Steady-state (`152 MiB` total):**
+- **Steady-state (`152–200 MiB` total):**
   - `capi-controller-manager`: `13m` CPU, `45Mi`
   - `capi-kubeadm-bootstrap-controller-manager`: `5m` CPU, `39Mi`
   - `capi-kubeadm-control-plane-controller-manager`: `10m` CPU, `41Mi`

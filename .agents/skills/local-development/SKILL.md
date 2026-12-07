@@ -75,7 +75,9 @@ Follow this order before writing code or starting a cluster run:
 | Post-`boundary-02` phase / `hub-operator` secret inputs | Fix inputs/state + `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **No** — `bootstrap-mgmt` resumes from the last incomplete phase in `gitops/.state/` |
 | CNI config, `kind-config.yaml`, or corrupted Docker restart (`Cilium deleteQueue`) | `./bin/kakt local reset --name <name>` then `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **Yes** — full ~45–60m cold bringup |
 
-   - **Pre-flight Docker VM hygiene before blaming Kubernetes:** A full `local up` pull+boot uses ~5.5–7.5 GiB RAM inside kind plus QEMU for any `amd64`-only single-manifest images (`postgres-partman:18`, `hub-operator`). Check `docker stats --no-stream` and `docker system df` first; prune unused images/build cache and shut down competing kind clusters on a ~16 GiB Docker VM so leader-election leases (`kube-controller-manager`, `cnpg`) do not starve.
+   - **Host-side browser trust is explicit (`kakt local trust`):** Host CA installation (`mkcert -install`) and macOS loopback port forwarding (`80`/`443` → instance `18080`/`18443` via `pf` anchor `com.apple/kamarkat-local`) require interactive `sudo`/Keychain prompts. Keep `kakt local up` unprivileged and non-interactive; expose interactive host trust exclusively through `kakt local trust` (`ca`, `ports [--remove]`).
+- **In-cluster local domain & CA trust stay provider-driven (no env vars):** CoreDNS rewrite (`global.dns.internalGatewayHost`) and public CA trust (`global.tls.caTrustConfigMap`) live in box values (`provider: local` only, empty `""` on cloud) — never in local shell variables.
+- **Pre-flight Docker VM hygiene before blaming Kubernetes:** A full `local up` pull+boot uses ~5.5–8.7 GiB RAM inside kind plus QEMU for any remaining `amd64`-only images (`postgres-partman:18`, `hub-operator` on older pins). Check `docker stats --no-stream` and `docker system df` first; prune unused images/build cache and shut down competing kind clusters on a ~16 GiB Docker VM so leader-election leases (`kube-controller-manager`, `cnpg`) do not starve.
 
 ---
 
@@ -102,7 +104,10 @@ Even a small `local` fix sits inside a strict multi-consumer release contract. F
 | Building images locally or `kind load` on ARM64 | Consume published OCI digests; list `amd64`-only digests and fix multi-arch CI | Parity mode tests the real released artifacts |
 | Fixed dirty tag (`0.0.0-dev.<sha>-dirty`) across edits | Hash tracked diffs + untracked contents (`0.0.0-dev.<sha>.dirty.<8hex>`) | Immutable OCI digests + Argo CD revision caches never go stale |
 | Widening a platform `NetworkPolicy` for local plumbing | Test real connectivity; if blocked, report the policy — never weaken isolation | Security boundaries must enforce identically locally and in prod |
-| Touching `cloud` custody/OpenBao code in a giant local-WIP commit | Split shared fixes (`sign.go`) into their own commit with dual-path tests | RE and cloud reviewers must audit shared behaviour changes separately |
+| Touching `cloud` custody/OpenBao code in a giant local-WIP commit | Split shared fixes (`sign.go`, `orchestrator.go`, `grafana.yaml`, `audit-spoke-cluster-name.yaml`) into their own commit with dual-path checks | RE and cloud reviewers must audit shared behaviour changes separately |
+| Putting `mkcert -install` or `:443` `pfctl` inside `kakt local up` | Keep `kakt local up` unprivileged/non-interactive; use `kakt local trust` (`ca`, `ports`) | Interactive `sudo`/Keychain prompts block automated `up` and CI/e2e runs |
+| Rewriting CoreDNS regex without trailing-dot `\.?$` | Match `^(.*)\.<escaped hubDomain>\.?$` so normalized FQDNs (`id.localtest.me.`) match | CoreDNS normalizes queries with a trailing dot; un-dotted `$` leaks `127.0.0.1` to pods |
+| Relying solely on Kyverno `MutatingPolicy` for `platform-ops` or cold-boot `agentgateway` | Exclude `platform-ops` from Kyverno; mount `public-tls-trust` via Helm `templated-fields.yaml` (`kube-sbt`, `agentgateway`) + Kyverno for operator-managed `grafana` | Kyverno skips its own `platform-ops` namespace, and `agentgateway` in boundary 03 can create its Pod before `kyverno-resource-mutating-webhook-cfg` registers |
 
 ---
 
