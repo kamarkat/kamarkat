@@ -27,7 +27,6 @@ spec:
   dbRoleName: {{ include "universal-tenant.dbRoleName" $arg }}
   poolerName: {{ include "universal-tenant.dbPoolerName" $arg }}
   credentialsSecretName: {{ include "universal-tenant.dbCredentialsSecretName" $arg }}
-  poolerSecretName: {{ include "universal-tenant.dbPoolerSecretName" $arg }}
   passwordKey: {{ include "universal-tenant.dbPasswordKey" $arg }}
   {{- if and (hasKey . "pooler") (ne .pooler nil) (hasKey .pooler "maxConnections") }}
   pooler:

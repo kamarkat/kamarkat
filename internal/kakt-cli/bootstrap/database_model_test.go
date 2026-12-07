@@ -133,13 +133,15 @@ func TestChartRenderZeroOneTwoDatabasesAndRejectOldFields(t *testing.T) {
 		"dbRoleName":            "tenant_acme_shop_main_user",
 		"poolerName":            "acme-shop-main-pooler",
 		"credentialsSecretName": "tenant-shop-main-db-credentials",
-		"poolerSecretName":      "shop-main-pooler-app",
 		"passwordKey":           "main-db-password",
 	}
 	for k, want := range want1 {
 		if s1[k] != want {
 			t.Errorf("1-db AppDatabase spec.%s = %v; want %q", k, s1[k], want)
 		}
+	}
+	if _, hasPoolerSecret := s1["poolerSecretName"]; hasPoolerSecret {
+		t.Fatal("AppDatabase must not emit removed spec.poolerSecretName")
 	}
 	if _, hasPooler := s1["pooler"]; hasPooler {
 		t.Fatal("chart must not set default pooler.maxConnections (single default belongs in hub XRD)")
@@ -170,7 +172,6 @@ func TestChartRenderZeroOneTwoDatabasesAndRejectOldFields(t *testing.T) {
 		byKey["authz"]["dbRoleName"] != "tenant_acme_shop_authz_user" ||
 		byKey["authz"]["poolerName"] != "acme-shop-authz-pooler" ||
 		byKey["authz"]["credentialsSecretName"] != "tenant-shop-authz-db-credentials" ||
-		byKey["authz"]["poolerSecretName"] != "shop-authz-pooler-app" ||
 		byKey["authz"]["passwordKey"] != "authz-db-password" {
 		t.Fatalf("unexpected authz derived names: %v", byKey["authz"])
 	}
@@ -247,8 +248,8 @@ func TestXRDRulesAndSingleDefaultCapacity(t *testing.T) {
 		removedProps []string
 	}{
 		{"AINativeSaaS", filepath.Join(root, "manifests", "hub-core-services", "crossplane", "tenant-platform", "xrds", "ainativesaas-v1.yaml"), false, []string{"dbOwnerRoleName", "dbRoleName", "database", "pooler"}},
-		{"AppDatabase", filepath.Join(root, "manifests", "hub-core-services", "crossplane", "tenant-platform", "xrds", "appdatabase-v1.yaml"), true, []string{"dbOwnerRoleName"}},
-		{"TenantDatabase", filepath.Join(root, "manifests", "spoke", "spoke-catalog", "infra", "tenant-db", "xrd.yaml"), false, []string{"dbOwnerRoleName"}},
+		{"AppDatabase", filepath.Join(root, "manifests", "hub-core-services", "crossplane", "tenant-platform", "xrds", "appdatabase-v1.yaml"), true, []string{"dbOwnerRoleName", "poolerSecretName"}},
+		{"TenantDatabase", filepath.Join(root, "manifests", "spoke", "spoke-catalog", "infra", "tenant-db", "xrd.yaml"), false, []string{"dbOwnerRoleName", "poolerSecretName"}},
 	}
 
 	env, err := cel.NewEnv(cel.Variable("self", cel.DynType))
@@ -266,7 +267,6 @@ func TestXRDRulesAndSingleDefaultCapacity(t *testing.T) {
 		"dbRoleName":            "tenant_acme_shop_main_user",
 		"poolerName":            "acme-shop-main-pooler",
 		"credentialsSecretName": "tenant-shop-main-db-credentials",
-		"poolerSecretName":      "shop-main-pooler-app",
 		"passwordKey":           "main-db-password",
 		"pooler":                map[string]any{"maxConnections": int64(25)},
 	}
@@ -379,7 +379,7 @@ func TestXRDRulesAndSingleDefaultCapacity(t *testing.T) {
 				t.Errorf("%s property %s pattern %q failed to match %q", xf.name, k, pat, val)
 			}
 		}
-		for _, driftField := range []string{"databaseName", "dbRoleName", "poolerName", "credentialsSecretName", "poolerSecretName", "passwordKey", "scopeId"} {
+		for _, driftField := range []string{"databaseName", "dbRoleName", "poolerName", "credentialsSecretName", "passwordKey", "scopeId"} {
 			drifted := map[string]any{}
 			for k, v := range validDBSpec {
 				drifted[k] = v
@@ -452,7 +452,6 @@ func TestCompositionRenderDiffsForTwoDatabases(t *testing.T) {
 				"dbRoleName":            "tenant_acme_shop_" + key + "_user",
 				"poolerName":            "acme-shop-" + key + "-pooler",
 				"credentialsSecretName": "tenant-shop-" + key + "-db-credentials",
-				"poolerSecretName":      "shop-" + key + "-pooler-app",
 				"passwordKey":           key + "-db-password",
 				"pooler":                map[string]any{"maxConnections": maxConn},
 			},
@@ -535,10 +534,19 @@ func TestCompositionRenderDiffsForTwoDatabases(t *testing.T) {
 		connectGrant["revokePublicOnDb"] != true {
 		t.Fatalf("authz connect isolation grant mismatch: %v", connectGrant)
 	}
-	poolerSecret := authzObjs["pooler-app-secret"]["spec"].(map[string]any)["forProvider"].(map[string]any)["manifest"].(map[string]any)["spec"].(map[string]any)
-	if poolerSecret["target"].(map[string]any)["name"] != "shop-authz-pooler-app" ||
-		poolerSecret["data"].([]any)[0].(map[string]any)["remoteRef"].(map[string]any)["property"] != "authz-db-password" {
-		t.Fatalf("authz pooler secret mismatch: %v", poolerSecret)
+	if _, hasOldPoolerSecret := authzObjs["pooler-app-secret"]; hasOldPoolerSecret {
+		t.Fatal("TenantDatabase composition must not emit removed pooler-app-secret")
+	}
+	credSecret := authzObjs["db-credentials-restore"]["spec"].(map[string]any)["forProvider"].(map[string]any)["manifest"].(map[string]any)["spec"].(map[string]any)
+	credTpl := credSecret["target"].(map[string]any)["template"].(map[string]any)
+	credData := credTpl["data"].(map[string]any)
+	wantURL := "postgresql://tenant_acme_shop_authz_user:{{ .password | urlquery }}@acme-shop-authz-pooler.platform-data.svc.cluster.local:5432/acme-shop-authz-db?sslmode=require"
+	if credSecret["target"].(map[string]any)["name"] != "tenant-shop-authz-db-credentials" ||
+		credTpl["engineVersion"] != "v2" ||
+		credData["host"] != "shared-cnpg-rw.platform-data.svc.cluster.local" ||
+		credData["url"] != wantURL ||
+		credSecret["data"].([]any)[0].(map[string]any)["remoteRef"].(map[string]any)["property"] != "authz-db-password" {
+		t.Fatalf("authz merged credential secret mismatch: %v", credSecret)
 	}
 }
 

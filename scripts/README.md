@@ -23,7 +23,7 @@ waiting for ArgoCD to sync.
 | 0 | Preflight | Hub + spoke cluster reachability |
 | 1 | ArgoCD Applications | `{tenant}-xr`, `{tenant}-spoke`, `{tenant}-workloads` all Synced + Healthy |
 | 2 | Namespace | Exists on spoke, PSA `enforce=restricted` label present (ADR-021 Blocker 4) |
-| 3 | Data Layer | AINativeSaaS XR Ready+Synced, pooler-app Secret, AtlasMigration Ready, migrations ConfigMap |
+| 3 | Data Layer | AINativeSaaS XR Ready+Synced, tenant-*-db-credentials Secrets, AtlasMigration Ready, migrations ConfigMap |
 | 4 | Service Accounts | `bff-workload-sa`, `frontend-workload-sa`, `migration-sa` present (ADR-021 Blocker 6) |
 | 5 | Network Policy | `bff-strict-egress-contract`, `frontend-strict-egress-contract` CiliumNetworkPolicies present (ADR-021 Blocker 3) |
 | 6 | Migration Job | Custom migrations ConfigMap present, Job succeeded or cleaned up by TTL |
@@ -96,7 +96,7 @@ KUBECONFIG=~/.kamarkat/run/kubeconfig/hub.kubeconfig \
 | ArgoCD app OutOfSync | Kustomize remote base fetch failed | Check ArgoCD app events; verify `?ref=` is reachable |
 | Namespace PSA label missing | `universal-tenant` chart not re-rendered | Force sync `{tenant}-spoke` ArgoCD app |
 | AINativeSaaS XR not Ready | Crossplane composition error | `kubectl describe ainativesaas <tenant>` on hub |
-| AtlasMigration not Ready | Pooler secret not yet created | Wait for TenantDatabase XR to complete; check `{tenant}-pooler-app` secret |
+| AtlasMigration not Ready | Credential secret not yet created | Wait for TenantDatabase XR to complete; check `tenant-{tenant}-{key}-db-credentials` secret |
 | Rollout not found | Workload ApplicationSet not synced | Check `{tenant}-workloads` ArgoCD app; verify `workloads.gitPath` in values.yaml |
 | Kyverno ClusterPolicy missing | `spoke-infrastructure` app not synced | Check `<workload-cluster>-infrastructure` ArgoCD app |
 

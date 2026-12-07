@@ -169,11 +169,6 @@ tenant_{{ $t }}_{{ $a }}_{{ .key }}_user
 tenant-{{ include "universal-tenant.appId" .root }}-{{ .key }}-db-credentials
 {{- end -}}
 
-{{- define "universal-tenant.dbPoolerSecretName" -}}
-{{- include "universal-tenant.assertRoleBudget" . -}}
-{{ include "universal-tenant.appId" .root }}-{{ .key }}-pooler-app
-{{- end -}}
-
 {{- define "universal-tenant.dbPasswordKey" -}}
 {{ .key }}-db-password
 {{- end -}}

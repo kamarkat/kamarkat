@@ -404,7 +404,7 @@ check_secret() {
         capture_ns_events "$ns"
 
         # Deep traces for known producer chain of DB credentials.
-        if [[ "$name" == *"pooler-app" || "$name" == *"-db-credentials" ]]; then
+        if [[ "$name" == *"-db-credentials" ]]; then
             capture_trace "TenantDatabase list" kc_spoke get tenantdatabases.nutgraf.in -o yaml
             capture_trace "Pooler list (platform-data)" kc_spoke get poolers.postgresql.cnpg.io -n platform-data -o yaml
             capture_trace "Spoke infrastructure app describe" kc_hub describe application "${SPOKE_NAME}-infrastructure" -n "$ARGOCD_NS"
@@ -522,7 +522,6 @@ check_data_layer() {
     if [[ -n "${db_keys// /}" ]]; then
         local db_key
         for db_key in $db_keys; do
-            check_secret "$TENANT_NS" "${TENANT_ID}-${db_key}-pooler-app"
             check_secret "$TENANT_NS" "tenant-${TENANT_ID}-${db_key}-db-credentials"
         done
     else

@@ -55,6 +55,7 @@ spec:
                         creationPolicy: Owner
                         template:
                           type: Opaque
+                          engineVersion: v2
                           data:
                             username: ""  # Patched: spec.dbRoleName
                             password: "{{ .password }}"
@@ -62,6 +63,7 @@ spec:
                             host: "shared-cnpg-rw.platform-data.svc.cluster.local"
                             port: "5432"
                             sslmode: "require"
+                            url: ""       # Patched: urlquery DSN pointing at spec.poolerName
                       data:
                         - secretKey: password
                           remoteRef:
@@ -120,6 +122,16 @@ spec:
               - type: FromCompositeFieldPath
                 fromFieldPath: spec.passwordKey
                 toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.property
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.dbRoleName
+                    - fromFieldPath: spec.poolerName
+                    - fromFieldPath: spec.databaseName
+                  strategy: string
+                  string:
+                    fmt: "postgresql://%s:{{ .password | urlquery }}@%s.platform-data.svc.cluster.local:5432/%s?sslmode=require"
+                toFieldPath: spec.forProvider.manifest.spec.target.template.data.url
 
           # Resource 2: CNPG Database CR
           - name: database
@@ -167,117 +179,6 @@ spec:
               - type: ToCompositeFieldPath
                 fromFieldPath: status.atProvider.manifest.status.applied
                 toFieldPath: status.databaseReady
-
-          # Resource 3: Pooler App Secret (for Workloads connecting via PgBouncer)
-          - name: pooler-app-secret
-            base:
-              apiVersion: kubernetes.crossplane.io/v1alpha2
-              kind: Object
-              spec:
-                managementPolicies: ["*"]
-                providerConfigRef:
-                  name: default
-                forProvider:
-                  manifest:
-                    apiVersion: external-secrets.io/v1
-                    kind: ExternalSecret
-                    metadata:
-                      namespace: ""  # Patched: tenant-<scopeId>
-                    spec:
-                      refreshInterval: 1h
-                      secretStoreRef:
-                        name: tenant-secret-store
-                        kind: SecretStore
-                      target:
-                        name: ""  # Patched: spec.poolerSecretName (<appId>-<dbKey>-pooler-app)
-                        creationPolicy: Owner
-                        template:
-                          type: Opaque
-                          engineVersion: v2
-                          data:
-                            username: ""  # Patched: spec.dbRoleName
-                            password: "{{ .password }}"
-                            database: ""  # Patched: spec.databaseName
-                            host: ""      # Patched: <poolerName>.platform-data.svc.cluster.local
-                            port: "5432"
-                            sslmode: "require"
-                            url: ""       # Patched: urlquery DSN pointing at spec.poolerName
-                      data:
-                        - secretKey: password
-                          remoteRef:
-                            key: ""       # Patched: spokes/<cluster>/tenants/<app>
-                            property: ""  # Patched: spec.passwordKey (<dbKey>-db-password)
-            readinessChecks:
-              - type: MatchCondition
-                matchCondition:
-                  type: Ready
-                  status: "True"
-            patches:
-              - type: CombineFromComposite
-                combine:
-                  variables:
-                    - fromFieldPath: spec.scopeId
-                    - fromFieldPath: spec.dbKey
-                  strategy: string
-                  string:
-                    fmt: "%s-%s-pooler-app-secret"
-                toFieldPath: metadata.name
-              - type: CombineFromComposite
-                combine:
-                  variables:
-                    - fromFieldPath: spec.appId
-                    - fromFieldPath: spec.dbKey
-                  strategy: string
-                  string:
-                    fmt: "%s-%s-pooler-app-externalsecret"
-                toFieldPath: spec.forProvider.manifest.metadata.name
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.scopeId
-                toFieldPath: spec.forProvider.manifest.metadata.namespace
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "tenant-%s"
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.poolerSecretName
-                toFieldPath: spec.forProvider.manifest.spec.target.name
-              - type: CombineFromComposite
-                combine:
-                  variables:
-                    - fromFieldPath: spec.clusterName
-                    - fromFieldPath: spec.appId
-                  strategy: string
-                  string:
-                    fmt: "spokes/%s/tenants/%s"
-                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.key
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.passwordKey
-                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.property
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.databaseName
-                toFieldPath: spec.forProvider.manifest.spec.target.template.data.database
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.dbRoleName
-                toFieldPath: spec.forProvider.manifest.spec.target.template.data.username
-              - type: FromCompositeFieldPath
-                fromFieldPath: spec.poolerName
-                toFieldPath: spec.forProvider.manifest.spec.target.template.data.host
-                transforms:
-                  - type: string
-                    string:
-                      type: Format
-                      fmt: "%s.platform-data.svc.cluster.local"
-              - type: CombineFromComposite
-                combine:
-                  variables:
-                    - fromFieldPath: spec.dbRoleName
-                    - fromFieldPath: spec.poolerName
-                    - fromFieldPath: spec.databaseName
-                  strategy: string
-                  string:
-                    fmt: "postgresql://%s:{{ .password | urlquery }}@%s.platform-data.svc.cluster.local:5432/%s?sslmode=require"
-                toFieldPath: spec.forProvider.manifest.spec.target.template.data.url
 
           # Resource 4: provider-sql Role (per-database login role and owner)
           - name: db-user

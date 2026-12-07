@@ -44,7 +44,6 @@ spec:
                       dbRoleName: ""
                       poolerName: ""
                       credentialsSecretName: ""
-                      poolerSecretName: ""
                       passwordKey: ""
                       pooler:
                         maxConnections: 0  # Patched from spec.pooler.maxConnections
@@ -104,9 +103,6 @@ spec:
             - type: FromCompositeFieldPath
               fromFieldPath: spec.credentialsSecretName
               toFieldPath: spec.forProvider.manifest.spec.credentialsSecretName
-            - type: FromCompositeFieldPath
-              fromFieldPath: spec.poolerSecretName
-              toFieldPath: spec.forProvider.manifest.spec.poolerSecretName
             - type: FromCompositeFieldPath
               fromFieldPath: spec.passwordKey
               toFieldPath: spec.forProvider.manifest.spec.passwordKey

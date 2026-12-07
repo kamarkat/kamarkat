@@ -29,7 +29,6 @@ spec:
               - dbRoleName
               - poolerName
               - credentialsSecretName
-              - poolerSecretName
               - passwordKey
             x-kubernetes-validations:
               - rule: "self.tenantId.size() + self.appId.size() + self.dbKey.size() <= 49"
@@ -58,10 +57,6 @@ spec:
                 message: >-
                   credentialsSecretName is derived, not declared: it must equal
                   tenant-<appId>-<dbKey>-db-credentials.
-              - rule: "self.poolerSecretName == self.appId + '-' + self.dbKey + '-pooler-app'"
-                message: >-
-                  poolerSecretName is derived, not declared: it must equal
-                  <appId>-<dbKey>-pooler-app.
               - rule: "self.passwordKey == self.dbKey + '-db-password'"
                 message: >-
                   passwordKey is derived, not declared: it must equal
@@ -115,11 +110,6 @@ spec:
                 type: string
                 description: "Derived direct credential Secret: tenant-<appId>-<dbKey>-db-credentials."
                 pattern: '^tenant-[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-db-credentials$'
-                maxLength: 253
-              poolerSecretName:
-                type: string
-                description: "Derived pooler credential Secret: <appId>-<dbKey>-pooler-app."
-                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-[a-z0-9]([-a-z0-9]*[a-z0-9])?-pooler-app$'
                 maxLength: 253
               passwordKey:
                 type: string
