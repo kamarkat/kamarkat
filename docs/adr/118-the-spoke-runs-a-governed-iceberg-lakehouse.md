@@ -1,66 +1,59 @@
-# ADR-118: The Spoke Runs a Governed Iceberg Lakehouse
+# ADR-118: A Governed Iceberg Lakehouse: Catalog on the Hub, Data on Each Spoke
 
 **Date:** 2026-11-30
-**Status:** Accepted (2026-12-04). Revision 3 agrees with every requirement Waypoint ADR-070 (revision 8, Accepted 2026-12-04) places on it (ADR-070 *Impact*); a later change to ADR-070 that changes those requirements amends this ADR. Revision 3 was amended to match ADR-070 revision 6. The amendments add:
+**Status:** Accepted (2026-12-04). Revision 4 accepted as design on 2026-12-07; it is not implemented.
+**Revision 4 (2026-12-07)** places the lakehouse in the platform's capability pattern (ADR-066, ADR-078, ADR-109, ADR-113):
+- the lakehouse is a selectable box capability, `capabilities.lakehouse`, off by default;
+- Lakekeeper, its OpenFGA and their database `lakekeeper-db` run on the hub, and exist only while the capability is enabled;
+- Trino, OPA, OLake, `analytics-cnpg` and a lakehouse bucket run on each spoke;
+- hub-operator reconciles every per-application catalog resource; the §3 job exception is narrowed to OLake's logical slot;
+- a Project is one application; a Warehouse is one application on one spoke;
+- the lakehouse bucket and its key are separate from the spoke's backup bucket and key;
+- an application opts in from its own values, naming its source database by its `databases` key (ADR-120).
+
+Revision 3 agrees with every requirement Waypoint ADR-070 (revision 8, Accepted 2026-12-04) places on it (ADR-070 *Impact*); a later change to ADR-070 that changes those requirements amends this ADR. Revision 3 was amended to match ADR-070 revision 6. The amendments add:
 - the `tenants` root namespace;
 - two application principals, with no grant management on the root, and baseline grants only at platform-owned ancestors;
 - Lakekeeper Managed Access disabled for the application's hierarchy;
 - the executor operation policy;
 - durable Trino query-event records carrying the client trace token;
 - maintenance identity and snapshot-retention minimum.)
-**Amended by:** ADR-120 (2026-12-07): an application may declare several databases, so its data declaration names the source database by its `databases` key, and "the application's source database" throughout means that declared database. Every tenant database revokes `CONNECT` from `PUBLIC`, which the database-scope rule in §5 depends on.
-**Exception granted (2026-12-04):** §3 (the lakehouse reconciliation is a bounded exception to the preference for continuously reconciling controllers over jobs), withdrawn when a production-ready Lakekeeper controller exists
+**Amended by:** ADR-120 (2026-12-07): an application may declare several databases, so its lakehouse declaration names the source database by its `databases` key, and "the application's source database" throughout means that declared database. Every tenant database revokes `CONNECT` from `PUBLIC`, which the database-scope rule in §5 depends on.
+**Exception granted (2026-12-04), narrowed by revision 4:** §3 (OLake's logical slot on `analytics-cnpg` is reconciled by a lease-locked job on the spoke, a bounded exception to the preference for continuously reconciling controllers), withdrawn when CNPG or OLake declares that slot.
 **Amended:** 2026-12-04 on acceptance: §11 is proven on `kakt local`, because the persistent RE test box was deleted (2026-12-03); object-storage specifics are proven on the first cloud spoke before data is enabled there. Local development uses ADR-119's `capabilities.lakehouse`.
-**Relates to:** ADR-014 (platform-owned stateful infrastructure), ADR-039 (ownership model), ADR-043 (authority model), ADR-115 (cluster acceptance), ADR-117 (OpenBao); Waypoint ADR-070 (the business ontology defines governed data products)
+**Relates to:** ADR-014 (platform-owned stateful infrastructure), ADR-039 (ownership model), ADR-043 (authority model), ADR-066 (required machinery and selectable capabilities), ADR-078 (the observability capability), ADR-109 and ADR-113 (capabilities run on the hub), ADR-111 (hub succession), ADR-112 (each platform application owns its cluster), ADR-114 (destroying a box), ADR-115 (cluster acceptance), ADR-117 (OpenBao), ADR-120 (tenant databases); Waypoint ADR-070 (the business ontology defines governed data products)
 
 ## Architecture at a glance
 
 ```
- GIT: spoke-catalog (the only desired state) ───────────────────────────────────────────────────────
-   components (pinned) · one data declaration per data-enabled app · static Trino catalog + OPA map
-          │ ArgoCD, CNPG                                │ lakehouse reconciliation (§3, bounded exception)
-          │                                             │ Lease-locked · idempotent · never deletes
-          ▼                                             ▼ Project · Warehouse · _raw · tenants · grants · OLake slot
- SPOKE (private; nothing exposed through the gateway) ──────────────────────────────────────────────
+ BOX VALUES  capabilities.lakehouse.enabled  ─▶ hub services + lakekeeper-db, spoke data plane (off by default)
+ APP VALUES  capabilities.lakehouse (source database key) ─▶ per-application resources (refused while the box is off)
 
- ┌──────────────────────────────┐   CNPG Publication          ┌──────────────────────────────┐
- │ shared-cnpg  PG 18.6         │   approved tables+columns   │ analytics-cnpg  PG 18.6      │
- │  app source database         │   insert/update/delete only │  projection database         │
- │   operational tables         │   no TRUNCATE · reclaim:del │   reviewed columns only      │
- │   lineage · quality · events │ ──────────────────────────▶ │   written only by the        │
- │  wal_level=logical           │   CNPG Subscription         │   subscription; rebuildable  │
- │  slot WAL cap 10 GB          │   (its slot lives here)     │  OLake slot (owned by §3)    │
- └──────────────────────────────┘                             └──────────────┬───────────────┘
-        ✕ no credential or route from OLake                                   │ pgoutput CDC
-                                                                              ▼
- ┌─────────────────────────────────────────────────────────┐    ┌──────────────────────────────┐
- │ Lakekeeper 0.15.1 (Iceberg REST)  +  OpenFGA 1.14.x     │ ◀─ │ OLake Go 1.2.2 worker        │
- │  Project = one tenant app · Warehouse = one tenant app  │    │  `create` on _raw only       │
- │   _raw      raw tables          (OLake owns)            │    └──────────────────────────────┘
- │   tenants   curated namespaces  (app reconciler owns    │
- │             only what it creates)                       │
- │  Managed Access off beneath tenants (owners grant)      │
- │  admin credential: lakehouse reconciliation only        │
- └───────────────▲─────────────────────────────────────────┘
-                 │ Iceberg REST                                Hetzner Object Storage
- ┌───────────────┴─────────────────────────────────────────┐   spoke bucket · ONE shared key
- │ Trino 484                                               │   prefix per warehouse (a
- │  one static catalog per app · not a trusted engine      │   convention, not isolation)
- │  OPA: Lakekeeper bridge policies + platform policy      │ ──────────────▶ Parquet / metadata
- │       (no procedures/functions; executor ops limited)   │
- │  limits: ceilings · session values · resource groups    │
- │  OpenLineage listener ──▶ Alloy ──▶ Loki (observed)     │
- │  query events (id · user · trace token) ──▶ durable     │
- └───────────────▲─────────────────────────────────────────┘
-                 │ only data-enabled app backends:
-                 │ reconciler · transformation executor · impersonated oidc~<sub>
- ┌───────────────┴─────────────────────────────────────────┐
- │ Application backend (Waypoint, ADR-070)                 │   agents, users and generated apps
- └─────────────────────────────────────────────────────────┘   never reach Trino or Lakekeeper
-
- OpenBao ─ platform scope: Lakekeeper admin · Trino catalog · OPA bridge · replication · OLake
-         └ app scope: reconciler · executor                         (delivered by ESO)
- Maintenance jobs (own identity): optimize · expire_snapshots (≥ platform minimum) · orphans
+ HUB ───────────────────────────────────────────────────────────────────────────────────────────────
+ ┌──────────────────────────────────────────────┐      ┌──────────────────────────────────────────┐
+ │ Lakekeeper 0.15.1 (Iceberg REST) + OpenFGA    │ ◀─── │ hub-operator: lakehouse capability       │
+ │  Project   = one application                  │      │  Project · Warehouse · storage profile   │
+ │  Warehouse = one application on one spoke     │      │  _raw · tenants · principals · baseline  │
+ │  lakehouse.<hubDomain>, token required        │      │  grants · deactivate · purge             │
+ │  storage credentials kept in OpenBao          │      │  holds the capability until all purged   │
+ └──────────────┬───────────────────────────────┘      └──────────────────────────────────────────┘
+                │ lakekeeper-db (platform-data): databases lakekeeper + openfga, one restore point
+ ═══════════════╪═══ Iceberg REST and permission checks, through the hub gateway ═════════════════════
+                ▼
+ EACH SPOKE (private; nothing exposed through the spoke gateway) ───────────────────────────────────
+ ┌───────────────────────┐ Publication ┌────────────────────────┐  pgoutput ┌──────────────────────┐
+ │ shared-cnpg  PG 18.6  │ ──────────▶ │ analytics-cnpg PG 18.6 │ ────────▶ │ OLake Go 1.2.2       │
+ │  source database      │ Subscription│  projection database   │    CDC    │  create on _raw only │
+ │  (declared key)       │             │  OLake slot (§3 job)   │           └──────────┬───────────┘
+ └───────────────────────┘             └────────────────────────┘                      │
+ ┌──────────────────────────────────────────────┐                                      ▼
+ │ Trino 484 + OPA (bridge + platform policy)    │ ──────────────▶  the spoke's lakehouse bucket
+ │  catalogs: only the applications on this spoke│                  (own key; never the backup key)
+ └──────────────▲───────────────────────────────┘
+                │ only data-enabled application backends on this spoke
+ ┌──────────────┴───────────────────────────────┐   agents, users and generated applications
+ │ Application backend (Waypoint, ADR-070)       │   never reach Trino or Lakekeeper
+ └──────────────────────────────────────────────┘
 ```
 
 ## Context
@@ -74,11 +67,20 @@ What the platform has today:
   - CNPG is 1.30.1. Its `Publication` and `Subscription` resources reconcile publications (table and column lists, `WITH` parameters) and subscriptions.
   - Their reclaim policies are `retain` by default: deleting the resource leaves the PostgreSQL object in place.
   - CNPG declares no logical replication slot other than a subscription's own.
-- **A tenant** is one `AINativeSaaS` claim, reconciled from the hub. Waypoint is one tenant application. Its own tenants and projects are rows in its single database.
+- **A tenant application** is one `AINativeSaaS` claim, reconciled from the hub. Waypoint is one tenant application. Its own tenants and projects are rows in its database. An application is deployed to every spoke of its environment, so it can run on several spokes, each with its own source database.
+- **Selectable capabilities** (ADR-066):
+  - A box turns a capability on with `capabilities.<name>.enabled` in its management values. Observability, credits and billing are selected this way.
+  - A capability's shared service runs on the hub, and its state is a CNPG cluster of its own in `platform-data` (ADR-112).
+  - Observability keeps its data on every cluster and centralises only the query layer (ADR-078).
+  - An application consumes a capability by declaring it in its own values, and a declaration on a box without the capability fails to render (ADR-113 §6).
+  - hub-operator reconciles each capability's identities from the applications' declarations, in one controller (ADR-109 §4, ADR-113 §4).
+  - A capability resource marked to be retained on deletion is kept when ArgoCD removes its Application (the billing engine's volume, ADR-113 §6).
 - **Object storage:**
-  - Each spoke has one Hetzner Object Storage key and bucket. The key is stored in OpenBao at `spokes/<spoke>/platform` and delivered by ESO (ADR-117).
-  - Hetzner documents access keys and bucket policies, but no STS.
-- **Identity and observability:** Zitadel is the OIDC provider. VictoriaMetrics, kube-state-metrics, Loki and Grafana Alloy run on every spoke.
+  - Each spoke has one Hetzner Object Storage key. It is stored in OpenBao at `spokes/<spoke>/platform`, delivered by ESO (ADR-117), and is the archive credential of `shared-cnpg`'s backups.
+  - Hetzner documents access keys and bucket policies, but no STS. An access key is not scoped to one bucket by itself.
+  - `kakt teardown box` deletes and verifies the box's backup bucket and each cluster's log bucket, and no other (ADR-114).
+- **OpenBao runs on the hub** (ADR-117). Every spoke's secrets are held there, at the spoke's scope, and delivered to the spoke by ESO.
+- **Identity and observability:** Zitadel, on the hub, is the OIDC provider. VictoriaMetrics, kube-state-metrics, Loki and Grafana Alloy run on every spoke. Reloader runs on every spoke.
 - **Lakekeeper reconcilers:**
   - Lakekeeper's Terraform provider is marked preview and its Kubernetes operator work in progress.
   - Crossplane `provider-http` stores HTTP responses verbatim in status unless each value is masked.
@@ -91,64 +93,68 @@ The platform has no Iceberg catalog, SQL query engine or change-data-capture wor
 
 ## Decision
 
-**Each spoke runs one governed Apache Iceberg lakehouse, shared by the tenant applications it hosts. Every per-application lakehouse resource is fixed, platform-owned and declared in Git.**
+**A box may run one governed Apache Iceberg lakehouse, as a selectable capability. Its catalog and authorization run once on the hub; its data, ingestion and queries run on each spoke. Every per-application lakehouse resource is fixed, platform-owned and declared in Git.**
 
 The lakehouse is:
 
-- a Lakekeeper catalog;
-- a Trino query engine with Lakekeeper's OPA bridge policies;
-- OLake Go CDC workers reading a separate, rebuildable projection cluster.
+- a Lakekeeper catalog with its OpenFGA authorization store, on the hub;
+- on each spoke, a Trino query engine with Lakekeeper's OPA bridge policies, and OLake Go CDC workers reading a separate, rebuildable projection cluster.
 
-### 1. Components and pins
+### 1. Components, pins and placement
 
-| Component | Pin | Responsibility |
-|---|---|---|
-| Lakekeeper OSS | 0.15.1 | Iceberg REST Catalog; projects, warehouses, roles, permissions; audit log |
-| OpenFGA | Exact 1.14.x release, verified with Lakekeeper 0.15.1 (minimum 1.11) | Lakekeeper's authorization store |
-| Trino | 484 | SQL queries, transformations and Iceberg maintenance, through the Iceberg connector |
-| OPA, with the Lakekeeper OPA bridge policies | OPA verified with the bridge; policies from Lakekeeper 0.15.1's `authz/opa-bridge/policies` | Enforces Lakekeeper permissions on every Trino query |
-| OLake Go | 1.2.2 | PostgreSQL CDC into Iceberg, using `pgoutput` |
-| `analytics-cnpg` | CNPG 1.30.1, PostgreSQL 18.6, one instance | Rebuildable projection databases |
+| Component | Pin | Runs on | Responsibility |
+|---|---|---|---|
+| Lakekeeper OSS | 0.15.1 | Hub, `platform-lakehouse` | Iceberg REST Catalog; projects, warehouses, roles, permissions; audit log |
+| OpenFGA | Exact 1.14.x release, verified with Lakekeeper 0.15.1 (minimum 1.11) | Hub, `platform-lakehouse` | Lakekeeper's authorization store |
+| `lakekeeper-db` | CNPG 1.30.1, PostgreSQL 18.6 | Hub, `platform-data` | Lakekeeper's and OpenFGA's metadata, in two databases of one cluster |
+| Trino | 484 | Each spoke, `platform-lakehouse` | SQL queries, transformations and Iceberg maintenance, through the Iceberg connector |
+| OPA, with the Lakekeeper OPA bridge policies | OPA verified with the bridge; policies from Lakekeeper 0.15.1's `authz/opa-bridge/policies` | Each spoke, beside Trino | Enforces Lakekeeper permissions on every Trino query |
+| OLake Go | 1.2.2 | Each spoke | PostgreSQL CDC into Iceberg, using `pgoutput` |
+| `analytics-cnpg` | CNPG 1.30.1, PostgreSQL 18.6, one instance | Each spoke, `platform-data` | Rebuildable projection databases |
 
-- **Deployment:**
-  - Every component is deployed once per spoke through `spoke-catalog`, on worker nodes (ADR-014).
-  - There is no deployment per tenant.
-  - The bridge is a policy bundle that OPA loads. The new standalone services are OpenFGA, OPA and `analytics-cnpg`.
+- **The capability:**
+  - `capabilities.lakehouse.enabled` in the box's management values selects it. It is off by default.
+  - While it is enabled, the hub runs Lakekeeper, OpenFGA and `lakekeeper-db`, and every spoke runs Trino, OPA and `analytics-cnpg`, as ADR-078 runs the observability stores on every cluster.
+  - While it is off, none of them exists on a box that never enabled it. Turning it off is governed by §10.
+- **`lakekeeper-db`** is the capability's own cluster (ADR-112): its owner roles separate from its login roles, a pooler, its own backups, a metrics Service, a NetworkPolicy and a recovery runbook. Lakekeeper and OpenFGA share it so that the catalog and its permissions restore to the same point.
+- **Lakekeeper's secret store is OpenBao.** The storage credentials Lakekeeper holds for its warehouses are kept in OpenBao at Lakekeeper's own path, never in `lakekeeper-db` (§6).
 - **Not deployed:** Lakekeeper+, OLake's UI and control plane, Marquez, DataHub and OpenMetadata.
 - **Pinning:**
   - Each image is pinned by immutable digest and each chart by exact version.
   - OpenFGA runs with `OPENFGA_MAX_TUPLES_PER_WRITE` of at least 100.
   - OPA bridge policies are deployed with the Lakekeeper release they come from.
-- **Metadata:** Lakekeeper and OpenFGA each keep their metadata in their own `shared-cnpg` database, owned by its own role and covered by CNPG's backups.
 - **Network:**
-  - Lakekeeper, Trino, OPA, OpenFGA and `analytics-cnpg` are private to the spoke. Nothing is exposed through the spoke gateway.
-  - Only the backend workloads of data-enabled tenant applications can reach Trino and Lakekeeper.
-  - OLake workers reach only `analytics-cnpg`, Lakekeeper and object storage.
+  - Lakekeeper is reached at `lakehouse.<hubDomain>` through the hub gateway, which requires a token from the hub's Zitadel issued to one of the clients in §6. OpenFGA and `lakekeeper-db` are reachable only from Lakekeeper and the CNPG operator.
+  - On a spoke, Trino, OPA and `analytics-cnpg` are private. Nothing is exposed through the spoke gateway.
+  - Only the backend workloads of data-enabled tenant applications on the spoke can reach Trino.
+  - OLake workers reach only `analytics-cnpg`, the hub's Lakekeeper and the spoke's lakehouse bucket.
   - Generated applications reach none of them.
 
 ### 2. Fixed resources per data-enabled tenant application
 
-Enabling data for a tenant application is a reviewed change to `spoke-catalog`. It declares the application's **data declaration**:
+Enabling data for a tenant application is a reviewed change to the application's own values in the box's GitOps repository. It declares `capabilities.lakehouse`, naming the application's source database by its `databases` key (ADR-120). A declaration on a box without the capability fails to render.
 
-| Resource | Identity | Reconciled by |
-|---|---|---|
-| Lakekeeper Project | The application's stable tenant id | The lakehouse reconciliation (§3) |
-| Lakekeeper Warehouse and storage profile | One per application; its own prefix in the spoke bucket | §3 |
-| Root namespaces | `_raw` (OLake's) and `tenants` (the application's curated data) | §3 |
-| Lakekeeper principals and their baseline grants (§6) | The application's reconciler and transformation executor; its OLake principal | §3 |
-| Trino catalog | One static catalog per warehouse, named from the application's stable id | Trino's static catalog configuration, rendered by ArgoCD |
-| OPA mapping from catalog to warehouse | One entry per catalog | The bridge policy configuration, rendered by ArgoCD |
-| Publication, subscription, projection database (§5) | One each per application | CNPG |
-| OLake's logical slot on the projection (§5) | One per projection database | §3 |
-| OLake worker | One per projection database | ArgoCD |
+| Resource | Identity | Where | Reconciled by |
+|---|---|---|---|
+| Lakekeeper Project | One per application: `<tenantId>_<appId>` | Hub | hub-operator |
+| Lakekeeper Warehouse and storage profile | One per application per spoke: `<tenantId>_<appId>_<spoke>`; prefix `<tenantId>/<appId>/` in that spoke's lakehouse bucket | Hub | hub-operator |
+| Root namespaces | `_raw` (OLake's) and `tenants` (the application's curated data), in each Warehouse | Hub | hub-operator |
+| Lakekeeper principals and their baseline grants (§6) | The application's reconciler and transformation executor; its OLake principal on each spoke | Hub | hub-operator |
+| Trino catalog | One static catalog per application on the spoke, named `<tenantId>_<appId>`, pointing at that spoke's Warehouse | Spoke | The spoke's GitOps (ArgoCD) |
+| OPA mapping from catalog to Warehouse | One entry per catalog | Spoke | The spoke's GitOps (ArgoCD) |
+| Projection database | `<tenantId>-<appId>-<key>-projection` on `analytics-cnpg` | Spoke | CNPG |
+| Publication and subscription (§5) | One each per application per spoke | Spoke | CNPG |
+| Replication roles (§5) | `tenant_<tenantId>_<appId>_<key>_sub` on `shared-cnpg`; `tenant_<tenantId>_<appId>_<key>_cdc` on `analytics-cnpg` | Spoke | The `TenantDatabase` composition (ADR-120), provider-sql |
+| OLake's logical slot on the projection (§5) | One per projection database | Spoke | The slot job (§3) |
+| OLake worker | One per projection database | Spoke | The spoke's GitOps (ArgoCD) |
 
+- **Names are derived once,** from the stable tenant, application, database-key and spoke identifiers, never from display names. None of those identifiers contains `_`, so `_` delimits them without ambiguity (ADR-090). The replication roles' suffixes are shorter than `_user`, so ADR-120's length budget is unchanged.
+- **Single ownership:** hub-operator reconciles only what is on the hub. It never writes a spoke's Trino catalog, OPA mapping, publication, subscription, slot or worker.
+- **A spoke's catalog set** holds only the applications deployed on that spoke. Each application's catalog and mapping are rendered on the spoke as their own objects. ESO assembles them into Trino's and OPA's configuration, and Reloader restarts both when it changes. Both already run on every spoke. If ESO cannot assemble them at its pinned version, this decision returns for revision; no other assembler is added.
 - **No runtime provisioning:** applications request no lakehouse resource at runtime. There are no per-project claims, no dynamic Trino catalogs and no per-project OPA mappings.
-- **The cost:** enabling another application requires a rolling Trino restart. That is accepted, because it is rare.
+- **The cost:** enabling another application on a spoke requires a rolling Trino restart there. That is accepted, because it is rare.
 - **How Trino gets secrets:** catalog secrets reach Trino as ESO-delivered environment variables, which the catalog configuration references by name. Secret values never appear in SQL, query history or rendered configuration.
-- **Naming:**
-  - Catalog and warehouse names come from stable identifiers, never display names.
-  - A name collision fails validation of the `spoke-catalog` change.
-- **Inside a warehouse:**
+- **Inside a Warehouse:**
   - The application organises its curated data as nested Iceberg namespaces under `tenants`, using Trino's nested-namespace support.
   - Waypoint's layout is tenant, project, domain, layer (ADR-070).
   - The platform creates only `_raw` and `tenants`.
@@ -156,35 +162,36 @@ Enabling data for a tenant application is a reviewed change to `spoke-catalog`. 
   - Format version 2; Parquet data files; hidden partitioning.
   - Format version 3 is not adopted until both Trino and OLake are verified with it.
 
-### 3. The lakehouse reconciliation: a bounded exception
+### 3. Reconciliation: hub-operator for the catalog, a bounded job for the slot
 
-- **Why an exception is needed:**
-  - No production-ready controller exists for Lakekeeper resources. CNPG does not declare OLake's slot.
-  - These resources are reconciled by a platform job, the **lakehouse reconciliation**.
-  - It is not an established, continuously reconciling controller, and this ADR does not claim it complies with the preference for one. It is an explicit exception, limited to the resources in this section, and it is withdrawn when a production-ready Lakekeeper controller exists.
-- **One desired state, one implementation:**
-  - The desired state is the data declarations in `spoke-catalog`.
-  - One idempotent implementation runs both as an ArgoCD sync hook and as a scheduled run.
-  - Each run reads current state, computes the difference, and applies only that.
-- **What it reconciles:**
-  - the Project, Warehouse and storage profile;
-  - the `_raw` namespace;
-  - the principals' grants and the warehouse status;
-  - OLake's logical slot on `analytics-cnpg`.
-- **Concurrency:** every run first acquires one Kubernetes `Lease` per spoke. A run that cannot acquire it exits without changes, so the sync hook and the scheduled run never mutate together.
-- **Failure handling:**
-  - Retries use the Job's exponential backoff, within a fixed limit.
-  - A failed sync-hook run fails the ArgoCD sync.
-  - Run failures, and drift found by any run, are alerted through kube-state-metrics and VictoriaMetrics.
-- **Drift:** the scheduled run repairs drift in what it declares, and reports each repair. Objects it did not declare are reported, never changed.
-- **It never deletes data or its containers:**
-  - It creates, updates and deactivates. It never deletes a Project, Warehouse, storage prefix or table.
-  - Deletion happens only under an explicit purge declaration (§10).
-- **Secret redaction:**
-  - Credentials are read from mounted files, never from arguments or the environment of a logged process.
-  - It logs object identities and the differences it applies, never request or response bodies.
-  - Nothing it writes to Job output, Kubernetes status or ArgoCD operation output contains a credential.
-- **Credential:** it holds the only Lakekeeper administration credential (OpenBao, platform scope) and the `analytics-cnpg` credential for slot management.
+**The catalog: hub-operator**
+
+- hub-operator reconciles the lakehouse capability beside the Credit Authority and the billing engine (ADR-109 §4, ADR-113 §4). Unlike them, the lakehouse admits every application that declares it, not one owner.
+- **What it reconciles,** from the applications' declarations and the spokes they are deployed to:
+  - each Project, Warehouse and storage profile, and each Warehouse's status;
+  - the `_raw` and `tenants` namespaces, and Managed Access disabled on each Warehouse and beneath `tenants` (§6);
+  - the principals' baseline grants (§6);
+  - the Zitadel clients of §6, published to OpenBao at their scopes;
+  - deactivation and purge (§10).
+- **Continuously:** it reconciles on every change to a declaration and on a period. Drift in what it declares is repaired and reported as a condition on the application. Objects it did not declare are reported, never changed.
+- **It never deletes data or its containers** except under an explicit purge declaration (§10).
+- **Credential:** it holds the only Lakekeeper administration credential, at the hub's scope in OpenBao. That credential never leaves the hub.
+- **Failure:** a reconcile that fails sets the application's condition and is alerted through the hub's VictoriaMetrics.
+
+**OLake's slot: a bounded exception**
+
+- No controller declares OLake's logical slot: CNPG declares only a subscription's own slot. A job on the spoke reconciles it. It is not a continuously reconciling controller, and this ADR does not claim it complies with the preference for one. It is withdrawn when CNPG or OLake declares the slot.
+- **One implementation** runs both as an ArgoCD sync hook and as a scheduled run. Each run reads current state, computes the difference, and applies only that.
+- **What it reconciles:** OLake's logical slot and the projection's publication for OLake on `analytics-cnpg`, their removal after the worker has stopped, and the recovery of an invalidated slot (§5).
+- **Concurrency:** every run first acquires one Kubernetes `Lease` per spoke. A run that cannot acquire it exits without changes.
+- **Failure handling:** retries use the Job's exponential backoff, within a fixed limit. A failed sync-hook run fails the ArgoCD sync. Run failures and drift are alerted through kube-state-metrics and VictoriaMetrics.
+- **Credential:** it holds only the `analytics-cnpg` credential for slot management.
+
+**Secret redaction, for both**
+
+- Credentials are read from mounted files or from OpenBao, never from arguments or the environment of a logged process.
+- They log object identities and the differences they apply, never request or response bodies.
+- Nothing they write to logs, Job output, Kubernetes status, conditions or ArgoCD operation output contains a credential.
 
 ### 4. Ownership of tables
 
@@ -226,7 +233,7 @@ No two reconcilers own the same table.
 | OLake credential | `analytics-cnpg` | `LOGIN`, `REPLICATION`; `CONNECT` on its projection database; `SELECT` on the projection tables | `pg_hba`: allowed only for its projection database, from its OLake worker; rejected for every other database |
 
 - **Who holds each credential:**
-  - The source subscription credential is generated into OpenBao at the platform scope and delivered only to `analytics-cnpg`.
+  - The source subscription credential is generated into OpenBao at the spoke's platform scope and delivered only to that spoke's `analytics-cnpg`.
   - The OLake credential is delivered only to its worker.
   - No agent, application user or application workload receives either. OLake never receives the source credential, and has no network route to `shared-cnpg`.
 - **Residual risk:**
@@ -236,12 +243,12 @@ No two reconcilers own the same table.
 
 **OLake's slot**
 
-- **Owner:** the lakehouse reconciliation (§3) creates OLake's logical slot (`pgoutput`) on the projection database, and the projection's publication for OLake, before the worker is declared ready.
+- **Owner:** the slot job (§3) creates OLake's logical slot (`pgoutput`) on the projection database, and the projection's publication for OLake, before the worker is declared ready.
 - **Start-up check:** the worker's start-up checks that both exist and refuses to start otherwise. It checks only; it never creates either.
-- **Removal:** after the worker has stopped, the reconciliation drops the slot (§10).
+- **Removal:** after the worker has stopped, the slot job drops the slot (§10).
 - **Invalidation:**
-  - A slot invalidated by `max_slot_wal_keep_size` is detected by the reconciliation.
-  - The reconciliation stops the worker, recreates the slot and clears OLake's state. OLake then runs a new full load into its raw tables.
+  - A slot invalidated by `max_slot_wal_keep_size` is detected by the slot job.
+  - The slot job stops the worker, recreates the slot and clears OLake's state. OLake then runs a new full load into its raw tables.
 - **Failover:**
   - `analytics-cnpg` runs one instance, because the projection is rebuildable.
   - Losing it means rebuilding: recreate the database, let the subscription resynchronise, recreate OLake's slot, and reload.
@@ -272,12 +279,13 @@ No two reconcilers own the same table.
   - **Baseline grants sit only on platform-owned objects:** the Project, the Warehouse, `_raw` and the `tenants` root. The application's reconciler owns nothing there and holds no `manage_grants` there, so Lakekeeper itself keeps them in place. Grants the reconciler makes on objects it owns, including the executor's write and staging grants, are the application's responsibility (ADR-070 §9).
   - The maintenance identity's grants are made at the Warehouse.
   - **Ownership confers data access.** The reconciler owns the namespaces, tables and views it creates beneath `tenants`, and therefore holds every right on them, including reading and modifying their data. ADR-070 §9 accepts this; it never extends to `_raw`.
-  - **Managed Access is disabled** on each data-enabled application's Warehouse and on every namespace beneath `tenants`, because the application's grant reconciliation relies on owners managing grants. The lakehouse reconciliation (§3) declares and checks this setting.
+  - **Managed Access is disabled** on each data-enabled application's Warehouse and on every namespace beneath `tenants`, because the application's grant reconciliation relies on owners managing grants. hub-operator (§3) declares and checks this setting.
 - **Enforcement:**
   - Lakekeeper permissions are the authority. The bridge enforces them on every Trino query.
   - Iceberg provides no row-level or column-level control. Rows are separated by curated namespaces (ADR-070), and sensitive data by separate products.
 - **Technical credentials:**
-  - Trino's catalog credential and the bridge's credential are separate Zitadel clients, stored in OpenBao and delivered by ESO.
+  - Each spoke has its own Zitadel clients for Trino's catalog access, the OPA bridge, maintenance and each application's OLake worker. hub-operator provisions them while the capability is enabled and publishes them at the spoke's OpenBao scope; ESO delivers them. A spoke's clients reach only that spoke's Warehouses.
+  - Trino's catalog credential and the bridge's credential are separate clients.
   - The bridge's credential is held only by OPA.
   - Neither is a trusted engine.
 - **View security:**
@@ -293,6 +301,13 @@ No two reconcilers own the same table.
     - reads.
   - It refuses the executor schema, property, partitioning and namespace changes, renames and views.
   - Only the executor may write curated tables.
+
+- **The lakehouse bucket and its key:**
+  - Each spoke has its own lakehouse bucket, `<spoke>-lakehouse`, and its own Hetzner access key for it. Neither is the spoke's backup bucket or backup key.
+  - The key's system of record is OpenBao at `spokes/<spoke>/lakehouse`. ESO delivers it to that spoke's Trino and OLake. hub-operator gives it to Lakekeeper as the storage credential of that spoke's Warehouses, and Lakekeeper keeps that copy in OpenBao at its own path. The key is therefore held on the hub as well as on its spoke, and Lakekeeper's API never returns it.
+  - **Scope:** a Hetzner key is not limited to one bucket by itself. Every other bucket of the box carries a bucket policy that refuses the lakehouse key. Until that refusal is proven on a cloud spoke, the key is treated as able to reach every bucket in the project, and data is not enabled on a cloud spoke.
+  - **Rotation:** a new key is written to the system of record; ESO delivers it to the spoke; hub-operator updates each of the spoke's Warehouses; the old key is revoked once all three report the new one.
+  - **Revocation:** revoking a spoke's key stops Lakekeeper, Trino and OLake for that spoke only.
 
 ### 7. Query limits
 
@@ -351,42 +366,55 @@ Capacity is planned per data-enabled application, not per project inside an appl
 
 ### 10. Lifecycle
 
-Removing a source is two `spoke-catalog` changes:
+**Retiring a source** is two changes to the application's values, applied on each spoke it runs on:
 
 1. **Retiring the source:**
    - the OLake worker is removed;
-   - after it has stopped, the reconciliation drops OLake's slot and publication on `analytics-cnpg`;
+   - after it has stopped, the slot job drops OLake's slot and publication on `analytics-cnpg`;
    - the `Subscription` is removed and, with reclaim policy `delete`, drops its subscription and its slot on `shared-cnpg`;
    - the `Publication` is removed and, with reclaim policy `delete`, drops the publication;
    - the replication roles are removed.
    - Alerts confirm that no slot retains WAL.
 2. **Removing the declaration** after the first change has completed.
 
-Other lifecycle rules:
+**Deactivating an application's data capability:**
+- hub-operator sets each of its Warehouses inactive and keeps them protected.
+- It keeps the Project, the Warehouses and their storage prefixes.
+- It revokes the reconciler's and the executor's grants.
+- The spoke's Trino catalog and OPA mapping are removed after Trino has drained active queries.
+- A deactivated declaration stays in the application's values, so the absence of a catalog or mapping is never read as a request to delete Lakekeeper resources.
 
-- **Deactivating an application's data capability:**
-  - The reconciliation sets the warehouse inactive and keeps it protected.
-  - It keeps the Project, Warehouse and storage prefix.
-  - It revokes the reconciler's and the executor's grants.
-  - The Trino catalog and OPA mapping are removed after Trino has drained active queries.
-  - A deactivated declaration stays in `spoke-catalog`, so the reconciliation never reads the removed catalog or mapping as a request to delete Lakekeeper resources.
-- **Purging:**
-  - A separate `spoke-catalog` change declares the purge of a deactivated warehouse.
-  - Only then are its tables, warehouse, storage prefix and Project deleted, in that order.
-  - Purge is the only path to deletion.
+**Purging:**
+- A separate change to the application's values declares the purge of its deactivated Warehouses. A purge declaration renders while the box's capability is off, so a box can be emptied after it is turned off.
+- hub-operator deletes each Warehouse's tables, then the Warehouse, then its storage prefix, and deletes the Project only when no Warehouse of the application remains.
+- Purge is the only path to deletion.
 - **Dropped tables** follow Lakekeeper's soft deletion and are purged only after its window.
+
+**A spoke leaving an application's environment** deactivates that spoke's Warehouse. Its purge is declared before the spoke's lakehouse bucket is deleted. Destroying a whole box deletes every lakehouse bucket with the box's other buckets, and `kakt teardown box` verifies them (ADR-114).
+
+**Turning the capability off:**
+- The capability's hub resources (Lakekeeper, OpenFGA, `lakekeeper-db` and their credentials) are retained when ArgoCD removes their Application. GitOps never deletes them.
+- hub-operator records the capability's state in an object it owns:
+  - **Enabled** while the box selects it;
+  - **Retained** while the box no longer selects it and any Project or Warehouse remains. It lists each one, keeps Lakekeeper running to carry out purges, and creates nothing new;
+  - **Disabled** once nothing remains. Only then does hub-operator delete Lakekeeper, OpenFGA and `lakekeeper-db`, in that order.
+- **The invariant:** the capability cannot reach Disabled while any catalog resource it owns remains unpurged. A template check is not relied on for this; hub-operator enforces it.
+- Turning it on again from Retained re-adopts the retained resources.
+- On spokes, Trino, OPA and `analytics-cnpg` are removed by GitOps when the capability is off. Every application's source must already be retired: an application declaring the capability fails to render while the box is off.
+
+**Recovery points:**
+- `lakekeeper-db` restores Lakekeeper's and OpenFGA's metadata to one point.
+- The catalog's recovery point and each spoke's object data are separate. After a catalog restore, data files committed after its recovery point are unreferenced. Orphan-file removal (§8) is suspended for every Warehouse from the restore until hub-operator has compared the restored catalog with its storage prefixes, so that a restore never deletes those files.
 
 ### 11. Acceptance
 
-Acceptance is proven on a `kakt local` cluster at the pinned versions, against an S3-compatible object store. Before data is enabled on the first cloud spoke, items 1, 4, 11 and 13 are proven again there against Hetzner Object Storage, together with the storage profile and its credential handling:
+Acceptance is proven on a `kakt local` box, with the capability on the hub and at least one managed spoke, at the pinned versions, against an S3-compatible object store. Before data is enabled on the first cloud spoke, items 1, 4, 11, 13, 16 and 18 are proven again there against Hetzner Object Storage, together with the storage profile and its credential handling:
 
 1. A static catalog and its OPA mapping are created, survive a Trino restart, and are removed with active queries drained. Nested namespaces work through Lakekeeper.
-2. **The lakehouse reconciliation:**
-   - re-running it changes nothing;
-   - a concurrent run waits on the `Lease` and changes nothing;
-   - injected drift is repaired and reported;
-   - deactivation keeps the Project, Warehouse and prefix;
-   - no credential appears in its logs, Job output, status or ArgoCD output.
+2. **Reconciliation:**
+   - hub-operator: a repeated reconcile changes nothing; injected drift in a Project, Warehouse, namespace or baseline grant is repaired and reported; deactivation keeps the Project, Warehouses and prefixes;
+   - the slot job: re-running it changes nothing; a concurrent run cannot acquire the `Lease` and changes nothing;
+   - no credential appears in either's logs, Job output, status, conditions or ArgoCD output.
 3. **Connection scope:**
    - neither replication identity can connect to a database other than its own;
    - the subscription's initial synchronisation succeeds with only `SELECT` on the published tables;
@@ -414,7 +442,12 @@ Acceptance is proven on a `kakt local` cluster at the pinned versions, against a
     - an OLake worker restarts and resumes;
     - a lost `analytics-cnpg` is rebuilt from the source, and lineage, quality and event records are intact afterwards.
 12. Lineage and quality records reach `_raw.*` and can be queried by the transformation executor. Observed lineage reaches Loki. Query-event records carrying a client trace token survive a Trino coordinator restart, and are retained beyond the resolution window.
-13. Lakekeeper's and OpenFGA's databases restore from CNPG backup. Lakekeeper's API responses do not echo storage credentials.
+13. `lakekeeper-db` restores both databases to one point from CNPG backup, and permissions match the catalog afterwards. Orphan-file removal stays suspended after the restore until the comparison of §10 completes. Lakekeeper's API responses do not echo storage credentials, and `lakekeeper-db` holds none.
+14. **The capability:** with it off, no lakehouse resource exists on the hub or a spoke, and an application declaring it fails to render. Turning it off with a Warehouse remaining leaves Lakekeeper, OpenFGA and `lakekeeper-db` running, reports Retained with the Warehouse named, and creates nothing new; after the purge, they are deleted and the state is Disabled.
+15. **Per-spoke catalogs:** two spokes hosting one application have two Warehouses with separate storage profiles and buckets. Each spoke's Trino lists only its own applications' catalogs, and its clients are refused another spoke's Warehouse.
+16. **Authorization latency:** the time a Trino query spends on permission checks against the hub is measured under representative query and concurrency load, and recorded. No latency or performance claim is made before it.
+17. **Hub outage:** with the hub unreachable, lakehouse queries and ingestion fail closed on the spokes while applications keep serving. After recovery within the WAL limit, OLake resumes without a reload; beyond it, the slot recovers as §5 describes.
+18. **The lakehouse key:** the backup bucket refuses the lakehouse key, and the lakehouse bucket is deleted and verified by `kakt teardown box`.
 
 No claim of production-scale performance is made without a measured test.
 
@@ -432,62 +465,76 @@ No claim of production-scale performance is made without a measured test.
 
 | Resource Class | System of Record | Lifecycle Owner | Reconciler | Consumer | Phase |
 |---|---|---|---|---|---|
-| Lakekeeper, OpenFGA, Trino, OPA, bridge policies, `analytics-cnpg` | `spoke-catalog` in Git | Platform | ArgoCD, CNPG | Data-enabled applications | Day-1+ |
-| Lakekeeper and OpenFGA metadata databases | `shared-cnpg` | Platform | CNPG | Lakekeeper, OpenFGA | Day-1+ |
-| Data declarations | `spoke-catalog` in Git | Platform | — | The lakehouse reconciliation, ArgoCD, CNPG | Day-1+ |
-| Project, Warehouse, storage profile, `_raw`, principals' grants, warehouse status | Lakekeeper | Platform | Lakekeeper reconciliation (bounded exception, §3) | The application, OLake | Day-1+ |
-| OLake's slot and publication on the projection | `analytics-cnpg` | Platform | Lakekeeper reconciliation (§3) | OLake | Day-1+ |
-| Trino catalog and OPA mapping per application | `spoke-catalog` in Git | Platform | ArgoCD | Trino, OPA | Day-1+ |
+| Lakehouse capability selection | The box's management values in Git | Box owner | ArgoCD (environment-manager) | hub-operator, ArgoCD | Day-1+ |
+| Application opt-in and source database key | The application's values in Git | The application | ArgoCD (universal-tenant), validated against the box's capability | hub-operator, the spoke's GitOps | Day-1+ |
+| Lakekeeper, OpenFGA | Hub GitOps (`hub-core-services`) | Platform | ArgoCD; deletion by hub-operator at Disabled (§10) | Spokes' Trino, OPA, OLake | Day-1+ |
+| `lakekeeper-db` | Hub GitOps (boundary 02, gated by the capability) | Platform | CNPG; deletion by hub-operator at Disabled (§10) | Lakekeeper, OpenFGA | Day-1+ |
+| Capability state (Enabled, Retained, Disabled) | An object hub-operator owns | Platform | hub-operator | Operators, `kakt verify` | Day-1+ |
+| Project, Warehouses, storage profiles, `_raw`, `tenants`, baseline grants, Managed Access, warehouse status | Lakekeeper (`lakekeeper-db`) | Platform | hub-operator | The application, OLake, Trino | Day-1+ |
+| Trino, OPA, bridge policies, `analytics-cnpg` per spoke | `spoke-catalog` in Git, gated by the capability | Platform | ArgoCD, CNPG | Data-enabled applications on the spoke | Day-1+ |
+| Trino catalog and OPA mapping per application | The spoke's GitOps, from the application's values | Platform | ArgoCD; assembled by ESO, restarted by Reloader | Trino, OPA | Day-1+ |
+| OLake's slot and publication on the projection | `analytics-cnpg` | Platform | The slot job (bounded exception, §3) | OLake | Day-1+ |
 | Logical replication settings, slot and WAL limits, `pg_hba` rules | CNPG cluster specifications in Git | Platform | CNPG | Publications, subscriptions, OLake | Day-1+ |
-| Source publication and projection subscription | `spoke-catalog` in Git | Platform | CNPG (reclaim policy `delete`) | `analytics-cnpg` | Day-1+ |
+| Source publication and projection subscription | The spoke's GitOps, from the application's values | Platform | CNPG (reclaim policy `delete`) | `analytics-cnpg` | Day-1+ |
+| Replication roles and their `CONNECT` grants | `shared-cnpg`, `analytics-cnpg` | Platform | `TenantDatabase` composition, provider-sql (ADR-120) | Subscription, OLake | Day-1+ |
 | Projection schema | The application's migrations | The application | The application's migration run | Subscription, OLake | Day-1+ |
 | Lineage, quality and event source tables | The application's source database | The application | The application | Publication | Day-1+ |
-| OLake worker; its checkpoint state | `spoke-catalog` in Git; OLake | Platform | ArgoCD | `_raw` | Day-1+ |
-| Administration and technical credentials | OpenBao (platform scope) | Platform | ESO | The reconciliation, Trino, OPA, `analytics-cnpg`, OLake | Day-1+ |
-| The application reconciler's and executor's credentials | OpenBao (application scope, one path each) | Platform | ESO | The application's reconciliation and transformation workloads respectively | Day-1+ |
-| Roles, memberships and grants inside the application's Project and Warehouse | Lakekeeper (OpenFGA) | The application (ADR-070) | The application | Trino through OPA | Day-1+ |
+| OLake worker; its checkpoint state | The spoke's GitOps; OLake | Platform | ArgoCD | `_raw` | Day-1+ |
+| Lakekeeper administration credential | OpenBao (hub scope) | Platform | hub-operator | hub-operator only | Day-1+ |
+| Spoke technical clients (Trino catalog, OPA bridge, maintenance, OLake) | OpenBao (spoke scope) | Platform | hub-operator (provisioning), ESO (delivery) | Trino, OPA, maintenance jobs, OLake | Day-1+ |
+| Lakehouse bucket key | OpenBao (`spokes/<spoke>/lakehouse`) | Platform | ESO (spoke); hub-operator (Lakekeeper's copy) | Trino, OLake, Lakekeeper | Day-1+ |
+| The application reconciler's and executor's credentials | OpenBao (application scope, one path each) | Platform | hub-operator (provisioning), ESO (delivery) | The application's reconciliation and transformation workloads respectively | Day-1+ |
+| Roles, memberships and grants inside the application's Project and Warehouses | Lakekeeper (OpenFGA) | The application (ADR-070) | The application | Trino through OPA | Day-1+ |
 | Raw tables | Lakekeeper | OLake | OLake | The application's transformations | Day-1+ |
 | Curated namespaces, tables and views | Lakekeeper | The application | The application's reconciler | Trino, agent tools | Day-1+ |
-| Iceberg data files | Hetzner Object Storage (spoke bucket) | Platform | Lakekeeper, Trino, OLake | Trino | Day-1+ |
-| Maintenance schedules | `spoke-catalog` in Git | Platform | Platform scheduled jobs | Iceberg tables | Day-1+ |
+| Iceberg data files | The spoke's lakehouse bucket | Platform | Lakekeeper, Trino, OLake | Trino | Day-1+ |
+| Maintenance schedules | The spoke's GitOps | Platform | Platform scheduled jobs | Iceberg tables | Day-1+ |
 
 ## Consequences
 
 ### Positive
 
+- A box that does not select the lakehouse runs none of it, and pays for none of it.
 - Every per-application lakehouse resource is fixed and declared in Git. Nothing depends on Trino's experimental dynamic catalogs or on a preview reconciler.
-- OLake reads only a projection holding reviewed columns, in its initial snapshot and in CDC.
-- The projection can always be rebuilt from the source: no authoritative record lives only in it.
-- The application's reconciler can manage only its own roles and grants and cannot touch raw data. Its executor can read raw data and cannot manage access.
-- Capacity grows with data-enabled applications, not with the projects inside them.
+- The catalog is reconciled continuously by an existing controller. Only OLake's slot remains a job.
+- The Lakekeeper administration credential never leaves the hub.
+- Queries and ingestion run beside the applications and their data; no tenant query load reaches the hub.
+- OLake reads only a projection holding reviewed columns, in its initial snapshot and in CDC, and the projection can always be rebuilt from the source.
+- The lakehouse never holds the key to the spoke's database backups.
+- Turning the capability off can never silently destroy the catalog.
 
 ### Negative
 
+- **The hub is on every spoke's lakehouse path.**
+  - Catalog and authorization availability are required for every query and every ingestion commit on every spoke. A hub outage stops lakehouse access on all spokes. It does not stop the applications, and their source data is unaffected.
+  - During an outage, changes queue in the replication slots. An outage longer than the 10 GB WAL limit invalidates OLake's slot, and OLake then runs a full reload (§5).
+  - A hub restore, or a prolonged hub outage, affects every spoke's lakehouse control path. The hub's backup, restore and availability requirements (ADR-111) therefore matter more than they did when each spoke held its own catalog.
+- **Every Trino permission check crosses to the hub.** The added latency is unmeasured until §11 item 16.
+- **The lakehouse bucket key is held on the hub as well as on its spoke.** Lakekeeper's copy is in OpenBao, but a compromise of Lakekeeper reaches every spoke's lakehouse data.
 - **Shared trust boundaries:**
-  - With one shared storage key, Lakekeeper, Trino and OLake are a cross-tenant trust boundary on the spoke. A prefix is a convention, not storage authorization, and this is not tenant storage-level isolation.
+  - One lakehouse key per spoke makes Lakekeeper, Trino and OLake a cross-tenant trust boundary on that spoke. A prefix is a convention, not storage authorization, and this is not tenant storage-level isolation.
   - Stronger isolation needs per-tenant keys with bucket policies that allowlist only that key, or separate Hetzner projects.
   - The source subscription credential can decode its whole source database. It is trusted platform infrastructure.
-- **The lakehouse reconciliation is an exception:**
-  - It is a job with a lock and a schedule, not a continuously running controller.
-  - Drift is repaired on its schedule, not immediately.
-  - It is platform code to maintain until a production-ready Lakekeeper controller exists.
+- **The slot job is an exception:** it is a job with a lock and a schedule, and its drift is repaired on that schedule.
 - **Costs:**
-  - Logical replication on `shared-cnpg` affects every tenant on the spoke.
-  - `analytics-cnpg`, OpenFGA and OPA are three more services per spoke.
-  - Enabling a new data application restarts Trino.
+  - Logical replication on `shared-cnpg` affects every tenant on the spoke, and its first enablement restarts `shared-cnpg`.
+  - While the capability is on, every spoke runs Trino, OPA and `analytics-cnpg`, whether or not it hosts a data-enabled application.
+  - Enabling a new data application on a spoke restarts Trino there.
   - Losing `analytics-cnpg` means a full reload.
+  - The lakehouse capability is reconciled for many applications, unlike the one-caller capabilities, so hub-operator gains a reconciler of a new shape.
 
 ## Impact
 
-- **`spoke-catalog`:**
-  - the lakehouse components and `analytics-cnpg`;
-  - data declarations, and the lakehouse reconciliation with its `Lease`, schedule and alerts;
-  - catalogs, mappings, publication, subscription and OLake workers;
-  - network policies and maintenance jobs;
-  - the Trino query-event listener and its durable store;
-  - the Managed Access setting on each data-enabled Warehouse and its `tenants` hierarchy.
-- **The `shared-cnpg` specification:** `wal_level=logical`, slot and WAL-sender limits, `max_slot_wal_keep_size`, `pg_hba` rules for the source subscription credential.
-- **OpenBao:** gains platform-scope administration and technical credentials, and application-scope credentials for the reconciler and the executor.
+- **The box's management values and environment-manager:** `capabilities.lakehouse`, gating the hub services, `lakekeeper-db` and the spokes' data plane.
+- **The hub (`hub-core-services`):** Lakekeeper, OpenFGA, their gateway route at `lakehouse.<hubDomain>`, and `lakekeeper-db` as a boundary-02 descriptor gated by the capability, with retain-on-delete on every stateful resource.
+- **hub-operator:** the lakehouse capability: catalog reconciliation, the spokes' technical clients, the capability state, and the deletion order at Disabled.
+- **`spoke-catalog`:** Trino, OPA, `analytics-cnpg`, the slot job with its `Lease`, schedule and alerts, the lakehouse bucket credential, network policies, the query-event listener and its durable store, gated by the capability.
+- **The universal-tenant chart and the spoke's tenant pipeline:** each application's catalog, mapping, publication, subscription, OLake worker and maintenance jobs, from its `capabilities.lakehouse` declaration.
+- **The `shared-cnpg` specification:** `wal_level=logical`, slot and WAL-sender limits, `max_slot_wal_keep_size`, and `pg_hba` rules for the replication roles.
+- **The `TenantDatabase` composition (ADR-120):** the replication roles and their `CONNECT` grants.
+- **OpenBao:** the hub-scope Lakekeeper administration credential and Lakekeeper's storage-credential path; spoke-scope technical clients and the lakehouse key; application-scope credentials for the reconciler and the executor.
+- **Object storage and teardown:** a lakehouse bucket per spoke, included in `kakt teardown box`'s deletion and final check.
+- **`kakt emu` (ADR-119):** `capabilities.lakehouse` keeps one implementation of the catalog reconciliation and the slot job.
 
 ## References
 
@@ -496,7 +543,15 @@ No claim of production-scale performance is made without a measured test.
 - ADR-040: Day-0 vs Day-1 Lifecycle Boundary
 - ADR-041: Controller Responsibility Matrix
 - ADR-043: Control Plane Authority Model
+- ADR-066: The Platform Boundary
+- ADR-078: The Observability Capability
+- ADR-109: The Credit Authority
+- ADR-111: Hub Succession and Reconstruction
+- ADR-112: Each Platform Application Owns Its PostgreSQL Cluster
+- ADR-113: The Billing Capability
+- ADR-114: Destroying a Box and Proving What Went
 - ADR-117: Self-Hosted Secret Management on OpenBao
+- ADR-120: A Tenant Application Declares Its Databases
 - Waypoint ADR-070: The Business Ontology Defines Governed Data Products
 - Apache Iceberg REST Catalog specification: https://iceberg.apache.org/rest-catalog-spec/
 - Apache Iceberg View specification: https://iceberg.apache.org/view-spec/

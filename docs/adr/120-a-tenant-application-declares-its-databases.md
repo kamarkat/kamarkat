@@ -3,7 +3,7 @@
 **Date:** 2026-12-07
 **Status:** Accepted (implementation pending)
 **Amends:** ADR-014 (tenant database layout), ADR-118 (the source database is named by key), ADR-088 (the database name and its pin), ADR-090 (the role name and its length budget), ADR-099 (one database per application), ADR-119 (`capabilities.postgres`)
-**Relates to:** ADR-074 (Waypoint: OpenFGA per application), ADR-118 (the lakehouse publishes from a tenant database)
+**Relates to:** ADR-074 (Waypoint: OpenFGA per application)
 
 ## Context
 
@@ -41,16 +41,17 @@
 | Pooler, always provisioned, transaction mode | `<tenantId>-<appId>-<key>-pooler` |
 | Credential Secret in the application's namespace | `tenant-<appId>-<key>-db-credentials` |
 | Password in OpenBao, at the application's scope | field `<key>-db-password` |
+| Replication role, only for the database an application names as its lakehouse source (ADR-118 §5) | `tenant_<tenantId>_<appId>_<key>_sub` |
 
 - **Names are derived once.** The chart composes each name beside `scopeId`, and the XRDs carry it as a field. A CEL rule rejects any value that disagrees with its components, so no composition re-derives a name (ADR-090).
-- **The length budget follows the longest generated name.** With the key in the role name, the fixed parts cost 14 bytes, so the tenant id, application id and key together are bounded at 49 bytes. Both XRDs carry the bound.
+- **The length budget follows the longest generated name.** With the key in the role name, the fixed parts of `_user` cost 14 bytes, so the tenant id, application id and key together are bounded at 49 bytes. Both XRDs carry the bound. The lakehouse's replication roles (`_sub` here, `_cdc` on ADR-118's `analytics-cnpg`) are shorter than `_user` and do not change it; a longer generated suffix moves the bound.
 - **One role per database.** A workload receives only the credentials of the databases its application's charts map to it. OpenFGA's role cannot open the application's main database, and the main role cannot open OpenFGA's.
 
 ### 3. Provisioning
 
 - **One `TenantDatabase` per entry.** The universal-tenant chart renders one per-database object on the hub for each entry, and its composition creates one `TenantDatabase` on the managed cluster. The `AINativeSaaS` composition no longer renders a database or a pooler.
 - **The pooler belongs to its database.** The `TenantDatabase` composition renders the database, its role, its pooler, its credential delivery and its CA delivery together, so none of them can exist without the others. Readiness is reported per database.
-- **`CONNECT` is granted only to the database's own role, and revoked from `PUBLIC`.** A grant from a `sharedData` declaration adds the reader's role (§5).
+- **`CONNECT` is granted only to the database's own role, and revoked from `PUBLIC`.** A grant from a `sharedData` declaration adds the reader's role (§5). A database named as an application's lakehouse source also grants `CONNECT` to its replication role, and to no other database.
 - **One password per database.** Hub-operator generates a password for each declared database at its OpenBao field. A database whose password is missing is reported as not ready; no credential is substituted.
 
 ### 4. No migration
@@ -104,7 +105,7 @@
 - **ADR-090:** the role is `tenant_<tenantId>_<appId>_<key>_user`, and the length budget is 49 bytes across the tenant id, application id and key.
 - **ADR-099:** a tenant receives an empty database it owns for each database it declares.
 - **ADR-119:** `capabilities.postgres` is replaced by `databases`.
-- **ADR-118:** an application's data declaration names its source database by key; the publication, the subscription credential's `CONNECT` grant and the `pg_hba` rule apply to that database only. ADR-118 §5's scope rule relies on the `CONNECT` revocation in §3. The databases of ADR-118's own platform services are not tenant databases and are not declared here.
+- **ADR-118:** an application's `capabilities.lakehouse` declaration names its source database by key. The publication, the replication role, its `CONNECT` grant and its `pg_hba` rule apply to that database only, and ADR-118 §5's scope rule relies on the `CONNECT` revocation in §3. The lakehouse's own databases are not tenant databases and are not declared here: Lakekeeper's and OpenFGA's metadata is in `lakekeeper-db` on the hub, and projections are on each spoke's `analytics-cnpg`.
 - **Waypoint:** its values declare `databases` with keys for its main database and its OpenFGA store, and its `kamarkat-emu.yaml` follows ADR-119's change.
 
 ## References
@@ -116,5 +117,5 @@
 - ADR-090: The database role has one name
 - ADR-099: The platform provisions a database, not a schema
 - ADR-117: Self-Hosted Secret Management on OpenBao
-- ADR-118: The Spoke Runs a Governed Iceberg Lakehouse
+- ADR-118: A Governed Iceberg Lakehouse: Catalog on the Hub, Data on Each Spoke
 - ADR-119: Local Platform Emulator in Agent Sandbox Mode
