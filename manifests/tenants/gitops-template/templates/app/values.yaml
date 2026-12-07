@@ -55,8 +55,16 @@ tier: starter
 public:
   hosts: []
 
-database:
-  enabled: false
+# Logical databases this application needs on shared-cnpg (ADR-120).
+# Empty list declares no databases. Each entry gets its own database, role,
+# pooler, credential Secret, and OpenBao password field:
+#
+#   databases:
+#     - key: main
+#     - key: authz
+#       pooler:
+#         maxConnections: 10
+databases: []
 
 resourceQuota:
   cpu: "1000m"

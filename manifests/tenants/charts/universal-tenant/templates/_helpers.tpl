@@ -65,69 +65,117 @@ only thing that can go wrong, rather than on the day the namespaces change too.
 spokes/{{ required "clusterName must be supplied" .Values.clusterName }}/tenants/{{ include "universal-tenant.appId" . }}
 {{- end -}}
 
-{{/*
-This app's logical database on the spoke's shared CloudNativePG cluster.
-
-One per APP, not per tenant. Being siblings grants nothing: two apps of one
-customer are as separated in their data as two apps of different customers,
-because the namespace is the isolation boundary and a datastore reachable from
-two namespaces is a hole in both. Sharing is possible only through an explicit
-`sharedData` declaration naming both sides (ADR-088).
-*/}}
-{{- define "universal-tenant.databaseName" -}}
-{{ include "universal-tenant.tenantId" . }}-{{ include "universal-tenant.appId" . }}-db
+{{- define "universal-tenant.scopeId" -}}
+{{ include "universal-tenant.tenantId" . }}-{{ include "universal-tenant.appId" . }}
 {{- end -}}
 
 {{/*
-The postgres role an app's database credential authenticates as.
+Logical databases declared in .Values.databases[] (ADR-120).
 
-THE ONLY PLACE THIS NAME IS BUILT. Every consumer -- the Role that creates it,
-the database it owns, the DefaultPrivileges granted on it, the role it is a
-member of, and the username templated into both ExternalSecrets -- reads
-spec.dbRoleName from the XR. Before this it was rebuilt at six patch sites in the
-composition and once more in the hub operator, and the operator built it on a
-different axis (tenantId, not appId), so the credential named a role that did not
-exist. Nothing compared the two: the only symptom was
+Strict rejection of removed pre-ADR-120 fields, duplicate keys, invalid key
+syntax, invalid pooler capacities, and role-length budget overflows. Default
+pooler capacity is NOT set here — it lives in one place, the hub XRD.
+*/}}
+{{- define "universal-tenant.assertDatabases" -}}
+{{- if hasKey .Values "database" -}}
+  {{- if and (kindIs "map" .Values.database) (hasKey .Values.database "name") -}}
+    {{- fail "database and database.name are removed (ADR-120): declare entries under databases[] with key instead; any pinned database must be renamed under a runbook before deploying" -}}
+  {{- end -}}
+  {{- fail "database is removed (ADR-120): declare databases under databases[] with key (for example: databases: [{key: main}])" -}}
+{{- end -}}
+{{- if hasKey .Values "pooler" -}}
+  {{- fail "top-level pooler is removed (ADR-120): configure pooler.maxConnections on each entry of databases[] instead" -}}
+{{- end -}}
+{{- if hasKey .Values "poolMode" -}}
+  {{- fail "poolMode is removed (ADR-120): PgBouncer always runs in transaction mode" -}}
+{{- end -}}
+{{- $dbs := .Values.databases | default list -}}
+{{- if not (kindIs "slice" $dbs) -}}
+  {{- fail "databases must be a list of objects with key (ADR-120)" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $idx, $db := $dbs -}}
+  {{- if not (kindIs "map" $db) -}}
+    {{- fail (printf "databases[%d] must be an object with key (ADR-120)" $idx) -}}
+  {{- end -}}
+  {{- if hasKey $db "poolMode" -}}
+    {{- fail (printf "databases[%d].poolMode is removed (ADR-120): PgBouncer always runs in transaction mode" $idx) -}}
+  {{- end -}}
+  {{- $k := $db.key | default "" -}}
+  {{- if or (not (kindIs "string" $db.key)) (eq $k "") -}}
+    {{- fail (printf "databases[%d].key is required (ADR-120)" $idx) -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $k) -}}
+    {{- fail (printf "databases[%d].key %q must match ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ (lowercase letters, digits, hyphens)" $idx $k) -}}
+  {{- end -}}
+  {{- if hasKey $seen $k -}}
+    {{- fail (printf "databases declares duplicate key %q: each database key in an application must be unique (ADR-120)" $k) -}}
+  {{- end -}}
+  {{- $_ := set $seen $k true -}}
+  {{- include "universal-tenant.assertRoleBudget" (dict "root" $ "key" $k) -}}
+  {{- if and (hasKey $db "pooler") (ne $db.pooler nil) -}}
+    {{- if not (kindIs "map" $db.pooler) -}}
+      {{- fail (printf "databases[%q].pooler must be an object" $k) -}}
+    {{- end -}}
+    {{- if hasKey $db.pooler "poolMode" -}}
+      {{- fail (printf "databases[%q].pooler.poolMode is removed (ADR-120): PgBouncer always runs in transaction mode" $k) -}}
+    {{- end -}}
+    {{- if hasKey $db.pooler "maxConnections" -}}
+      {{- if lt (int $db.pooler.maxConnections) 1 -}}
+        {{- fail (printf "databases[%q].pooler.maxConnections must be at least 1 (got %v)" $k $db.pooler.maxConnections) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
 
-  psql: FATAL: password authentication failed for user "tenant-<tenant>-user"
+{{/*
+Role name length budget across (tenantId, appId, key) (ADR-090 / ADR-120).
 
-logged by the baseline migration Job, whose visible effect was a fleet with no
-users table.
-
-'_' IS A STRUCTURAL DELIMITER, NOT A STYLE CHOICE. A postgres role is
-CLUSTER-WIDE -- pg_authid and pg_auth_members are shared catalogs, so two
-databases in one cluster cannot hold distinct roles of the same name -- and one
-spoke serves several tenants (ADR-051). The name must therefore be injective over
-(tenantId, appId). Delimiting with '-' is NOT: '-' is legal inside both
-components, so ("foo", "bar-baz") and ("foo-bar", "baz") both render
-"foo-bar-baz", and the two tenants would have been handed a single role that owns
-both their databases. '_' is forbidden by the identifier grammar
-(^[a-z0-9]([-a-z0-9]*[a-z0-9])?$, enforced by the API server), so a name built
-with it has exactly one parse.
-
-LENGTH IS A CORRECTNESS PROPERTY. postgres truncates an identifier longer than 63
-BYTES to 63 with a NOTICE and then succeeds, so two apps sharing a 51-byte prefix
-would collide by truncation -- reintroducing exactly what the delimiter prevents.
-The fixed parts cost 14 bytes -- the bound follows the LONGEST generated role,
-tenant_<tenantId>_<appId>_owner (ADR-093), not the shorter _user -- leaving 49 for
-the two components together; the
-grammar admits only single-byte ASCII, so characters are bytes and the bound is
-exact. Both XRDs carry it as a CEL rule, and this fails first with a message that
-names the two lengths.
+Fixed parts in tenant_<tenantId>_<appId>_<key>_user cost 14 bytes:
+  "tenant_" (7) + "_" (1) + "_" (1) + "_user" (5) = 14.
+Postgres silently truncates identifiers longer than 63 bytes, leaving 49 bytes
+across the three components together. Both XRDs enforce the same bound.
 */}}
 {{- define "universal-tenant.assertRoleBudget" -}}
-{{- $t := include "universal-tenant.tenantId" . -}}
-{{- $a := include "universal-tenant.appId" . -}}
-{{- if gt (add (len $t) (len $a)) 49 -}}
-{{- fail (printf "tenantId (%q, %d chars) and appId (%q, %d chars) total %d, over the 49 available: the postgres role would exceed postgres's 63-byte identifier limit, and postgres truncates rather than failing -- which would silently give two apps one role" $t (len $t) $a (len $a) (add (len $t) (len $a))) -}}
+{{- $t := include "universal-tenant.tenantId" .root -}}
+{{- $a := include "universal-tenant.appId" .root -}}
+{{- $k := .key -}}
+{{- $total := add (len $t) (len $a) (len $k) -}}
+{{- if gt $total 49 -}}
+{{- fail (printf "tenantId (%q, %d chars), appId (%q, %d chars) and database key (%q, %d chars) total %d, over the 49 available: the postgres role tenant_%s_%s_%s_user would exceed postgres's 63-byte identifier limit, and postgres truncates rather than failing -- which would silently give two databases one role" $t (len $t) $a (len $a) $k (len $k) $total $t $a $k) -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "universal-tenant.dbName" -}}
+{{- include "universal-tenant.assertRoleBudget" . -}}
+{{ include "universal-tenant.scopeId" .root }}-{{ .key }}-db
 {{- end -}}
 
 {{- define "universal-tenant.dbRoleName" -}}
-{{- $t := include "universal-tenant.tenantId" . -}}
-{{- $a := include "universal-tenant.appId" . -}}
+{{- $t := include "universal-tenant.tenantId" .root -}}
+{{- $a := include "universal-tenant.appId" .root -}}
 {{- include "universal-tenant.assertRoleBudget" . -}}
-tenant_{{ $t }}_{{ $a }}_user
+tenant_{{ $t }}_{{ $a }}_{{ .key }}_user
+{{- end -}}
+
+{{- define "universal-tenant.dbPoolerName" -}}
+{{- include "universal-tenant.assertRoleBudget" . -}}
+{{ include "universal-tenant.scopeId" .root }}-{{ .key }}-pooler
+{{- end -}}
+
+{{- define "universal-tenant.dbCredentialsSecretName" -}}
+{{- include "universal-tenant.assertRoleBudget" . -}}
+tenant-{{ include "universal-tenant.appId" .root }}-{{ .key }}-db-credentials
+{{- end -}}
+
+{{- define "universal-tenant.dbPoolerSecretName" -}}
+{{- include "universal-tenant.assertRoleBudget" . -}}
+{{ include "universal-tenant.appId" .root }}-{{ .key }}-pooler-app
+{{- end -}}
+
+{{- define "universal-tenant.dbPasswordKey" -}}
+{{ .key }}-db-password
 {{- end -}}
 
 {{- /*

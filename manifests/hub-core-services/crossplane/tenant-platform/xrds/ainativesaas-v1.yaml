@@ -31,25 +31,19 @@ spec:
             - scopeId
             - tier
             - clusterName
-            - database
-            - dbRoleName
             x-kubernetes-validations:
-              # 'tenant_'(7) + '_'(1) + '_user'(5) = 13 fixed bytes, leaving 50
-              # for the two components. The grammar admits only single-byte
-              # ASCII, so characters are bytes and this is exact. postgres
-              # truncates a longer identifier to 63 bytes with a NOTICE and
-              # succeeds, which would silently map two apps onto one role.
-              - rule: "self.tenantId.size() + self.appId.size() <= 49"
+              - rule: "self.scopeId == self.tenantId + '-' + self.appId"
                 message: >-
-                  tenantId and appId together must not exceed 49 characters: the
-                  derived roles must fit postgres's 63-byte identifier limit, which
-                  truncates silently rather than failing. The bound follows the
-                  LONGEST generated role -- tenant_<tenantId>_<appId>_owner, whose
-                  fixed parts cost 14 bytes -- not the shortest (ADR-093).
-              - rule: "self.dbRoleName == 'tenant_' + self.tenantId + '_' + self.appId + '_user'"
+                  scopeId is derived, not declared: it must equal
+                  <tenantId>-<appId>.
+              - rule: "!has(self.databases) || self.databases.all(a, self.databases.filter(b, b.key == a.key).size() == 1)"
                 message: >-
-                  dbRoleName is derived, not declared: it must equal
-                  tenant_<tenantId>_<appId>_user.
+                  databases entries must have unique keys within the application.
+              - rule: "!has(self.databases) || self.databases.all(d, self.tenantId.size() + self.appId.size() + d.key.size() <= 49)"
+                message: >-
+                  tenantId, appId and database key together must not exceed 49
+                  characters: the derived role tenant_<tenantId>_<appId>_<key>_user
+                  must fit postgres's 63-byte identifier limit.
             properties:
               tenantId:
                 type: string
@@ -81,25 +75,6 @@ spec:
                 pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
                 minLength: 3
                 maxLength: 63
-              dbRoleName:
-                type: string
-                description: >-
-                  The postgres role this app's database credential authenticates
-                  as: "tenant_<tenantId>_<appId>_user". Composed once by the chart
-                  beside scopeId and carried unchanged to the spoke's
-                  TenantDatabase, which enforces the same two rules.
-
-
-                  It is NOT built from scopeId. A postgres role is cluster-wide
-                  (pg_authid is a shared catalog) and one spoke serves several
-                  tenants (ADR-051), while scopeId is not injective -- '-' is
-                  legal inside both components, so ("foo", "bar-baz") and
-                  ("foo-bar", "baz") both render "foo-bar-baz" and two tenants
-                  would have shared one role. '_' cannot occur in either
-                  component under the grammar above, which is what makes this
-                  encoding injective.
-                pattern: '^tenant_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9]*[a-z0-9])?_user$'
-                maxLength: 63
               tier:
                 type: string
                 description: "Tenant tier: starter or enterprise"
@@ -117,19 +92,25 @@ spec:
                 type: string
                 description: "The managed cluster this tenant runs on (e.g., 'acme-01')"
                 pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
-              database:
-                type: object
-                required:
-                - name
-                properties:
-                  name:
-                    type: string
-                    description: >-
-                      Deterministic database name: <tenantId>-<appId>-db
-                      (ADR-088). One per APP -- two products of one customer are
-                      as separated in their data as two customers, and sharing
-                      takes a `sharedData` declaration naming both sides.
-                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-db$'
+              databases:
+                type: array
+                description: >-
+                  Logical databases declared by this application (ADR-120).
+                  Empty or omitted means no databases are provisioned.
+                items:
+                  type: object
+                  required:
+                  - key
+                  properties:
+                    key:
+                      type: string
+                      description: >-
+                        Database key, unique within the application (e.g. 'main',
+                        'authz'). Used to derive the database, role, pooler,
+                        Secret and OpenBao field names.
+                      pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                      minLength: 1
+                      maxLength: 45
               capabilities:
                 type: object
                 description: >-
@@ -155,21 +136,6 @@ spec:
                       enabled:
                         type: boolean
                         default: false
-              pooler:
-                type: object
-                description: "PgBouncer pooler configuration"
-                properties:
-                  maxConnections:
-                    type: integer
-                    description: "Maximum concurrent connections per tenant"
-                    default: 5
-                    minimum: 1
-                  poolMode:
-                    type: string
-                    description: "PgBouncer pooling mode (MUST be transaction)"
-                    enum:
-                    - transaction
-                    default: transaction
               resourceQuota:
                 type: object
                 description: "Namespace resource quota limits"
@@ -464,6 +430,15 @@ spec:
                   the credential and its registration still exist.
                 items:
                   type: string
+              provisionedDatabases:
+                type: array
+                description: |
+                  Database keys whose OpenBao password (<key>-db-password) has been
+                  generated (ADR-120). Per-key first-provisioning marker so adding a
+                  second database later generates its password rather than reporting
+                  an already-provisioned key as missing.
+                items:
+                  type: string
               conditions:
                 type: array
                 items:
@@ -489,9 +464,3 @@ spec:
                       type: integer
                       format: int64
                       description: "Generation of the resource that was observed when this condition was set"
-              databaseReady:
-                type: boolean
-                description: "True when CNPG Database CR is Ready"
-              poolerReady:
-                type: boolean
-                description: "True when CNPG Pooler CR is Ready"

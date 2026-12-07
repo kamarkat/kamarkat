@@ -271,10 +271,13 @@ registry:
 # Region for tenant resources (required)
 region: fsn1
 
-# Database configuration
-database:
-  # Schema name (auto-generated from tenantId if not specified)
-  schemaName: ""
+# Logical databases this application declares on shared-cnpg (ADR-120).
+# Empty by default: an application that declares no databases receives none.
+# Each entry:
+#   key     required, unique within the application (^[a-z0-9]([-a-z0-9]*[a-z0-9])?$)
+#   pooler:
+#     maxConnections  optional integer >= 1 (default set in the hub XRD)
+databases: []
 
 
 # ADR-047 Tier 2: Platform-rendered namespaced RBAC for application workloads.

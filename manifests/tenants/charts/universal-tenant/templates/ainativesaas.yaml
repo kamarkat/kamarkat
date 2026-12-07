@@ -1,15 +1,5 @@
+{{- include "universal-tenant.assertDatabases" . -}}
 {{- if .Values.deployXR }}
-{{- /* One logical database per APP (ADR-088). Being siblings grants nothing:
-       two apps of one customer are as separated in their data as two apps of
-       different customers. Sharing takes a `sharedData` declaration naming
-       both sides. */ -}}
-{{- $databaseName := (.Values.database.name) | default (include "universal-tenant.databaseName" .) -}}
-{{- $poolerMaxConn := 25 -}}
-{{- $poolerMode := "transaction" -}}
-{{- if .Values.pooler -}}
-  {{- $poolerMaxConn = .Values.pooler.maxConnections | default 25 -}}
-  {{- $poolerMode = .Values.pooler.poolMode | default "transaction" -}}
-{{- end -}}
 ---
 apiVersion: nutgraf.in/v1alpha1
 kind: AINativeSaaS
@@ -35,21 +25,16 @@ spec:
   # Combined once, here, rather than at every Crossplane patch site that builds
   # a name or a path from it. Sixty-five two-field combines would be
   # sixty-five chances to produce a plausible wrong name instead of an error.
-  scopeId: {{ include "universal-tenant.tenantId" . }}-{{ include "universal-tenant.appId" . }}
+  scopeId: {{ include "universal-tenant.scopeId" . }}
   tier: {{ .Values.tier }}
   clusterName: {{ .Values.clusterName }}
 
-  database:
-    name: {{ $databaseName }}
-
-  # Composed once, here, for the same reason scopeId is (above): every consumer
-  # reads this field instead of rebuilding the name. See the helper for why '_'
-  # delimits and why the length is a correctness property rather than a limit.
-  dbRoleName: {{ include "universal-tenant.dbRoleName" . }}
-
-  pooler:
-    maxConnections: {{ $poolerMaxConn }}
-    poolMode: {{ $poolerMode }}
+  {{- with .Values.databases }}
+  databases:
+    {{- range . }}
+    - key: {{ .key }}
+    {{- end }}
+  {{- end }}
 
   {{- /* Unconditional: values.yaml supplies resourceQuota and all four of its
          fields, so neither a guard nor a `| default` beside them could ever

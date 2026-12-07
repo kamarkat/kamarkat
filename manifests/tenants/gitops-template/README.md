@@ -64,10 +64,10 @@ shared field, nothing to arbitrate.
 Three kinds of value reach a workload, and they are separated by **who owns the
 value** rather than by how they are delivered.
 
-**The platform generates what it owns.** A confidential OAuth client, a cache, a
-database: you declare the CAPABILITY in your application's `values.yaml` and the
-credentials are created and delivered for you. You never see them, and listing
-their keys yourself claims to supply something you cannot produce.
+**The platform generates what it owns.** A confidential OAuth client, a cache, or
+entries under `databases`: you declare them in your application's `values.yaml`
+and the credentials are created and delivered for you. You never see them, and
+listing their keys yourself claims to supply something you cannot produce.
 
 **Git carries what is not secret.** Model names, bucket names, base URLs,
 endpoint identifiers go in `config`. They are reviewed in the change that alters
