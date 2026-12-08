@@ -194,7 +194,7 @@ spec:
           # Rewritten in place by .github/workflows/support-agent.yml.
           # Not pullable until that has run, which is deliberate: a
           # visible failure beats an unpinned image.
-          image: ghcr.io/kamarkat/kamarkat/support-agent@sha256:5202d405af7c6dfcd4f1962efadd68a605c18401733322c8da0b7bb08f7018a2
+          image: ghcr.io/kamarkat/kamarkat/support-agent@sha256:aa7c2413b2b66d638d5050ddf349ca8c932746564209ac259511c5c283010435
           args:
             - --allowlist=/etc/support-agent/allowlist.yaml
             - --interval=1h
