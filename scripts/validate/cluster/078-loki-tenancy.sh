@@ -140,12 +140,12 @@ PY
 validate_adr078_loki_tenancy() {
     section "ADR-078 addendum 11: Loki multi-tenancy (live, every-cluster)"
 
-    if ! kube_reachable; then
+    if [[ -z "${HUB_KUBECONFIG:-}" ]] || ! kc cluster-info >/dev/null 2>&1; then
         hard_fail "hub cluster unreachable"
         return 0
     fi
 
-    _c078_loki_cluster "hub" "$KUBECONFIG" "CLUSTER_NAME"
+    _c078_loki_cluster "hub" "$HUB_KUBECONFIG" "CLUSTER_NAME"
     if [[ -n "${SPOKE_KUBECONFIG:-}" && -f "${SPOKE_KUBECONFIG:-}" ]]; then
         _c078_loki_cluster "spoke" "$SPOKE_KUBECONFIG" "CELL_ID"
     elif ensure_spoke_kubeconfig; then

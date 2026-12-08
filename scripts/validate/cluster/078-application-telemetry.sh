@@ -32,7 +32,7 @@ validate_application_telemetry() {
     nss=$(kc_spoke get ns -l 'observability.platform.io/query=enabled,observability.platform.io/otlp=enabled' \
         -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
     if [[ -z "$nss" ]]; then
-        inapplicable "no application on this spoke declares both observability.otlp and observability.query" && return 0
+        inapplicable "no application on this spoke declares both observability.otlp and observability.query" || return 0
     fi
 
     # T1

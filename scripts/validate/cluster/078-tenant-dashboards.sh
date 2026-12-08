@@ -21,7 +21,7 @@ validate_tenant_dashboards() {
     local apps
     apps=$(kc -n platform-ops get applications -l resource-type=tenant-dashboards -o name)
     if [[ -z "$apps" ]]; then
-        inapplicable "no application on this box declares dashboards under environments/<env>/<app>/dashboards/" && return 0
+        inapplicable "no application on this box declares dashboards under environments/<env>/<app>/dashboards/" || return 0
     fi
 
     local out
