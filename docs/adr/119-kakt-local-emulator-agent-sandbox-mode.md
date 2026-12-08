@@ -5,6 +5,7 @@
 **Amended by:** ADR-120 (2026-12-07): `capabilities.postgres` is replaced by the `databases` declaration, one database and binding per key.
 **Amended:** 2026-12-04 for `capabilities.lakehouse` (ADR-118): §3 adds the capability; §4 adds the platform service supervisor; §5 adds JVM truststores; Ownership adds the consumer's PostgreSQL servers and the artifact cache. Spec: `.agents/spec/emu/plan2.md`.
 **Amended:** 2026-12-06 for consumer-agnostic apps, routing, typed variables, Dockerless PostgreSQL, and local webhook delivery: removes all consumer-specific fields/exports (`KAKT_*` bindings only), adds consumer-declared `apps[]` with `--mode release|source`, declared `routes[]` + K8s `Service`-backed cluster resolution, typed manifest variables, supervised PostgreSQL (`capabilities.postgres`), local webhook delivery, and an independent sample conformance consumer. Spec: `.agents/spec/emu/plan-consumer-apps.md`.
+**Amended:** 2026-12-08 for application telemetry (ADR-078 addendum 12): §3 makes `capabilities.observability` run, for apps that declare `telemetry`, a pinned store, a receiver per declaring workload and the application query route; §4's supervisor runs VictoriaMetrics and vmauth; Ownership adds their state and artifacts; Consequences records the stored-name fidelity limit.
 **Exception requested:** §5 (ephemeral per-instance local PKI inside the emulator runtime is a bounded exception to ADR-035/ADR-041, strictly scoped to Agent Sandbox Mode and prohibited on hub or spoke clusters)
 
 ## Context
@@ -38,7 +39,13 @@ No custom mock Kubernetes API server is permitted. Each emulator instance embeds
 Emulator subsystems strictly follow ADR-066's separation between always-present platform machineries and opt-in capabilities:
 
 - **Machineries (always enabled)**: Kubernetes control plane (`EphemeralJob`, `PreviewAccess`), OIDC/JWKS issuer and token validation, AgentGateway front-door routing driven strictly by manifest-declared `routes[]` (OIDC token injection/enforcement per route, `/internal/*` `403` refusal, `/_platform/preview-access/*`, `/v1/webhooks/*` forwarding + deterministic HMAC-signed local webhook delivery), `preview-access` platform server (`/_handoff` and domain cookies), `agent-vault` credential/CA endpoints, S3 object store and `workspace-sync`, and OTLP receiver. Routes matching no declared entry fail closed (`404`).
-- **Capabilities (explicitly enabled per manifest)**: `credits` (Formance-compatible non-overdraft ledger with AgentGateway CEL `force` protection per ADR-109), `billing` (Lago-compatible customer, plan, subscription, invoice, and webhook-signing APIs per ADR-113), `platformMcp`, `openfga`, `postgres` (pinned native PostgreSQL binary supervised in-process/per-instance with zero Docker, unless overridden by an external `postgresUrl` which must be reachable at startup), and `lakehouse` (ADR-118: the real Lakekeeper, Trino and OLake under the platform service supervisor, with OpenFGA and OPA in-process; off by default). Requests to unenabled capability endpoints return `501 Not Implemented`. A capability whose prerequisites are missing refuses to start, naming them, and `check-project` reports it `unsupported`; no capability falls back to a lookalike of a component it declares.
+- **Capabilities (explicitly enabled per manifest)**: `credits` (Formance-compatible non-overdraft ledger with AgentGateway CEL `force` protection per ADR-109), `billing` (Lago-compatible customer, plan, subscription, invoice, and webhook-signing APIs per ADR-113), `platformMcp`, `openfga`, `postgres` (pinned native PostgreSQL binary supervised in-process/per-instance with zero Docker, unless overridden by an external `postgresUrl` which must be reachable at startup), and `lakehouse` (ADR-118: the real Lakekeeper, Trino and OLake under the platform service supervisor, with OpenFGA and OPA in-process; off by default). Requests to unenabled capability endpoints return `501 Not Implemented`.
+- **Application telemetry (`capabilities.observability`, ADR-078 addendum 12)**: an app declaring `telemetry: {otlp, query}` receives exactly what the platform-workload chart gives a declaring workload, and setting those variables by hand is refused.
+  - **Store:** pinned VictoriaMetrics single-node, at the version production pins, on a loopback port only the emulator calls.
+  - **Ingestion (§3):** each declaring workload gets its own OTLP/HTTP receiver (`OTEL_EXPORTER_OTLP_ENDPOINT`, `_PROTOCOL`, `OTEL_TRACES_EXPORTER=none`). The receiver's address is the workload's identity, as the connection address is on a cluster: it overwrites every platform-owned label (`cluster`, `tenant`, `app`, `namespace`, `pod`, `workload`), drops resource attributes, accepts metrics only and refuses traces.
+  - **Query (§4):** pinned vmauth serves the application's route (`OBSERVABILITY_QUERY_URL`, `OBSERVABILITY_QUERY_TOKEN`): a bearer token, the read paths only, and the namespace as a mandatory `extra_label` that a caller's own arguments can't replace. The route's rules come from `internal/platform/observability`, the contract the cluster manifests implement.
+  - **Control:** `/__emu/observability/*` gives tests a read-only view of the store; `/__emu/reset` clears it.
+  - An instance whose apps declare no telemetry runs only the OTLP receiver above. A capability whose prerequisites are missing refuses to start, naming them, and `check-project` reports it `unsupported`; no capability falls back to a lookalike of a component it declares.
 
 ### 4. Bounded Emulation for Kernel- and Container-Dependent Subsystems
 Where Linux container runtimes or kernel dataplanes are absent on developer hosts:
@@ -68,7 +75,8 @@ Per ADR-039, resources inside an active emulator instance are isolated to that i
 | Ephemeral CA, Wildcard Server Cert, and Combined Trust Bundle | Per-instance PKI directory (`ca.crt`, `ca-bundle.crt`, `server.*`) | Emulator startup bootstrap | Static per-instance lifetime | AgentGateway, PreviewHost, Sandbox Pods | Day-0 (Instance) |
 | Consumer Apps, Sandbox Child Processes & Per-Pod Egress Proxies | In-memory `PodRunner` & `NetworkPolicyGuard` registries | `PodRunner` (bound to K8s `Pod` lifetime) | `PodRunner` `Pod`/`Service`/`Job` controllers & `apps[]` readiness supervisor | Declared apps, agent harness & preview workloads | Day-1+ (In-Instance) |
 | Supervised platform services (`postgres`, `lakehouse`: Lakekeeper, Trino, OLake, S3 server) and their state | Instance state directory; instance-named databases when sharing external PostgreSQL | Platform Service Supervisor | Supervisor start order, readiness and `/__emu/reset` | Consumer apps, Trino, Lakekeeper | Day-1+ (In-Instance) |
-| Pinned platform service artifacts (upstream releases, JDKs, native PostgreSQL) | Artifact cache outside instance state, verified by SHA-256 | `kakt emu fetch` / cache preflight | Embedded pin manifest | Platform Service Supervisor | Day-0 (Host) |
+| Application telemetry: the store, vmauth, the per-workload receivers and the query token | Instance state directory (`observability/`, the token in a 0600 file) | Platform Service Supervisor | Supervisor start order, readiness and `/__emu/reset` | Declaring apps; `/__emu/observability/*` | Day-1+ (In-Instance) |
+| Pinned platform service artifacts (upstream releases, JDKs, native PostgreSQL, VictoriaMetrics and vmauth) | Artifact cache outside instance state, verified by SHA-256 | `kakt emu fetch` / cache preflight | Embedded pin manifest | Platform Service Supervisor | Day-0 (Host) |
 | Consumer-supplied external PostgreSQL servers (`postgresUrl` override, `lakehouse.sourcePostgresUrl`, `lakehouse.analyticsPostgresUrl`) | The consumer's servers (when `capabilities.postgres` is not used) | The consumer | — | Consumer apps, Lakekeeper, OLake, emulated CNPG publications and subscriptions | Day-0 (Host) |
 | Capability State (`MemoryS3`, `Credits`, `Billing`, `Vault`, `OTLP`, `Events`) | In-memory emulator stores (snapshotable) | `GatewayServer` & `/__emu/*` control API | In-process HTTP handlers & `/__emu/{reset,restore}` | Consumer SDK (`credits`, `billing`, `workspace-sync`, telemetry) | Day-1+ (In-Instance) |
 
@@ -81,6 +89,7 @@ Per ADR-039, resources inside an active emulator instance are isolated to that i
 
 ### Negative
 - Host OS child processes lack Linux kernel namespace, cgroup, gVisor, and eBPF socket-level enforcement; non-HTTP raw L4 sockets bypass `HTTP_PROXY` containment, which must still be verified in real cluster CI.
+- Application telemetry is stored through VictoriaMetrics' own OTLP ingestion, while a cluster translates through Alloy, so stored metric and label names are confirmed on a cluster before dashboards rely on them. There is no Grafana and no `<app>-observability` ConfigMap, and app processes are not network-isolated from the receivers and the route: only the declaring workloads are given their addresses and token.
 - Container filesystem mounts (such as `/workspace` or `/shared/proxy.env`) are represented via environment variables and host working directories (`WORKSPACE_ROOT`, `AGENT_SDK_SKILLS_RUNTIME_BASE`, transparent `7070`/`7071` proxy routing), requiring explicit compatibility mapping in the consumer's emulator configuration.
 
 ## Impact
@@ -98,6 +107,7 @@ Per ADR-039, resources inside an active emulator instance are isolated to that i
 - ADR-040: Day-0 vs Day-1 Lifecycle Boundary
 - ADR-041: Controller Responsibility Matrix
 - ADR-043: Control Plane Authority Model
+- ADR-078: The Observability Capability (addendum 12: application telemetry)
 - ADR-052: Sandbox Compute and S3-Backed Workspaces
 - ADR-066: The Platform Boundary
 - ADR-088: The Tenant and the Application Are Different Axes
