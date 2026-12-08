@@ -48,7 +48,7 @@ Waypoint needs business analytics for each customer business: metrics, entities,
 
   | Role | Permissions | Held by |
   |---|---|---|
-  | Ingestion writer | Insert into the application's raw schema; no update or delete | The application's one declared ingestion workload |
+  | Ingestion writer | Insert into the application's raw schema (the landing table and its key registry); no update or delete | The application's one declared ingestion workload |
   | dbt transformer | Read the raw schema; create and manage the generated transformation schemas | The platform's dbt runs for that application only |
   | Cube reader | Read only the published analytical schemas | The application's Cube serving only |
 
@@ -58,6 +58,10 @@ Waypoint needs business analytics for each customer business: metrics, entities,
   - Cube never holds the transformer's or the ingestion role's credentials.
   - Credentials are held in OpenBao at the application's scope (ADR-117) and delivered only to their holders.
 - **Retention of the raw schema** is declared by the application and applied by the platform. Waypoint's compiler refuses metric windows that would outlive it.
+- **Global idempotency, independent of partitioning.**
+  - The raw schema holds an unpartitioned **key registry** beside the landing table. Its primary key is the application's event identity: for Waypoint, the project, `source` and `id`, with a content digest.
+  - The ingestion workload writes the registry row and the landing row in one transaction.
+  - The platform may partition the landing table by time for retention. When retention drops landing rows, it removes their registry rows too, never one without the other.
 
 ### A3. Models published as OCI artefacts and reconciled from a resource
 
@@ -66,10 +70,10 @@ Waypoint needs business analytics for each customer business: metrics, entities,
 - one or more Cube semantic models;
 - a manifest naming each semantic model's id and digest, and the dbt project digest.
 
-**The model resource.** It is namespaced in the application's namespace. The name is the platform's choice; we've been calling it `AnalyticsModel`. It references:
-- the artefact digest;
-- the refresh schedule;
-- the semantic models to serve.
+**The model-set resource.** It is namespaced in the application's namespace. We propose the name `AnalyticsModelSet`; the name is the platform's to confirm, but the semantics below are required.
+- **One resource per artefact.** It represents a release's entire analytics artefact, never a single logical model.
+- It references the artefact digest, the refresh schedule and the semantic models to serve.
+- It owns the dbt build and every Cube model in the artefact.
 
 **The lifecycle:**
 1. The application publishes the artefact.
@@ -77,21 +81,23 @@ Waypoint needs business analytics for each customer business: metrics, entities,
 3. The platform validates the artefact's contract.
 4. dbt builds the project. Every test must pass.
 5. Cube loads the semantic models of exactly that digest. `repositoryFactory` serves the digest the resource selects, never a mutable directory or a moving branch.
-6. The resource becomes **Ready** only after all of the above succeed.
+6. The resource becomes **Ready** only when the dbt project and every declared Cube model are ready.
 
 **Status and failure:**
-- Status reports each failure, naming it: a contract violation, a failed model, a failed test or a Cube load error.
+- Status reports readiness for the dbt project and for each logical model, by model id.
+- It names each failure: a contract violation, a failed model, a failed test or a Cube load error.
 - Every failure is hard. Nothing partial is served.
 
 **Removal.** Deleting the resource stops Cube from serving that digest and drops its generated schemas.
 
-**Several at once.** An application may hold several model resources at the same time, for example the active release and the one being prepared. They never share physical objects.
+**Several at once.** An application may hold several model-set resources at the same time, for example the active release and the one being prepared. They never share physical objects.
 
-### A4. Refresh and data watermark
+### A4. Refresh and the ingestion watermark
 
 - **Refresh.** The platform runs incremental dbt builds on each resource's declared schedule.
 - **The watermark.**
-  - Each successful build records a **data watermark:** a point in the raw landing data such that every row committed before it is included in the build, and no row after it is.
+  - Each successful build records an **ingestion watermark:** a point in the raw landing data such that every row committed before it is included in the build, and no row after it is.
+  - It is about ingestion only. Event-time closure, meaning when no more on-time events can arrive for a window, is the application's to evaluate, not the platform's.
   - It must be exact. A time-based approximation isn't enough, because Waypoint records experiment evidence against it.
 - **Tying a result to its build.** A Cube query result must be traceable to the watermark of the build it read, even when a build completes during the query.
 
@@ -136,13 +142,14 @@ Cube's SQL API, built-in MCP endpoint, Playground and every UI surface stay disa
 ## What Waypoint will do
 
 - **Declare** `capabilities.analytics`.
-- **Generate** one artefact per Business Release: one dbt project, and one Cube model per analytics model the business declares. Waypoint publishes it, and applies the model resource in its activation's prepare step. Activation waits for Ready.
+- **Generate** one artefact per Business Release: one dbt project, and one Cube model per analytics model the business declares. Waypoint publishes it, and applies its one model-set resource in its activation's prepare step. Activation waits for Ready.
 - **Land facts** into the raw schema from **one** workload only: the outbox relay in waypoint-sdk, which holds the ingestion role.
   - Waypoint's own facts and customers' business events both go through Waypoint's transactional outbox.
   - Nothing writes to the analytics database beside a Waypoint operational write and implies atomicity.
 - **Call Cube** only from `work-apps/business-data`, after its own Authorizer admits the caller. It signs the security context per call.
 - **Record evidence** in Waypoint's own database: each closed window's result, with the model digests and the watermark.
-- **Remove** a non-active release's model resource after its queries have drained.
+- **Remove** a non-active release's model-set resource after its queries have drained.
+- **Keep tenant and project keys through every generated transformation and pre-aggregation.** A Business Release belongs to one project, its staging reads only that project's rows, and no generated model aggregates across projects.
 
 ## Not in this request
 
@@ -163,7 +170,7 @@ The Kamarkat team runs these, then Waypoint confirms:
 2. **Lifecycle.** A sample artefact reaches Ready.
    - An artefact with a failing dbt test never reaches Ready, and its status names the test.
    - A tampered digest is refused.
-3. **Exact revision.** With two model resources Ready, each query is served by the digest its security context names, and by no other.
+3. **Exact revision.** With two model-set resources Ready, each query is served by the digest its security context names, and by no other.
 4. **Tenant enforcement:**
    - a request without a valid signed context is refused;
    - a valid context for scope A never returns scope B's rows, through a direct query, a pre-aggregation or a cache;
@@ -175,11 +182,11 @@ The Kamarkat team runs these, then Waypoint confirms:
 
 ## Questions for the platform team
 
-1. **The model resource.** What is its name and schema? Does one resource per artefact holding several semantic models suit you, or do you want one per semantic model?
+1. **The model-set resource.** Do you accept the name `AnalyticsModelSet`, and what is its schema? Its semantics (one resource per artefact, with per-model status) are required (A3).
 2. **The watermark mechanism (A4).**
    - One option is a transaction-id watermark on the raw schema: a `pg_current_xact_id()` column with `pg_snapshot_xmin` as the bound. Is that acceptable?
    - How is a result tied to its build?
-3. **The raw schema's tables.** Who creates them: the platform from a declared table contract, or the application through a migration role? Who applies partitioning and retention?
+3. **The raw schema's tables.** Who creates them, including the key registry: the platform from a declared table contract, or the application through a migration role? Who applies partitioning and retention?
 4. **Cube.** One Cube deployment per application, or a shared deployment keyed by application? Which short-lived credential mechanism fits Cube's `checkAuth`?
 5. **Refresh.** What is the minimum and maximum refresh schedule, and is there an on-demand build for activation?
 6. **`analytics-cnpg`.** Is it shared between `capabilities.analytics` and `capabilities.lakehouse` when both are on, and is it still a single instance?

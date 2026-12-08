@@ -33,13 +33,19 @@ def main():
         bad(f"missing {prov_path}")
     else:
         doc = yaml.safe_load(prov_path.read_text()) or {}
-        ver = (doc.get("spec") or {}).get("version", "")
+        spec = doc.get("spec") or {}
+        ver = spec.get("version", "")
+        gates = ((spec.get("manager") or {}).get("featureGates") or {})
         v_src = Path("internal/kakt-cli/versions/versions.go").read_text()
         m = re.search(r'DockerInfraProviderVersion\s*=\s*"([^"]+)"', v_src)
         if not m or m.group(1) != ver:
             bad(f"CAPD version mismatch between {prov_path} ({ver!r}) and versions.go ({m.group(1) if m else 'unset'!r})")
         else:
             ok(f"CAPD InfrastructureProvider manifest and DockerInfraProviderVersion match ({ver})")
+        if gates.get("ClusterTopology") is not True:
+            bad(f"{prov_path} must set spec.manager.featureGates.ClusterTopology: true so CAPD accepts DockerClusterTemplate")
+        else:
+            ok("CAPD InfrastructureProvider enables ClusterTopology feature gate")
 
     # 2. Docker socket mount in kind config + LocalProvider CAPD wiring.
     cfg_src = Path("internal/kakt-cli/local/config.go").read_text()
