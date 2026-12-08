@@ -3,7 +3,7 @@ resources:
 - provider-registry.yaml
 
 images:
-- digest: sha256:c6894db82c86a9c76923a33fd4f4975b8f74c1686d5fa7f6d1b2882afeba2b84
+- digest: sha256:4de24003bc23894f5e424e3ccb0a3b237044a724b7192e887962d0a766d4d661
   name: controller
   newName: ghcr.io/kamarkat/kamarkat/hub-operator
 apiVersion: kustomize.config.k8s.io/v1beta1
