@@ -63,17 +63,31 @@ Follow this order before writing code or starting a cluster run:
    go test -count=1 ./internal/kakt-cli/local/... ./internal/kakt-cli/bootstrap/... ./internal/kakt-cli/openbao/... ./internal/kakt-cli/tenant/... ./cmd/kakt/...
    ```
    Do not run repo-wide preflight suites (`scripts/validate/run.sh preflight`) for routine local-provider iteration unless validating a packaging change.
-4. **Build cleanly and choose the right feedback loop (avoid stale binaries and 60m resets).**
+4. **Build cleanly and choose the right feedback loop (avoid stale binaries and unnecessary 45–60m resets).**
    - **`make build` is mandatory after editing `manifests/`, `scripts/`, or Go code.** `make build` runs `scripts/package/embed-platform-assets.sh` to bake 300+ files into `internal/platform/embedded/` before compiling `./bin/kakt`. Running an un-rebuilt `./bin/kakt` executes stale embedded scripts/manifests even if your working tree looks updated.
-   - **Chart/bundle edits require a new dev bundle digest.** `PackageAndPushLocalBundle` hashes your working tree into `0.0.0-dev.<sha>.dirty.<8hex>`. Re-running `./bin/kakt local up --bundle-version <old>` skips re-packaging; omit `--bundle-version` (or patch the live ApplicationSet/restart `up` cleanly) when testing chart template changes.
+   - **Understand `ValidateWarmReuse` before resetting:** `kakt local up` compares the target `BundleVersion` (`ConfigHash`) against `~/.kamarkat/local/<name>/state.json`:
+     - **Omitting `--bundle-version`** calls `ComputeDevBundleVersion`, which hashes `HEAD` plus *all* tracked/untracked edits into `0.0.0-dev.<sha>.dirty.<8hex>`. If **any** file changed since the instance was created (Go edits, test edits, regenerated `internal/platform/embedded/`, or a new commit on `main`), `ValidateWarmReuse` refuses with `instance "<name>" already exists with different configuration... Recreate it with: kakt local reset --name <name>`.
+     - **Passing `--bundle-version "$BUNDLE"`** skips `ComputeDevBundleVersion` and `PackageAndPushLocalBundle`, reuses the charts already in `localhost:<registryPort>`, satisfies `ValidateWarmReuse`, and resumes `bootstrap-mgmt` from the last checkpoint in `~/.kamarkat/local/<name>/gitops/.state/` **without resetting** (~30–60 min saved).
+   - **When you CAN reuse the existing bundle (no `reset`):**
+     - **Bootstrap stalled/failed mid-run and you did not edit `manifests/`** (or you fixed Go code in `internal/kakt-cli/local/`, `bootstrap/`, `openbao/`, or `scripts/validate/`): run `make build`, then resume with the box's saved `bundleVersion`:
+       ```bash
+       BUNDLE=$(jq -r .bundleVersion ~/.kamarkat/local/default/state.json)
+       ./bin/kakt local up --name default --bundle-version "$BUNDLE"
+       ```
+     - **Resuming after a Docker VM memory bump or Pod restart when `openbao-0` is `Sealed: true`:** Because `openbao-trust-bootstrap` is already checkpointed, resuming at `boundary-04` will not re-run it; if `openbao-db-1` restarted and `openbao-0` (`0` restarts) stayed `Sealed: true`, bounce `pod/openbao-0` (`kubectl --kubeconfig ~/.kamarkat/local/default/kubeconfig -n platform-data delete pod openbao-0`) so its static seal reloads on startup before resuming with `--bundle-version "$BUNDLE"`.
+     - **Caveat:** `--bundle-version "$BUNDLE"` keeps the already-pushed charts. Any edits to `manifests/` will **not** take effect unless a new bundle is packaged or deployed.
+   - **When a `reset` IS actually needed (`./bin/kakt local reset --name <name>`):**
+     - You edited `manifests/` (Helm charts, ApplicationSets, compositions) and need `local up` (without `--bundle-version`) to package and bootstrap a fresh `dirty.<8hex>` bundle against an existing instance name (`ValidateWarmReuse` forbids switching bundles on an existing box; or use a separate `--name <other>` if resources allow).
+     - You changed Day-0 node/CNI/containerd/kind settings (`kind-config.yaml`, Cilium config, port allocations, or rotated the local CA whose `public-tls-trust` `subPath` mounts are cached by running pods).
+     - Cluster state is corrupted (e.g., Cilium `deleteQueue` stuck after an unclean Docker restart, or unrecoverable etcd/CNPG damage).
    - **Match the check to the change:**
 
 | What you changed | Minimum verification | Needs `kakt local reset`? |
 | :--- | :--- | :--- |
-| Go logic in `local/` or `bootstrap/` only | `go test -count=1 ./internal/kakt-cli/local/... ./internal/kakt-cli/bootstrap/...` + `make build` | Only if testing fresh Day-0 or `kind` node config |
-| `environment-manager` Helm templates / descriptors | `bash scripts/validate-component-descriptors.sh` (or `helm template` from `bundle-chart.sh`) + `make build` | Resume/re-run `local up` (without `--bundle-version`) to push a new `dirty.<hash>` digest |
-| Post-`boundary-02` phase / `hub-operator` secret inputs | Fix inputs/state + `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **No** — `bootstrap-mgmt` resumes from the last incomplete phase in `gitops/.state/` |
-| CNI config, `kind-config.yaml`, or corrupted Docker restart (`Cilium deleteQueue`) | `./bin/kakt local reset --name <name>` then `SKIP_PREFLIGHT=1 ./bin/kakt local up` | **Yes** — full ~45–60m cold bringup |
+| Go logic in `local/` or `bootstrap/` only | `go test -count=1 ./internal/kakt-cli/local/... ./internal/kakt-cli/bootstrap/...` + `make build` | **No** if resuming via `--bundle-version "$BUNDLE"`; **Yes** only if testing fresh Day-0 or `kind` node config |
+| Post-`boundary-02` failure / secret inputs / `openbao-0` bounce | Fix inputs/state + resume with `--bundle-version "$BUNDLE"` (`SKIP_PREFLIGHT=1` optional for dev loop) | **No** — skips re-packaging and resumes from the last incomplete phase in `gitops/.state/` |
+| `environment-manager` Helm templates / `manifests/` | `bash scripts/validate-component-descriptors.sh` (or `helm template` from `bundle-chart.sh`) + `make build` | **Yes** if testing via `kakt local up` on an existing instance (omit `--bundle-version` after `reset` to push the new `dirty.<8hex>` digest) |
+| CNI config, `kind-config.yaml`, or corrupted Docker restart (`Cilium deleteQueue`) | `./bin/kakt local reset --name <name>` then `time ./bin/kakt local up --name <name>` | **Yes** — full ~45–60m cold bringup |
 
    - **Host-side browser trust is explicit (`kakt local trust`):** Host CA installation (`mkcert -install`) and macOS loopback port forwarding (`80`/`443` → instance `18080`/`18443` via `pf` anchor `com.apple/kamarkat-local`) require interactive `sudo`/Keychain prompts. Keep `kakt local up` unprivileged and non-interactive; expose interactive host trust exclusively through `kakt local trust` (`ca`, `ports [--remove]`).
 - **In-cluster local domain & CA trust stay provider-driven (no env vars):** CoreDNS rewrite (`global.dns.internalGatewayHost`) and public CA trust (`global.tls.caTrustConfigMap`) live in box values (`provider: local` only, empty `""` on cloud) — never in local shell variables.
@@ -116,5 +130,5 @@ Even a small `local` fix sits inside a strict multi-consumer release contract. F
 | File | When to read |
 | :--- | :--- |
 | `references/architecture-and-boundaries.md` | Exact component map (`local/`, `provider_local.go`), `platform-local-infra` bridges, TLS SANs, dev bundle versioning, and provider invariants |
-| `references/resource-requirements.md` | Measured Docker VM RAM, CPU, disk, and CAPI overhead for `minimal` profile plus pre-flight VM hygiene commands |
+| `references/resource-requirements.md` | Measured Docker VM RAM, CPU, disk, and CAPI overhead plus pre-flight VM hygiene commands |
 | `references/traps.md` | Failure modes encountered building `kakt local` (single-node `RollingUpdate` deadlocks, two-cert OpenBao chains, VM resource starvation, Cilium `deleteQueue`, multi-arch OCI indexes) |

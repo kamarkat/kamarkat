@@ -709,8 +709,17 @@ func waitURLStatus(ctx context.Context, client *http.Client, url string, timeout
 	return fmt.Errorf("timed out waiting for HTTP response from %s", url)
 }
 
+func kubectlApplyArgs(kubeconfigPath string) []string {
+	// Server-side apply avoids client-side last-applied-configuration annotations,
+	// which exceed Kubernetes' 262144-byte limit on public-tls-trust (PEM + JKS).
+	return []string{
+		"--kubeconfig", kubeconfigPath,
+		"apply", "--server-side", "--field-manager=kakt-local", "--force-conflicts", "-f", "-",
+	}
+}
+
 func kubectlApplyStdin(ctx context.Context, kubeconfigPath, manifestYAML string) error {
-	cmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfigPath, "apply", "-f", "-")
+	cmd := exec.CommandContext(ctx, "kubectl", kubectlApplyArgs(kubeconfigPath)...)
 	cmd.Stdin = strings.NewReader(manifestYAML)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("kubectl apply: %w\n%s", err, strings.TrimSpace(string(out)))

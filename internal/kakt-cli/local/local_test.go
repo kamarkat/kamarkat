@@ -767,3 +767,13 @@ func TestCloudVsLocalRenderDiffAllowedPathsOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestKubectlApplyArgsUsesServerSideApply(t *testing.T) {
+	args := kubectlApplyArgs("/tmp/kc")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--kubeconfig /tmp/kc", "apply", "--server-side", "--force-conflicts", "-f -"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("kubectlApplyArgs() = %q, missing %q", joined, want)
+		}
+	}
+}

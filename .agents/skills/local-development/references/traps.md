@@ -11,6 +11,7 @@ Every entry below reflects a real failure observed while building and running `k
 - [Bridging host containers inside `platform-ops` instead of `platform-local-infra`](#bridging-host-containers-inside-platform-ops-instead-of-platform-local-infra)
 - [Mismatched registry DNS SANs vs `LocalBundleRegistry` and `argocd-tls-certs-cm`](#mismatched-registry-dns-sans-vs-localbundleregistry-and-argocd-tls-certscm)
 - [Reuse of static dirty bundle versions masks local chart edits](#reuse-of-static-dirty-bundle-versions-masks-local-chart-edits)
+- [`ValidateWarmReuse` blocks resume after Go edits or concurrent commits](#validatewarmreuse-blocks-resume-after-go-edits-or-concurrent-commits)
 - [Gating shared orchestrator code on environment variables](#gating-shared-orchestrator-code-on-environment-variables)
 - [Assuming `openbao/sign.go` `issuerFor` handles a two-cert `[intermediate, root]` chain](#assuming-openbaosigngo-issuerfor-handles-a-two-cert-intermediate-root-chain)
 - [Serializing all kubelet pulls (`serializeImagePulls: true`)](#serializing-all-kubelet-pulls-serializeimagepulls-true)
@@ -92,6 +93,22 @@ Every entry below reflects a real failure observed while building and running `k
 **Why it fails:** `git rev-parse HEAD` stays constant while working tree files change.
 
 **Instead:** Compute `0.0.0-dev.<sha>.dirty.<8hex>` (`ComputeDevBundleVersion` + `hashDirtyInputs` in `bundle_push.go`) hashing `git status --porcelain=v1 -z -uall` and the raw bytes of every changed/untracked platform file (`manifests`, `scripts`, `operators`, `cmd`, `internal`, `go.mod`, `go.sum`). Clean trees keep exact `0.0.0-dev.<sha>`; identical dirty edits get identical tags; any new edit produces a fresh immutable tag.
+
+---
+
+## `ValidateWarmReuse` blocks resume after Go edits or concurrent commits
+
+**Looks like:** You fixed a `local/` or `bootstrap/` bug (or another commit landed on `main`) while an instance already exists, and re-running `./bin/kakt local up --name default` immediately fails with:
+`Error: instance "default" already exists with different configuration (bundle="0.0.0-dev.<old>", externalGitops=false), requested (bundle="0.0.0-dev.<new>", externalGitops=false). Recreate it with: kakt local reset --name default`
+
+**Why it fails:** Omitting `--bundle-version` triggers `ComputeDevBundleVersion`, which re-hashes `HEAD` and every working-tree change (including Go files and regenerated `internal/platform/embedded/`). Because the computed tag changed, `ValidateWarmReuse` refuses warm reuse rather than silently drifting.
+
+**Instead:** If you do **not** need updated `manifests/` charts packaged, reuse the charts already pushed in the instance's local registry (`localhost:<registryPort>`) by passing the instance's saved `bundleVersion`:
+```bash
+BUNDLE=$(jq -r .bundleVersion ~/.kamarkat/local/default/state.json)
+./bin/kakt local up --name default --bundle-version "$BUNDLE"
+```
+This sets `needsLocalPackage = false`, satisfies `ValidateWarmReuse`, skips the ~4–5 min packaging step, and resumes `bootstrap-mgmt` from the last checkpoint in `gitops/.state/` (if `openbao-0` stayed `Sealed: true` after a DB restart, delete `pod/openbao-0` in `platform-data` first so its static seal reloads). Only reset (`kakt local reset --name <name>`) when you need new `manifests/` charts deployed or Day-0/`kind` cluster state recreated.
 
 ---
 
