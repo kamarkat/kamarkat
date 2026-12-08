@@ -355,12 +355,16 @@ func TestXRDRulesAndSingleDefaultCapacity(t *testing.T) {
 			if ok, msg := evalCEL(t, sp.Validations, validApp); !ok {
 				t.Fatalf("AINativeSaaS rejected valid app: %s", msg)
 			}
-			dupApp := map[string]any{
-				"tenantId": "acme", "appId": "shop", "scopeId": "acme-shop",
-				"databases": []any{map[string]any{"key": "main"}, map[string]any{"key": "main"}},
+			// Key uniqueness is the API server's list-map semantics, not CEL: a
+			// uniqueness rule written in CEL is quadratic and, unbounded, made
+			// the CRD exceed the cost budget so the XRD never established.
+			dbs := sp.Properties["databases"]
+			keys, _ := dbs["x-kubernetes-list-map-keys"].([]any)
+			if dbs["x-kubernetes-list-type"] != "map" || len(keys) != 1 || keys[0] != "key" {
+				t.Fatal("AINativeSaaS databases must be a list-map keyed on `key`, so duplicate keys are refused by the API server")
 			}
-			if ok, _ := evalCEL(t, sp.Validations, dupApp); ok {
-				t.Fatal("AINativeSaaS CEL accepted duplicate database keys")
+			if maxItems, _ := dbs["maxItems"].(int); maxItems <= 0 {
+				t.Fatal("AINativeSaaS databases must declare maxItems, or the per-entry CEL rules exceed the cost budget")
 			}
 			continue
 		}

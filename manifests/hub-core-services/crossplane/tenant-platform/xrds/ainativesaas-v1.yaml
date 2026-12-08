@@ -36,9 +36,6 @@ spec:
                 message: >-
                   scopeId is derived, not declared: it must equal
                   <tenantId>-<appId>.
-              - rule: "!has(self.databases) || self.databases.all(a, self.databases.filter(b, b.key == a.key).size() == 1)"
-                message: >-
-                  databases entries must have unique keys within the application.
               - rule: "!has(self.databases) || self.databases.all(d, self.tenantId.size() + self.appId.size() + d.key.size() <= 49)"
                 message: >-
                   tenantId, appId and database key together must not exceed 49
@@ -101,6 +98,17 @@ spec:
                 description: >-
                   Logical databases declared by this application (ADR-120).
                   Empty or omitted means no databases are provisioned.
+                # Keys are unique by the API server's own list-map semantics,
+                # not by CEL: a uniqueness rule written as all(filter()) is
+                # quadratic, and with no bound on the list the CRD was refused
+                # outright for exceeding the CEL cost budget, so the XRD never
+                # established and hub-operator could not start. The bound keeps
+                # the remaining per-entry rules (role length, openfga key)
+                # inside the budget.
+                maxItems: 16
+                x-kubernetes-list-type: map
+                x-kubernetes-list-map-keys:
+                - key
                 items:
                   type: object
                   required:
@@ -159,6 +167,8 @@ spec:
                         type: array
                         description: "Workloads allowed to reach OpenFGA HTTP and receive openfga-api-token."
                         minItems: 1
+                        maxItems: 16
+                        x-kubernetes-list-type: set
                         items:
                           type: string
                           pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
