@@ -72,7 +72,7 @@ spec:
             # never published this image; the first CI run replaces it with a
             # real digest and the workflow fails loudly if it cannot.
             - name: WORKSPACE_SYNC_IMAGE
-              value: ghcr.io/kamarkat/kamarkat/workspace-sync@sha256:bf224a1ea108b396515760a1ca3619cba6b6dec38f1f1c7ef45ec7a479f59821
+              value: ghcr.io/kamarkat/kamarkat/workspace-sync@sha256:bf97c0b7399711ffa2b8c8fd2caf3953e20f7a4f8f9265cf8714d7a48e0c60d3
             # The object-store credential and location are NOT set here. The
             # operator's own defaults are the platform convention:
             #   WORKSPACE_SYNC_SECRET  {fleetId}-sdk-secrets  (S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)
