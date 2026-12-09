@@ -11,7 +11,8 @@
 | `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, mode, and resolved ports. |
 | `kakt emu down [-n name \| --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
 | `kakt emu find-port [preferred]` | Finds an open TCP port starting from `preferred`, logging `"info port X is already in use. trying Y instead"` when busy. |
-| `kakt emu fetch <lakehouse \| postgres \| observability> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries, the full ADR-118 `lakehouse` stack, or `observability`: VictoriaMetrics and vmauth v1.152.0) into the shared cache outside instance `stateDir`. |
+| `kakt emu fetch <lakehouse \| postgres \| observability \| analytics> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries, the full ADR-118 `lakehouse` stack, `observability`: VictoriaMetrics and vmauth v1.152.0, or `analytics`: dbt 1.12.8, Cube 1.8.37, Cube Store, Node 22 and CPython 3.12) into the shared cache outside instance `stateDir`. |
+| `kakt emu analytics publish --dir d --repository r --source-uri u --commit c` | Inside a declared analytics builder workload: packs, pushes and signs an analytics artefact (see `references/analytics.md`). |
 | `kakt emu webhook send <name> [-n inst] [--event ev] [--payload json]` | Emits an HMAC-signed webhook delivery using manifest secrets through AgentGateway's `/v1/webhooks/*` route. |
 | `kakt emu check-project [dir] [--config file]` | Scans a repository and prints JSON compatibility findings (`supported`, `partial`, or `unsupported` prerequisites). |
 | `kakt install-skill kakt-emulator [dir]` | Installs this `.agents/skills/kakt-emulator/` skill bundle into `dir` (defaults to current working directory). |
@@ -58,6 +59,7 @@ capabilities:
   platformMcp: true    # /__emu/mcp endpoint
   postgres: false      # Set true to supervise pinned native PostgreSQL 18.7 without Docker (`KAKT_POSTGRES_URL`)
   lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
+  analytics: false     # Set true with an analytics: declaration for ADR-123 analytics (dbt + Cube); see references/analytics.md
 
 # Consumer apps managed as tenant workloads via PodRunner (`kakt emu up --mode release|source`)
 # Supports typed variables: ${repo}, ${binding.<KAKT_NAME>}, ${app.<name>.port.<port>},

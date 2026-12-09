@@ -31,9 +31,12 @@ package hubaccess
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/client-go/rest"
@@ -274,7 +277,8 @@ type escrowAccess struct {
 	store escrow.EscrowClient
 	// who describes the authenticated identity, for errors that have to say
 	// whose permissions were refused.
-	who string
+	who      string
+	provider string
 }
 
 // Open authenticates and returns the one implementation.
@@ -326,7 +330,7 @@ func OpenUnbound(ctx context.Context, c Coordinates) (Access, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open local file escrow for box %s: %w", c.BoxID, err)
 		}
-		return &escrowAccess{store: store, who: "local-administrator"}, nil
+		return &escrowAccess{store: store, who: "local-administrator", provider: c.Provider}, nil
 	}
 
 	machineID := strings.TrimSpace(os.Getenv("ESCROW_PROVIDER_CLIENT_ID"))
@@ -359,7 +363,7 @@ func OpenUnbound(ctx context.Context, c Coordinates) (Access, error) {
 					"for access to escrow project %s at %s",
 					s.Email, openErr, c.EscrowProjectID, c.EscrowURL)
 			}
-			return &escrowAccess{store: store, who: s.Email}, nil
+			return &escrowAccess{store: store, who: s.Email, provider: c.Provider}, nil
 		case machineID == "":
 			// No session and no machine identity: report the human case, which is
 			// the one an operator can act on.
@@ -373,8 +377,9 @@ func OpenUnbound(ctx context.Context, c Coordinates) (Access, error) {
 			"authenticate: %w", err)
 	}
 	return &escrowAccess{
-		store: store,
-		who:   "the machine identity in ESCROW_PROVIDER_CLIENT_ID",
+		store:    store,
+		who:      "the machine identity in ESCROW_PROVIDER_CLIENT_ID",
+		provider: c.Provider,
 	}, nil
 }
 
@@ -465,7 +470,78 @@ func (a *escrowAccess) Kubeconfig(ctx context.Context, id Identity) (string, err
 			"bootstrapping has none. For that case pass --kubeconfig explicitly; there is no "+
 			"credential to fall back to", id.ClusterName, id.BoxID)
 	}
+	if a.provider == constants.ProviderLocal && os.Getenv("KUBERNETES_SERVICE_HOST") == "" {
+		payload = rewriteLocalSpokeKubeconfig(ctx, id.ClusterName, payload, capdLBHostPort)
+	}
 	return payload, nil
+}
+
+// rewriteLocalSpokeKubeconfig translates a CAPD spoke's in-network HAProxy endpoint
+// (for example https://172.18.0.5:6443, unreachable from macOS Docker Desktop) to
+// the published host port on 127.0.0.1 for host-side CLI callers while leaving the
+// escrowed in-cluster copy intact.
+func rewriteLocalSpokeKubeconfig(ctx context.Context, clusterName, payload string, lookupPort func(context.Context, string) string) string {
+	if strings.TrimSpace(clusterName) == "" || lookupPort == nil {
+		return payload
+	}
+	cfg, err := clientcmd.Load([]byte(payload))
+	if err != nil {
+		return payload
+	}
+	needsHostRewrite := false
+	for _, cl := range cfg.Clusters {
+		u, err := url.Parse(strings.TrimSpace(cl.Server))
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		h := u.Hostname()
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			needsHostRewrite = true
+			break
+		}
+	}
+	if !needsHostRewrite {
+		return payload
+	}
+	hostPort := strings.TrimSpace(lookupPort(ctx, clusterName))
+	if hostPort == "" {
+		return payload
+	}
+	for _, cl := range cfg.Clusters {
+		u, err := url.Parse(strings.TrimSpace(cl.Server))
+		if err != nil {
+			continue
+		}
+		h := u.Hostname()
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			cl.Server = "https://127.0.0.1:" + hostPort
+		}
+	}
+	rewritten, err := clientcmd.Write(*cfg)
+	if err != nil {
+		return payload
+	}
+	return string(rewritten)
+}
+
+func capdLBHostPort(ctx context.Context, clusterName string) string {
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tctx, "docker", "port", clusterName+"-lb", "6443/tcp").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		idx := strings.LastIndex(line, ":")
+		if idx >= 0 && idx+1 < len(line) {
+			port := strings.TrimSpace(line[idx+1:])
+			if port != "" {
+				return port
+			}
+		}
+	}
+	return ""
 }
 
 func (a *escrowAccess) Kubernetes(ctx context.Context, id Identity) (*rest.Config, string, func(), error) {

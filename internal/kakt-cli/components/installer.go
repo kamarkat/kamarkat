@@ -7,10 +7,19 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/constants"
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/versions"
+)
+
+const (
+	repoServerProbeInitialDelaySeconds = 30
+	repoServerProbePeriodSeconds       = 15
+	repoServerProbeTimeoutSeconds      = 10
+	repoServerProbeFailureThreshold    = 6
 )
 
 // Installer plants the Day-0 ArgoCD seed on the management cluster.
@@ -140,6 +149,14 @@ func (i *Installer) InstallArgoCD(ctx context.Context) error {
 		"--kubeconfig", i.Kubeconfig,
 		"--set", "repoServer.env[0].name=ARGOCD_EXEC_TIMEOUT",
 		"--set", "repoServer.env[0].value=600s",
+		"--set", "repoServer.readinessProbe.initialDelaySeconds=30",
+		"--set", "repoServer.readinessProbe.periodSeconds=15",
+		"--set", "repoServer.readinessProbe.timeoutSeconds=10",
+		"--set", "repoServer.readinessProbe.failureThreshold=6",
+		"--set", "repoServer.livenessProbe.initialDelaySeconds=30",
+		"--set", "repoServer.livenessProbe.periodSeconds=15",
+		"--set", "repoServer.livenessProbe.timeoutSeconds=10",
+		"--set", "repoServer.livenessProbe.failureThreshold=6",
 		// Server-side DIFF, not just server-side apply.
 		//
 		// Applications here sync with ServerSideApply=true, which never writes
@@ -185,6 +202,65 @@ func (i *Installer) InstallArgoCD(ctx context.Context) error {
 
 	fmt.Println("[postboot] ✓ argocd ready")
 	return nil
+}
+
+// EnsureArgoCDRepoServerProbes raises live argocd-repo-server probe budgets
+// to match InstallArgoCD / platform-argocd.yaml if the deployment is still on
+// the 1s upstream defaults so ArgoCD can survive long enough to self-sync.
+func EnsureArgoCDRepoServerProbes(ctx context.Context, kubeconfig string) error {
+	out, err := exec.CommandContext(ctx, "kubectl",
+		"--kubeconfig", kubeconfig,
+		"-n", constants.NamespaceOps,
+		"get", "deployment", "argocd-repo-server",
+		"-o", `jsonpath={.spec.template.spec.containers[?(@.name=="repo-server")].livenessProbe.timeoutSeconds},{.spec.template.spec.containers[?(@.name=="repo-server")].readinessProbe.timeoutSeconds}`,
+	).CombinedOutput()
+	if err != nil {
+		if strings.Contains(string(out), "NotFound") {
+			return nil
+		}
+		return fmt.Errorf("read argocd-repo-server probes: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	if !repoServerProbeNeedsUpdate(string(out)) {
+		return nil
+	}
+
+	probeSpec := fmt.Sprintf(
+		`{"initialDelaySeconds":%d,"periodSeconds":%d,"timeoutSeconds":%d,"failureThreshold":%d}`,
+		repoServerProbeInitialDelaySeconds,
+		repoServerProbePeriodSeconds,
+		repoServerProbeTimeoutSeconds,
+		repoServerProbeFailureThreshold,
+	)
+	patch := fmt.Sprintf(
+		`{"spec":{"template":{"spec":{"containers":[{"name":"repo-server","livenessProbe":%s,"readinessProbe":%s}]}}}}`,
+		probeSpec, probeSpec,
+	)
+	patchOut, err := exec.CommandContext(ctx, "kubectl",
+		"--kubeconfig", kubeconfig,
+		"-n", constants.NamespaceOps,
+		"patch", "deployment", "argocd-repo-server",
+		"--type=strategic",
+		"-p", patch,
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("patch argocd-repo-server probes: %w\n%s", err, strings.TrimSpace(string(patchOut)))
+	}
+	fmt.Println("[local] ✓ Updated argocd-repo-server probe floor to match platform-argocd")
+	return nil
+}
+
+func repoServerProbeNeedsUpdate(raw string) bool {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) != 2 {
+		return true
+	}
+	for _, p := range parts {
+		v, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || v < repoServerProbeTimeoutSeconds {
+			return true
+		}
+	}
+	return false
 }
 
 // Cilium CNI is now managed by CAPI ClusterResourceSet per ADR-041.

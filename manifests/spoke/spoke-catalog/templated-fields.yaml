@@ -212,6 +212,17 @@
   # The spoke's credentials live in ITS hub's OpenBao.
   fields:
     - replaceAll: {from: dev.nutgraf.in, with: '{{ .Values.global.hubDomain }}'}
+    - path: [spec, provider, vault, caProvider]
+      type: raw
+      value: |-
+        {{- $cm := dig "tls" "caTrustConfigMap" "" .Values.global }}
+        {{- if $cm }}
+        caProvider:
+          type: ConfigMap
+          name: {{ $cm | quote }}
+          namespace: cert-manager
+          key: ca-certificates.crt
+        {{- end }}
 
 - kind: ExternalSecret
   name: hetzner-dns-credentials

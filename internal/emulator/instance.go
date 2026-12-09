@@ -34,6 +34,11 @@ type Endpoints struct {
 	// ObservabilityQuery is the application query route (ADR-078 addendum 12 §4),
 	// present when an app declares telemetry.query.
 	ObservabilityQuery string `json:"observabilityQueryUrl,omitempty"`
+	// Analytics (ADR-123, capabilities.analytics): Cube's REST API, the local
+	// OCI registry for artefacts, and the builder-workload signing endpoint.
+	AnalyticsCube     string `json:"analyticsCubeUrl,omitempty"`
+	AnalyticsRegistry string `json:"analyticsRegistry,omitempty"`
+	AnalyticsSigning  string `json:"analyticsSigningUrl,omitempty"`
 	MCP                  string `json:"mcpUrl,omitempty"`
 	Lakekeeper           string `json:"lakekeeperUrl,omitempty"`
 	LakekeeperCatalog    string `json:"lakekeeperCatalogUrl,omitempty"`

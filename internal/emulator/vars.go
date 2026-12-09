@@ -109,6 +109,9 @@ func ValidateConfig(cfg Config) error {
 			return fmt.Errorf("databases[%q].pooler.maxConnections must be at least 1 (got %d)", k, *db.Pooler.MaxConnections)
 		}
 	}
+	if err := validateAnalyticsConfig(cfg); err != nil {
+		return err
+	}
 	mode := cfg.EffectiveMode()
 	if mode != ModeRelease && mode != ModeSource {
 		return fmt.Errorf("invalid mode %q (expected %q or %q)", cfg.Mode, ModeRelease, ModeSource)

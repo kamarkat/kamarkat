@@ -1,0 +1,17 @@
+cubes:
+  - name: orders
+    sql_table: "{COMPILE_CONTEXT.security_context.schema}.orders"
+    measures:
+      - name: count
+        type: count
+      - name: total
+        sql: amount
+        type: sum
+    dimensions:
+      - name: scope
+        sql: scope
+        type: string
+      - name: order_key
+        sql: order_key
+        type: string
+        primary_key: true

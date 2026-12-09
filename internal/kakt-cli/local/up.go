@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/binaries"
@@ -449,6 +450,9 @@ func BuildInstanceEnv(st *InstanceState) []string {
 	if dir, err := InstanceDir(st.Name); err == nil {
 		overrides["KAKT_LOCAL_REGISTRY_CA"] = filepath.Join(RegistryCADir(dir), "ca.crt")
 		overrides["KAKT_LOCAL_REGISTRY_HOST"] = LocalRegistryServiceHost()
+		if st.Ports.Registry > 0 {
+			overrides["KAKT_LOCAL_REGISTRY_PORT"] = strconv.Itoa(st.Ports.Registry)
+		}
 	}
 	var env []string
 	for _, entry := range os.Environ() {

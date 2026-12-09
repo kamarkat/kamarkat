@@ -67,6 +67,10 @@ oidcIssuer: ""
 # field of the issuer's discovery document, and issuers exist that publish
 # elsewhere and return 404 for the conventional path. Set this whenever the
 # issuer's own discovery document disagrees with the default.
+# Box-supplied public TLS trust ConfigMap (for example public-tls-trust in local mode),
+# replicated into tenant namespaces so SecretStore validates the hub Gateway CA.
+caTrustConfigMap: ""
+
 oidcJwksUrl: ""
 
 # Extra OIDC scopes the environment's issuer needs, beyond openid/profile/email.

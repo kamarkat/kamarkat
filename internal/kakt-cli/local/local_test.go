@@ -709,6 +709,7 @@ func TestCloudVsLocalRenderDiffAllowedPathsOnly(t *testing.T) {
 		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[2].value": true, // hubDomain
 		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[3].value": true, // oidcIssuer
 		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[4].value": true, // jwksURI
+		"ApplicationSet/platform-ops/tenant-app-spoke-provisioning.spec.template.spec.sources[0].helm.parameters[6].value": true, // caTrustConfigMap
 		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[0].value":          true, // id.<hubDomain>
 		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[1].value":          true, // id.<hubDomain>
 		"ApplicationSet/platform-ops/04-tenant-services-multi.spec.template.spec.source.helm.parameters[2].value":          true, // id.<hubDomain>

@@ -128,6 +128,23 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 					findings["observability/artifacts"] = CompatibilityFinding{Feature: "observability/artifacts", Status: "supported", Note: "Pinned VictoriaMetrics and vmauth are cached and verified", File: resolvedCfgPath}
 				}
 			}
+			if cfg.Capabilities.Analytics {
+				// The same declaration check `kakt emu up` makes before starting.
+				if vErr := validateAnalyticsConfig(cfg); vErr != nil {
+					findings["analytics/config"] = CompatibilityFinding{Feature: "analytics/config", Status: "unsupported", Note: vErr.Error(), File: resolvedCfgPath}
+				} else {
+					findings["analytics/config"] = CompatibilityFinding{Feature: "analytics/config", Status: "supported", Note: "The analytics declaration is within the platform's bounds", File: resolvedCfgPath}
+				}
+				// The same cache check `kakt emu up` makes before starting.
+				if _, aErr := ResolveCachedAnalyticsRuntime(); aErr != nil {
+					findings["analytics/artifacts"] = CompatibilityFinding{Feature: "analytics/artifacts", Status: "unsupported", Note: aErr.Error(), File: resolvedCfgPath}
+				} else {
+					findings["analytics/artifacts"] = CompatibilityFinding{Feature: "analytics/artifacts", Status: "supported", Note: "Pinned Node, CPython, dbt, Cube and Cube Store are cached and verified", File: resolvedCfgPath}
+				}
+				if _, pErr := ResolveCachedPostgresDir(cfg); pErr != nil {
+					findings["analytics/postgres"] = CompatibilityFinding{Feature: "analytics/postgres", Status: "unsupported", Note: pErr.Error(), File: resolvedCfgPath}
+				}
+			}
 		}
 		if cErr == nil && cfg.Capabilities.Lakehouse {
 			lakehouseDetected = true

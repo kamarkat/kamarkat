@@ -54,6 +54,8 @@ func newAppCmd() *cobra.Command {
 		"Root of the tenant's GitOps repository (holds environments/<env>/values.yaml)")
 	cmd.AddCommand(newAppSecretsCmd())
 	cmd.AddCommand(newAppHostsCmd())
+	cmd.AddCommand(newAppPublishCmd())
+	cmd.AddCommand(newAppDeployCmd())
 	return cmd
 }
 
@@ -616,4 +618,109 @@ Copy it to .env beside it for the values, then supply them with
 			return nil
 		},
 	}
+}
+
+func newAppPublishCmd() *cobra.Command {
+	var opts app.PublishOptions
+	cmd := &cobra.Command{
+		Use:          "publish",
+		Short:        "Package a workload chart and push it to an OCI registry",
+		SilenceUsage: true,
+		Long: `Package a workload Helm chart with its image digest as appVersion and push it
+to an OCI registry, without calling helm directly.
+
+In kakt local mode (under kakt local run or a local box), references to the
+in-cluster registry host are automatically pushed through the host loopback
+port using the instance registry CA.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := app.PublishChart(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if res.Digest != "" {
+				fmt.Fprintf(out, "[app-publish] ✓ %s@%s -> %s (%s)\n",
+					res.ChartName, res.Version, res.Registry, res.Digest)
+			} else {
+				fmt.Fprintf(out, "[app-publish] ✓ %s@%s -> %s\n",
+					res.ChartName, res.Version, res.Registry)
+			}
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&opts.ChartDir, "chart", "", "Path to the workload Helm chart directory (required)")
+	f.StringVar(&opts.Version, "version", "", "Chart version to publish (defaults to <version>-rc.<shortSha> from git)")
+	f.StringVar(&opts.AppVersion, "app-version", "", "Image digest or appVersion to stamp onto the packaged chart")
+	f.StringVar(&opts.Registry, "registry", "", "Target OCI chart registry URL (e.g. oci://ghcr.io/acme-inc/charts) (required)")
+	f.StringVar(&opts.CAFile, "ca-file", "", "Optional TLS CA certificate file for the OCI registry")
+	f.BoolVar(&opts.DependencyUpdate, "dependency-update", true, "Run Helm dependency update while packaging")
+	_ = cmd.MarkFlagRequired("chart")
+	_ = cmd.MarkFlagRequired("registry")
+	return cmd
+}
+
+func newAppDeployCmd() *cobra.Command {
+	var opts app.DeployOptions
+	var gitopsDir string
+	cmd := &cobra.Command{
+		Use:          "deploy",
+		Short:        "Pin a workload chart version in GitOps (and optionally publish --chart first)",
+		SilenceUsage: true,
+		Long: `Update environments/<env>/<app>/<workload>/Chart.yaml with the target chart
+version, commit, and push to the box's GitOps repository.
+
+When --chart is provided, packages and pushes the chart to the OCI registry
+first (inheriting the workload's Chart.yaml dependency repository unless
+--registry overrides it), then pins and commits the resulting version.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts.GitopsDir = appRepoRoot
+			if strings.TrimSpace(gitopsDir) != "" {
+				opts.GitopsDir = gitopsDir
+			}
+			res, err := app.DeployWorkload(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if res.Published != nil {
+				fmt.Fprintf(out, "[app-deploy] ✓ published %s@%s (%s)\n",
+					res.Published.ChartName, res.Published.Version, res.Published.Registry)
+			}
+			if opts.DryRun {
+				fmt.Fprintf(out, "dry run: would pin %s/%s/%s to %s (%s)\n",
+					opts.Environment, opts.AppID, res.Workload, res.Version, res.Registry)
+				return nil
+			}
+			if !res.Changed {
+				fmt.Fprintf(out, "[app-deploy] %s/%s/%s already pinned at %s\n",
+					opts.Environment, opts.AppID, res.Workload, res.Version)
+				return nil
+			}
+			if res.Pushed {
+				fmt.Fprintf(out, "[app-deploy] ✓ pinned %s/%s/%s -> %s and pushed to GitOps\n",
+					opts.Environment, opts.AppID, res.Workload, res.Version)
+			} else {
+				fmt.Fprintf(out, "[app-deploy] ✓ pinned %s/%s/%s -> %s (committed locally, not pushed)\n",
+					opts.Environment, opts.AppID, res.Workload, res.Version)
+			}
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&gitopsDir, "gitops-dir", "", "Root of the tenant's GitOps repository (overrides --repo)")
+	f.StringVar(&opts.Environment, "env", "", "Target environment (required)")
+	f.StringVar(&opts.AppID, "app", "", "Application id under environments/<env>/ (required)")
+	f.StringVar(&opts.Workload, "workload", "", "Workload name (defaults to --chart name when --chart is set)")
+	f.StringVar(&opts.Version, "version", "", "Chart version to pin (or to publish when --chart is set)")
+	f.StringVar(&opts.Registry, "registry", "", "Override the OCI chart repository URL")
+	f.StringVar(&opts.ChartDir, "chart", "", "Optional workload Helm chart directory to package and push before pinning")
+	f.StringVar(&opts.AppVersion, "app-version", "", "Image digest or appVersion when packaging --chart")
+	f.StringVar(&opts.CAFile, "ca-file", "", "Optional TLS CA certificate file when pushing --chart")
+	f.BoolVar(&opts.DependencyUpdate, "dependency-update", true, "Run Helm dependency update when packaging --chart")
+	f.BoolVar(&opts.DryRun, "dry-run", false, "Report what would change without modifying or pushing")
+	f.BoolVar(&opts.NoPush, "no-push", false, "Commit the pinned version locally without pushing to git remote")
+	_ = cmd.MarkFlagRequired("env")
+	_ = cmd.MarkFlagRequired("app")
+	return cmd
 }

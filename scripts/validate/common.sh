@@ -316,8 +316,23 @@ ensure_spoke_kubeconfig() {
         return 1
     fi
     SPOKE_KUBECONFIG="$_SPOKE_KC_TMP"
-    kubectl --kubeconfig="$SPOKE_KUBECONFIG" cluster-info >/dev/null 2>&1 || return 1
-    return 0
+    if kubectl --kubeconfig="$SPOKE_KUBECONFIG" cluster-info >/dev/null 2>&1; then
+        return 0
+    fi
+    # CAPD spokes on macOS Docker Desktop expose their HAProxy LB on 127.0.0.1:<port>
+    # while the hub-side CAPI kubeconfig names the internal Docker bridge IP (172.18.x.x:6443).
+    if command -v docker >/dev/null 2>&1; then
+        local lb_port
+        lb_port=$(docker port "${SPOKEPOOL_NAME}-lb" 6443/tcp 2>/dev/null | sed -n 's/.*:\([0-9]*\)$/\1/p' | head -n1 || true)
+        if [[ -n "$lb_port" ]]; then
+            sed -i.bak -E "s|(server: )https://[^[:space:]]+|\1https://127.0.0.1:${lb_port}|" "$_SPOKE_KC_TMP"
+            rm -f "${_SPOKE_KC_TMP}.bak"
+            if kubectl --kubeconfig="$SPOKE_KUBECONFIG" cluster-info >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+    fi
+    return 1
 }
 
 cleanup_spoke_kubeconfig() { [[ -n "$_SPOKE_KC_TMP" ]] && rm -f "$_SPOKE_KC_TMP"; }

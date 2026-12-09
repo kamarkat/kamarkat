@@ -37,6 +37,7 @@ type PostgresArtifact struct {
 // with one isolated database and role per declared databases[] key (ADR-120 §6).
 type PostgresSupervisor struct {
 	URL          string
+	AdminURL     string // superuser; capabilities.analytics provisions its own database with it
 	DatabaseURLs map[string]string
 	DatabaseKeys []string
 	TenantID     string
@@ -231,6 +232,7 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 		}
 		return &PostgresSupervisor{
 			URL:          resolvedExternalURL,
+			AdminURL:     resolvedExternalURL,
 			DatabaseURLs: urls,
 			DatabaseKeys: dbKeys,
 			TenantID:     cfg.TenantID,
@@ -238,7 +240,7 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 			Managed:      false,
 		}, nil
 	}
-	if len(dbKeys) == 0 {
+	if len(dbKeys) == 0 && !cfg.Capabilities.Analytics {
 		return nil, nil
 	}
 
@@ -308,6 +310,7 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 	}
 
 	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port)
+	sup.AdminURL = adminURL
 	if err := pingPostgresURL(ctx, adminURL, 15*time.Second); err != nil {
 		sup.Stop()
 		return nil, fmt.Errorf("supervised postgres failed readiness (%w); logs:\n%s", err, strings.TrimSpace(logBuf.String()))

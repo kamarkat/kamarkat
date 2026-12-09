@@ -137,7 +137,7 @@ func buildCompiledRoutes(cfg Config, appPorts AppPortTable) ([]CompiledRoute, er
 	return out, nil
 }
 
-func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable, obs *ObservabilitySupervisor) error {
+func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable, obs *ObservabilitySupervisor, an *AnalyticsSupervisor) error {
 	if len(cfg.Apps) == 0 {
 		return nil
 	}
@@ -197,6 +197,11 @@ func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *Pod
 		podName := "app-" + app.Name
 		if err := applyTelemetry(app, podName, &target, obs); err != nil {
 			return err
+		}
+		if an != nil {
+			if err := an.ApplyToApp(app, podName, &target); err != nil {
+				return err
+			}
 		}
 		pr.RegisterAppPod(cfg.Namespace, podName, target, primaryPort, localPorts, portEnvMap)
 

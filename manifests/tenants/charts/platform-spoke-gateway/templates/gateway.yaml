@@ -1,4 +1,5 @@
 {{- include "platform-spoke-gateway.requirements" . }}
+{{- if or .Values.publicHosts .Values.observability.viewer.audience .Values.preview.domain }}
 # The spoke's shared public TLS-termination Gateway. ONE object, ONE owner.
 #
 # WHY THIS CHART EXISTS AT ALL (ADR-096)
@@ -108,3 +109,4 @@ spec:
         namespaces:
           from: Same
   {{- end }}
+{{- end }}

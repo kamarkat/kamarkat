@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kamarkat/kamarkat/internal/platform/analytics"
 	plakehouse "github.com/kamarkat/kamarkat/internal/platform/lakehouse"
 	"gopkg.in/yaml.v3"
 )
@@ -46,6 +47,7 @@ type Config struct {
 	Capabilities       CapabilitiesConfig           `yaml:"capabilities" json:"capabilities"`
 	Databases          []DatabaseDecl               `yaml:"databases,omitempty" json:"databases,omitempty"`
 	Lakehouse          LakehouseConfig              `yaml:"lakehouse,omitempty" json:"lakehouse,omitempty"`
+	Analytics          *analytics.Declaration       `yaml:"analytics,omitempty" json:"analytics,omitempty"` // ADR-123 §1; workloads are app names
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	Apps               []AppSpec                    `yaml:"apps,omitempty" json:"apps,omitempty"`
@@ -187,6 +189,9 @@ type CapabilitiesConfig struct {
 	PlatformMCP   bool  `yaml:"platformMcp" json:"platformMcp"`
 	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
 	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
+	// Analytics runs ADR-123's analytics capability; it needs the analytics:
+	// declaration.
+	Analytics bool `yaml:"analytics" json:"analytics"`
 }
 
 // LakehouseConfig configures the optional ADR-118 Iceberg lakehouse capability.

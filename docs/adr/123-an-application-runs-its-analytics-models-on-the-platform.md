@@ -1,7 +1,7 @@
 # ADR-123: An application runs its analytics models on the platform
 
 **Date:** 2026-12-08
-**Status:** Accepted as design (2026-12-08), revision 5; not implemented. Stage 1 is `kakt emu` (§9), Stage 2 is managed clusters.
+**Status:** Accepted as design (2026-12-08), revision 6. Stage 1, `kakt emu` (§9), is implemented. Stage 2, managed clusters, is not.
 - Revision 1 was rejected at design review on 2026-12-08. The review approved the architecture and ownership boundaries, including the new controller, and required four corrections:
   - a production-stable dbt;
   - Cube's production cache and queue;
@@ -21,6 +21,16 @@
   - what per-application limits do and don't isolate (§8);
   - structured source-repository matching (§4a);
   - Cube Store as a deliberately minimal, capacity-bounded topology (§7).
+- Revision 6 (2026-12-09, the platform owner's decision) answers Waypoint's requests from building against Stage 1:
+  - source repositories in any organisation on a declared host (§4a);
+  - both build bounds and the retention boundary in the dbt project, and the landing id from `raw.append` (§3, §6);
+  - retention that a build can rely on (§3, §6);
+  - results cached until the build changes (§7);
+  - the signing call on clusters (§4a);
+  - an artefact format an independent builder reproduces byte for byte (§4);
+  - scoped joins (§4a);
+  - the retention ceiling (§3);
+  - tenant ids that aren't DNS labels, and names for long ids (§2).
 **Amends:** ADR-118 (the analytics database is not the lakehouse's; its projection cluster is renamed), ADR-119 (`kakt emu` gains the capability), ADR-120 (an analytics database is not a declared database and has three roles)
 **Relates to:** ADR-066 (selectable capabilities), ADR-078 (observability), ADR-112 (each platform application owns its PostgreSQL cluster), ADR-117 (OpenBao), ADR-121 (an application's own authorizer); Waypoint ADR-077 (business analytics)
 **Requested by:** Waypoint, in `.agents/spec/analytics/analytics-capability-request.md` and `analytics-delivery-request.md`
@@ -92,6 +102,8 @@
 | `tenant_<t>_<a>_dbt` | Read `raw`; create and own each model set's schemas | The platform's dbt runs for this application |
 | `tenant_<t>_<a>_cube` | Read only the serving schemas of Ready model sets | This application's Cube |
 
+- **Names.** On a managed cluster, tenant and application ids are DNS labels (they form the namespace, ADR-088), and the names above use them as they are. An id the emulator accepts that isn't a DNS label (its own `local_tenant`) contributes a label instead: lowercased, each run of other characters made `-`, and the first 8 hex digits of the id's SHA-256 appended. The label is stable and unique per id.
+- **Length.** A name that fits PostgreSQL's 63-byte limit is used whole. A longer pair of ids is cut to fit and gets the first 12 hex digits of the SHA-256 of both ids, so the names stay unique and stable, and every id the platform accepts can declare analytics. Waypoint's 26-character ULID application ids need this on clusters too.
 - **Separation:**
   - `CONNECT` is revoked from `PUBLIC`, as in ADR-120;
   - no role reaches another application's database;
@@ -119,11 +131,15 @@
     - **It is `SECURITY DEFINER`, owned by a dedicated non-login role,** `tenant_<t>_<a>_raw_owner`. That role holds only `INSERT` on the two tables, and `SELECT` on the registry to compare digests.
     - Its `search_path` is fixed to `raw, pg_catalog, pg_temp`, with `pg_temp` last. Every object it references is schema-qualified, and no role but the owner can create in `raw`.
     - `EXECUTE` is revoked from `PUBLIC` and granted only to the ingest role.
-    - Repeating a key with the same digest does nothing.
+    - It returns the landing transaction's id (`xid8`), comparable with a build's watermark (§6).
+    - Repeating a key with the same digest lands nothing and returns the id the fact originally landed with.
     - Repeating it with a different digest fails, with the key named.
 - **Partitioning and retention are the platform's.**
-  - `raw.facts` is partitioned by ingestion time, and the platform creates partitions ahead.
-  - It drops partitions older than the declared retention.
+  - `raw.facts` is partitioned by ingestion day, and the platform creates partitions ahead.
+  - It drops whole partitions older than the declared retention, and nothing else.
+  - **The retention boundary:** the transaction that drops partitions records the boundary it applied. Every fact that landed before the boundary has been dropped, and no fact at or after it ever is. The boundary only moves forward.
+  - **Retention never runs during a build.** Retention and an application's builds hold the same advisory lock in its analytics database, so a build never sees a fact dropped while it runs (§6).
+  - **Ceiling:** `retentionDays` and `idempotencyHorizonDays` are at most 800 (two years plus lateness, one partition per ingestion day).
 - **The idempotency horizon is declared, and is at least the retention.**
   - The application declares how long a producer may replay a key: its idempotency horizon.
   - A registry row is kept until both its fact's partition has been dropped and the horizon has passed. Registry rows may outlive their facts; a fact never outlives its registry row.
@@ -147,6 +163,15 @@
   - each failure named: contract violation, failed model, failed test (named), Cube load error, or digest mismatch.
   - Every failure is hard; nothing partial is served.
 - **Several at once.** Each model set builds into its own schemas, `ms_<digest prefix>`, and never shares a physical object with another.
+- **The format is published, so an independent builder reproduces the digest byte for byte.** The consumer contract (`kakt emu install-skill`, `references/analytics.md`) states every rule; the shared package's packer is its reference implementation.
+  - **Layout:**
+    - `analytics.json`, written by the builder;
+    - `dbt/`;
+    - `cube/`;
+    - an optional `app/`, the application's own files, which are inside the digest and never read by the platform.
+  - **The layer:** an uncompressed USTAR tar with fixed header bytes and sorted entries. It isn't compressed because compressed output differs between implementations.
+  - **The manifest:** exact OCI manifest bytes with an empty config.
+  - **Platform-injected files:** the platform injects the `kamarkat` dbt source and the schema naming at build. A project may ship its own copy, so it parses offline, and the platform's replaces it.
 - **Deleting it** is ordered by a finalizer:
   1. Cube stops serving its digest, and it leaves the registry;
   2. no new build starts for it;
@@ -165,6 +190,11 @@ A digest establishes what an artefact is, not who built it. The platform runs an
      - **a CI workflow:** the certificate issuer and exact workflow identity, verified by Sigstore keyless signing; or
      - **a builder workload in the box:** its namespace and ServiceAccount. It signs through a per-application signing key in OpenBao's transit engine, which it authenticates to with its own ServiceAccount token. The key never leaves OpenBao, and only that workload may use it. The controller verifies with the key's public half.
    - Each application also declares the **source repositories** its builders may build from, as a structured rule: a Git host and an organisation path. Repositories created at runtime under that organisation need no declaration.
+   - **Or a Git host in any organisation** (`anyOrganisation: true`), where the builder alone is the trust anchor. It serves an application whose repositories are created in its customers' own organisations. The builder must then rebuild the artefact from a release the application has verified, rather than trust the source's CI. Every other check still applies.
+   - **The signing call is the same everywhere.** The builder workload sends `POST /v1/sign` with its own projected token (audience `analytics-signing`), naming an artefact already in the registry and its source.
+     - The platform authenticates the token, refuses an undeclared builder, and signs the provenance with the builder's identity taken from the token, never from the request.
+     - It then publishes the attestation beside the artefact.
+     - On clusters the signing key is the application's OpenBao transit key; `kakt emu` uses a per-instance key.
    - **Matching is by path segment, never by string prefix:**
      - the provenance's repository URI is normalised first: scheme `https`, host lowercased and without port or user information, no trailing slash or `.git`, and no empty, `.` or `..` segment and no percent-encoding (any of those is refused rather than repaired);
      - it matches only if its host equals the declared host, and its leading path segments equal the declared organisation path, segment for segment, followed by at least one more segment;
@@ -176,7 +206,8 @@ A digest establishes what an artefact is, not who built it. The platform runs an
    - Its source repository must match the declared prefix.
 3. **Its contents are confined to what the platform can bound:**
    - **Cube models:** YAML only. JavaScript model files execute in Cube's process, so they are refused.
-   - **Every cube exposes a dimension named `scope`.** A model with a cube that lacks one is refused (§7a).
+   - **Every cube exposes a dimension named `scope`, and it stays public.** A model with a cube that lacks one is refused (§7a).
+   - **Every join equates the two cubes' scopes:** `{CUBE}.scope = {other}.scope AND (<condition>)`. The scope filter (§7a) applies to the cubes a query names; this keeps a cube that a join passes through, but the query doesn't name, in the same scope. `meta`, and `public: false` on a cube only joins reach, are allowed.
    - **dbt:**
      - no Python models;
      - packages vendored in the artefact and pinned by its lock file;
@@ -213,10 +244,18 @@ Failure at any step is a named admission failure, and nothing from the artefact 
   - it includes exactly the facts with `ingested_xid < W`;
   - a fact whose transaction was not resolved when the build began is in the next build;
   - the watermark is exact in transaction order. It concerns ingestion only; event-time closure is the application's.
+- **The build's bounds reach its models.**
+  - The dbt project reads the two watermarks as variables, `kamarkat_watermark` and `kamarkat_previous_watermark` (null on the first build), and the two retention boundaries, `kamarkat_retention_boundary` and `kamarkat_previous_retention_boundary` (null until a drop).
+  - It reads facts through the platform's `kamarkat` source:
+    - `facts` holds those below W;
+    - `facts_since_last_build` holds those at or above the previous W.
+  - Facts dropped since the previous build are exactly those that landed between the two retention boundaries.
+  - All four values equal what `_build` records.
+  - A build holds the retention lock from reading its bounds until its swap commits (§3).
 - **Correcting earlier results is the model provider's.** The watermark says which facts a build read. When a late but permitted fact arrives, revising entities and aggregates computed earlier is the job of the application's models (Waypoint ADR-077), not the platform's.
 - **Builds are swapped, never edited in place.**
   - dbt builds into the model set's next schema, starting from a copy of the current one for incremental models, and runs every test there.
-  - On success, one transaction makes it current and writes the build record (`_build`: build id, watermark, finished-at) into it.
+  - On success, one transaction makes it current and writes the build record into it. `_build` holds the build id, the watermark and the previous watermark, the retention boundary and the previous boundary, and finished-at.
   - A failed build leaves the current one serving and is reported.
 - **Tying a result to its build.**
   - The platform's Cube configuration adds a `watermark` member to every served cube, read from `_build` in the same statement as the data.
@@ -245,6 +284,11 @@ Failure at any step is a named admission failure, and nothing from the artefact 
     - After the volume is permanently lost, the platform starts Cube Store on a new, empty volume. Cube rebuilds its runtime state, and queries and refreshes resume against the authoritative analytics databases.
     - What is lost is cache warmth and in-flight queued queries, which callers retry.
   - **The cache and queue are Cube Store's** (`cacheAndQueueDriver: cubestore`), shared by every instance of the stack and surviving an API instance's restart.
+  - **Results are cached until the build changes.**
+    - The platform sets each served cube's refresh key to its serving build's watermark. A refresh key declared by a model is refused.
+    - Cube 1.8 revalidates refresh keys in the background, so a query just after a swap may still be answered from the previous build.
+    - Its `watermark` member names that build, and the new build is served within seconds.
+    - An application decides whether a result includes a fact by comparing the watermark with the fact's landing id, never by time.
   - **Failure contract, stated without HA:**
     - open-source Cube Store replicates no node, and any node being down is a complete Cube Store outage (Cube's production guidance);
     - so if the Cube Store pod, its router, its worker or its volume is unavailable, **all analytics serving on that managed cluster is unavailable** until it returns;
@@ -316,6 +360,8 @@ Failure at any step is a named admission failure, and nothing from the artefact 
   - no resource-limit enforcement;
   - network isolation by the emulator's own policy guard, not Cilium;
   - artefacts from the emulator's local registry, signed with the emulator's own key (§4a);
+  - Postgres with trust authentication: role passwords are issued and used, but not enforced;
+  - a platform clock the emulator can move forward, for landing time and retention, so retention is testable without waiting days. On clusters it is the database's clock;
   - one Cube API instance, and one Cube Store router and worker on local storage;
   - throughput and scale.
 

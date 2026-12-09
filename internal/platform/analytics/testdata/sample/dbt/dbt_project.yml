@@ -1,0 +1,5 @@
+name: sample_orders
+version: "1.0.0"
+config-version: 2
+profile: kamarkat
+model-paths: ["models"]

@@ -39,6 +39,7 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `KAKT_OTEL_EXPORTER_OTLP_ENDPOINT` / `KAKT_MCP_URL` | OTLP receiver (counts payloads only) and `/__emu/mcp` endpoint. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_PROTOCOL` / `OTEL_TRACES_EXPORTER` | Injected into an app declaring `telemetry.otlp`: its own receiver, whose address is its identity. Metrics are stored with `cluster`, `tenant`, `app`, `namespace`, `pod` and `workload` set by the emulator; resource attributes are dropped, and only data-point attributes become labels. Traces get `501`. |
 | `OBSERVABILITY_QUERY_URL` / `OBSERVABILITY_QUERY_TOKEN` | Injected into an app declaring `telemetry.query`: the application query route (vmauth). Read paths only (`query`, `query_range`, `series`, `labels`, label values), limited to the instance namespace; other paths and tokens are refused. |
+| `ANALYTICS_*` | Injected into the workloads an `analytics:` declaration names: the ingestion workload gets `ANALYTICS_DB_*` (password as a `0600` file), calling workloads `ANALYTICS_CUBE_URL` and `ANALYTICS_TOKEN_FILE`, builders `ANALYTICS_REGISTRY`, `ANALYTICS_SIGNING_URL` and `ANALYTICS_SIGNING_TOKEN_FILE`. See `analytics.md`. |
 
 Inspect what was stored with `GET $KAKT_EMU_URL/__emu/observability/series?match[]=...` (also `query`, `labels`, `status`): the emulator's unscoped view, for tests only. `POST /__emu/reset` clears it.
 

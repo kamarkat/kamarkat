@@ -30,14 +30,17 @@ validate_capd_managed_cluster() {
         hard_fail "capd-controller-manager missing /var/run/docker.sock mount (${sock:-none})"
     fi
 
-    # 2. SpokePool, CAPI Cluster, DockerCluster Ready, and worker node labeled cleanly.
+    # 2. SpokePool, CAPI Cluster, DockerCluster Ready/Available, and worker node labeled cleanly.
     local sp_ready c_ready worker_nodes
     sp_ready=$(kc get spokepool "$SPOKE_CLUSTER_NAME" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
     c_ready=$(kc get cluster "$SPOKE_CLUSTER_NAME" -n platform-capi -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+    if [[ -z "$c_ready" ]]; then
+        c_ready=$(kc get cluster "$SPOKE_CLUSTER_NAME" -n platform-capi -o jsonpath='{.status.conditions[?(@.type=="Available")].status}' 2>/dev/null || true)
+    fi
     if [[ "$sp_ready" == "True" && "$c_ready" == "True" ]]; then
         pass "SpokePool/$SPOKE_CLUSTER_NAME and CAPI Cluster are Ready=True"
     else
-        hard_fail "SpokePool Ready=${sp_ready:-missing}, CAPI Cluster Ready=${c_ready:-missing} for $SPOKE_CLUSTER_NAME"
+        hard_fail "SpokePool Ready=${sp_ready:-missing}, CAPI Cluster Ready/Available=${c_ready:-missing} for $SPOKE_CLUSTER_NAME"
     fi
 
     worker_nodes=$(kc_spoke get nodes -l 'workload-location=on-prem,node-role.kubernetes.io/worker=' --no-headers 2>/dev/null | awk '$2=="Ready"{c++} END{print c+0}')
@@ -77,9 +80,9 @@ validate_capd_managed_cluster() {
     # 5. Live reachability from spoke pod: resolve & HTTPS-verify id.<hubDomain> using public-tls-trust CA and reach SeaweedFS S3.
     local probe_out
     probe_out=$(kc_spoke delete pod capd-reachability-probe -n platform-ops --ignore-not-found >/dev/null 2>&1; \
-        kc_spoke run capd-reachability-probe --rm -i --restart=Never -n platform-ops \
-        --image=curlimages/curl:8.11.1@sha256:6b894fb95026120fb421737cb1e18281d731ba4b9044cf58dd72a957227b670b \
-        --overrides='{"spec":{"tolerations":[{"operator":"Exists"}],"volumes":[{"name":"ca","configMap":{"name":"public-tls-trust"}}],"containers":[{"name":"capd-reachability-probe","image":"curlimages/curl:8.11.1@sha256:6b894fb95026120fb421737cb1e18281d731ba4b9044cf58dd72a957227b670b","command":["sh","-ec","oidc=$(curl -fsS --cacert /ca/ca-certificates.crt https://id.localtest.me/.well-known/openid-configuration | head -c 64); s3code=$(curl -s -o /dev/null -w \"%{http_code}\" http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333/); echo \"OIDC=$oidc S3=$s3code\""],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}' \
+        kc_spoke run capd-reachability-probe --rm -i --restart=Never --pod-running-timeout=3m -n platform-ops \
+        --image=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 \
+        --overrides='{"spec":{"tolerations":[{"operator":"Exists"}],"volumes":[{"name":"ca","configMap":{"name":"public-tls-trust"}}],"containers":[{"name":"capd-reachability-probe","image":"curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69","command":["sh","-ec","oidc=$(curl -fsS --cacert /ca/ca-certificates.crt https://id.localtest.me/.well-known/openid-configuration | head -c 64); s3code=$(curl -s -o /dev/null -w \"%{http_code}\" http://seaweedfs-s3.platform-local-infra.svc.cluster.local:8333/); echo \"OIDC=$oidc S3=$s3code\""],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}' \
         2>&1 || true)
     if echo "$probe_out" | grep -q "OIDC={" && echo "$probe_out" | grep -qE "S3=(200|403)"; then
         pass "CAPD spoke pod reached https://id.localtest.me with box CA and SeaweedFS S3 bridge"

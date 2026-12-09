@@ -443,4 +443,18 @@ helmValues: |
       # 2026-09-05; the first sync of this Application reverted it to 90s.
       - name: ARGOCD_EXEC_TIMEOUT
         value: 600s
+    # Upstream chart defaults (timeoutSeconds: 1, initialDelaySeconds: 10,
+    # failureThreshold: 3) hit /healthz?full=true before cold gpg keygen and
+    # helm rendering settle under multi-cluster CPU contention, killing the pod
+    # every ~40s before ArgoCD can sync. Match installer.go Day-0 flags.
+    readinessProbe:
+      initialDelaySeconds: 30
+      periodSeconds: 15
+      timeoutSeconds: 10
+      failureThreshold: 6
+    livenessProbe:
+      initialDelaySeconds: 30
+      periodSeconds: 15
+      timeoutSeconds: 10
+      failureThreshold: 6
 helmReleaseName: argocd

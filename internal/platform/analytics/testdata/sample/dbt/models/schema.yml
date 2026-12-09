@@ -1,0 +1,8 @@
+version: 2
+models:
+  - name: orders
+    columns:
+      - name: scope
+        data_tests: [not_null]
+      - name: order_key
+        data_tests: [not_null, unique]

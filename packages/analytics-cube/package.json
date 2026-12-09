@@ -1,0 +1,19 @@
+{
+  "name": "kamarkat-analytics-cube",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "Cube Core runtime of the Kamarkat analytics capability (ADR-123 \u00a77): the platform's Cube configuration and its exact pins. Installed with `npm ci --ignore-scripts`; the native module and Cube Store come from SHA-256-pinned release assets.",
+  "main": "server.js",
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "@cubejs-backend/server": "1.8.37",
+    "@cubejs-backend/server-core": "1.8.37",
+    "@cubejs-backend/postgres-driver": "1.8.37",
+    "@cubejs-backend/cubestore-driver": "1.8.37",
+    "express": "4.22.3",
+    "body-parser": "1.20.9"
+  }
+}

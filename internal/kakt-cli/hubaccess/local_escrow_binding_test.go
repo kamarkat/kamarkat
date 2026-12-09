@@ -92,3 +92,46 @@ func TestLocalEscrowBindingMatchesAcrossWorkstationAndPod(t *testing.T) {
 		t.Fatalf("pod read binding %q != workstation DestinationRecord %q", recorded, wantBinding)
 	}
 }
+
+func TestRewriteLocalSpokeKubeconfigTranslatesBridgeIPToHostPort(t *testing.T) {
+	spokeCfg := `apiVersion: v1
+kind: Config
+clusters:
+- name: default-dev-01
+  cluster:
+    certificate-authority-data: dGVzdA==
+    server: https://172.18.0.5:6443
+contexts:
+- name: default-dev-01
+  context:
+    cluster: default-dev-01
+    user: admin
+current-context: default-dev-01
+users:
+- name: admin
+  user:
+    token: tok
+`
+	got := rewriteLocalSpokeKubeconfig(context.Background(), "default-dev-01", spokeCfg, func(_ context.Context, cluster string) string {
+		if cluster != "default-dev-01" {
+			return ""
+		}
+		return "55000"
+	})
+	if !strings.Contains(got, "https://127.0.0.1:55000") {
+		t.Fatalf("expected rewritten server https://127.0.0.1:55000, got:\n%s", got)
+	}
+	if strings.Contains(got, "172.18.0.5") {
+		t.Fatalf("bridge IP still present after rewrite:\n%s", got)
+	}
+
+	// Already loopback stays untouched.
+	hubCfg := strings.ReplaceAll(spokeCfg, "https://172.18.0.5:6443", "https://127.0.0.1:54321")
+	gotHub := rewriteLocalSpokeKubeconfig(context.Background(), "default-mgmt", hubCfg, func(context.Context, string) string {
+		t.Fatal("lookupPort must not be called for loopback kubeconfig")
+		return ""
+	})
+	if gotHub != hubCfg {
+		t.Fatalf("loopback kubeconfig modified:\n%s", gotHub)
+	}
+}

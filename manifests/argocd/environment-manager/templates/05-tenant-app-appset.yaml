@@ -390,6 +390,8 @@ spec:
               # the dashboards ApplicationSet renders for this environment.
               - name: environment
                 value: '{{"{{"}} index (splitList "/" .path.path) 1 {{"}}"}}'
+              - name: caTrustConfigMap
+                value: {{ dig "caTrustConfigMap" "" (.Values.tls | default dict) | quote }}
 {{- if .Values.capabilities.credits.enabled }}
               # ADR-109: where an application that declares capabilities.credits reaches
               # the box's Credit Authority. The same hubDomain the route is built

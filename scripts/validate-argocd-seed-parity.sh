@@ -116,10 +116,26 @@ fi
 declare -a set_keys=(
   'configs.params."controller.diff.server.side"'
   '.repoServer.env[] | select(.name == "ARGOCD_EXEC_TIMEOUT") | .value'
+  'repoServer.readinessProbe.initialDelaySeconds'
+  'repoServer.readinessProbe.periodSeconds'
+  'repoServer.readinessProbe.timeoutSeconds'
+  'repoServer.readinessProbe.failureThreshold'
+  'repoServer.livenessProbe.initialDelaySeconds'
+  'repoServer.livenessProbe.periodSeconds'
+  'repoServer.livenessProbe.timeoutSeconds'
+  'repoServer.livenessProbe.failureThreshold'
 )
 declare -a set_labels=(
   'controller.diff.server.side'
   'repoServer.env ARGOCD_EXEC_TIMEOUT'
+  'repoServer.readinessProbe.initialDelaySeconds'
+  'repoServer.readinessProbe.periodSeconds'
+  'repoServer.readinessProbe.timeoutSeconds'
+  'repoServer.readinessProbe.failureThreshold'
+  'repoServer.livenessProbe.initialDelaySeconds'
+  'repoServer.livenessProbe.periodSeconds'
+  'repoServer.livenessProbe.timeoutSeconds'
+  'repoServer.livenessProbe.failureThreshold'
 )
 
 helm_values="$(printf '%s' "$argocd_element" | yq '.helmValues')"

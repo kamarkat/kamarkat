@@ -3,6 +3,7 @@ package emulator
 import (
 	"context"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/analytics"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,11 @@ func buildCRDs() ([]*apiextensionsv1.CustomResourceDefinition, error) {
 		return nil, fmt.Errorf("loading CNPG replication CRDs: %w", err)
 	}
 	out = append(out, cnpgCRDs...)
+	var ams apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(analytics.ModelSetCRD, &ams); err != nil {
+		return nil, fmt.Errorf("parsing AnalyticsModelSet CRD: %w", err)
+	}
+	out = append(out, &ams)
 	return out, nil
 }
 

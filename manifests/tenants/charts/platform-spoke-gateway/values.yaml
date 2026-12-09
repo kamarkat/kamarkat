@@ -15,9 +15,10 @@
 #     - host: waypoint.dev.nutgraf.in
 #       tlsSecret: nutgraf-waypoint-public-tls
 #
-# EMPTY IS VALID and renders a Gateway with no listeners: a spoke with no public
-# app still owns the object, so the first app to declare a host adds a listener
-# to something that already exists rather than racing to create it.
+# EMPTY IS VALID: Kubernetes Gateway API v1 enforces minItems: 1 on
+# spec.listeners, so a spoke with no publicHosts, no observability viewer
+# audience, and no preview domain renders no Gateway until the first listener
+# is declared. Once any listener exists, this chart owns the object.
 publicHosts: []
 
 # The IP external-dns publishes for these hostnames.

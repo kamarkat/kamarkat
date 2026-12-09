@@ -25,6 +25,7 @@ development and parity testing.`,
 	}
 	cmd.AddCommand(
 		newLocalUpCmd(),
+		newLocalUpgradeCmd(),
 		newLocalDownCmd(),
 		newLocalStatusCmd(),
 		newLocalResetCmd(),
@@ -91,6 +92,61 @@ func newLocalUpCmd() *cobra.Command {
 	f.StringVar(&platformDir, "platform-dir", "", "platform checkout to package (defaults to working directory ancestor)")
 	f.StringVar(&bundleVersion, "bundle-version", "", "platform bundle version (default packages the working tree as 0.0.0-dev.<sha>[.dirty])")
 	f.BoolVar(&infraOnly, "infra-only", false, "provision kind, Cilium, Gitea, registry, SeaweedFS and box repo without running bootstrap")
+	return cmd
+}
+
+func newLocalUpgradeCmd() *cobra.Command {
+	var (
+		name          string
+		platformDir   string
+		bundleVersion string
+		force         bool
+		dryRun        bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "upgrade",
+		Short: "Push the current working tree bundle and promote an existing local instance in place",
+		Long: `Package your current platform working tree into the existing local instance's
+OCI registry, update its GitOps registry declarations (bundleVersion,
+environmentRevision, chartDigests), push to Gitea, and update state.json
+without resetting or recreating the cluster.`,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := local.Upgrade(cmd.Context(), local.UpgradeOptions{
+				Name:          name,
+				PlatformDir:   platformDir,
+				BundleVersion: bundleVersion,
+				Force:         force,
+				DryRun:        dryRun,
+			})
+			if err != nil {
+				return err
+			}
+			if dryRun {
+				fmt.Printf("dry run: would upgrade instance %q %s -> %s (repackaging working tree into local registry)\n",
+					res.Instance, res.FromVersion, res.ToVersion)
+				return nil
+			}
+			if res.FromVersion == res.ToVersion && len(res.UpdatedFiles) == 0 && !force {
+				fmt.Printf("[local] Instance %q is already running %s (use --force to repackage and re-push)\n",
+					res.Instance, res.ToVersion)
+				return nil
+			}
+			fmt.Printf("[local] ✓ Upgraded %q %s -> %s (%d registry file(s) updated, committed=%v, pushed=%v)\n",
+				res.Instance, res.FromVersion, res.ToVersion, len(res.UpdatedFiles), res.Committed, res.Pushed)
+			fmt.Println("  Argo CD reconciles the updated charts from Gitea in place.")
+			return nil
+		},
+	}
+
+	f := cmd.Flags()
+	f.StringVar(&name, "name", "default", "local instance name")
+	f.StringVar(&platformDir, "platform-dir", "", "platform checkout to package (defaults to working directory ancestor)")
+	f.StringVar(&bundleVersion, "bundle-version", "", "explicit bundle version (default packages the working tree as 0.0.0-dev.<sha>[.dirty])")
+	f.BoolVar(&force, "force", false, "repackage and push even if bundleVersion matches state.json")
+	f.BoolVar(&dryRun, "dry-run", false, "show version transition without packaging or pushing")
 	return cmd
 }
 
