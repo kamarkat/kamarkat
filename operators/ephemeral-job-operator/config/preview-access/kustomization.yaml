@@ -42,7 +42,7 @@ patches:
 # Same image as the operator, pinned by the same CI step (both kustomizations
 # are updated together in .github/workflows/ephemeral-job-operator.yml).
 images:
-- digest: sha256:f7eb9a78e2ba71c6e7f5eac73d9fdf6b4a81bfd0fe6cbd620b0347913653de53
+- digest: sha256:a82e3624af490148bf630e3c40af4c9d0173dfa82f4bd9b0f516033a9aca6fff
   name: ephemeral-job-operator
   newName: ghcr.io/kamarkat/kamarkat/ephemeral-job-operator
 apiVersion: kustomize.config.k8s.io/v1beta1
