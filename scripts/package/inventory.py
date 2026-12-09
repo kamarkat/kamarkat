@@ -68,7 +68,7 @@ CP_KEYS = {"node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/mas
 # it here would place it on the cluster it only names.
 MANAGED_CHARTS = {
     "platform-spoke-catalog", "platform-spoke-bootstrap-templates", "platform-spoke-gateway",
-    "universal-tenant", "platform-workload", "tenant-public-tls",
+    "universal-tenant", "platform-workload", "tenant-public-tls", "platform-analytics",
 }
 
 APPSETS = "manifests/argocd/environment-manager/templates/0*-*.yaml"

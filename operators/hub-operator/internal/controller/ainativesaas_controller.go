@@ -71,6 +71,9 @@ type TenantSecretStore interface {
 	HexKey(ctx context.Context, nbytes int) (string, error)
 	// GenerationAllowed refuses generation during an unfinished restore.
 	GenerationAllowed(ctx context.Context) error
+	// EnsureAnalytics seeds a declaring application's analytics passwords and
+	// signing key (ADR-123 §2, §4a).
+	EnsureAnalytics(ctx context.Context, clusterName, appId string, previouslyProvisioned bool) error
 }
 
 type AINativeSaaSReconciler struct {
@@ -215,6 +218,21 @@ func (r *AINativeSaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.recordProvisionedDatabases(ctx, ainativesaas, result.SeededDatabases); err != nil {
 			logger.Error(err, "Failed to record provisioned databases; will retry", "tenant", tenantId, "app", appId)
 			return ctrl.Result{}, err
+		}
+	}
+
+	// ADR-123: an application declaring analytics gets its passwords and its
+	// artefact signing key, once.
+	if enabled, _, _ := unstructured.NestedBool(ainativesaas.Object, "spec", "analytics", "enabled"); enabled {
+		provisioned, _, _ := unstructured.NestedBool(ainativesaas.Object, "status", "analyticsProvisioned")
+		if err := r.Store.EnsureAnalytics(ctx, clusterName, appId, provisioned); err != nil {
+			logger.Error(err, "Failed to ensure analytics credentials", "tenant", tenantId, "app", appId)
+			return ctrl.Result{}, err
+		}
+		if !provisioned {
+			if err := r.recordAnalyticsProvisioned(ctx, ainativesaas); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
@@ -706,6 +724,20 @@ func declaredDatabases(obj *unstructured.Unstructured) []secrets.TenantDatabaseS
 		})
 	}
 	return out
+}
+
+// recordAnalyticsProvisioned marks the analytics credentials as generated, so a
+// later absence is a fault rather than a first provisioning.
+func (r *AINativeSaaSReconciler) recordAnalyticsProvisioned(ctx context.Context, obj *unstructured.Unstructured) error {
+	latest := &unstructured.Unstructured{}
+	latest.SetGroupVersionKind(obj.GroupVersionKind())
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedField(latest.Object, true, "status", "analyticsProvisioned"); err != nil {
+		return err
+	}
+	return r.Status().Update(ctx, latest)
 }
 
 func (r *AINativeSaaSReconciler) recordProvisionedDatabases(ctx context.Context, obj *unstructured.Unstructured, seeded []string) error {

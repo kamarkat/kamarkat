@@ -1,0 +1,104 @@
+# Build and publish the analytics capability's images (ADR-123), and pin their
+# digests in the platform-analytics chart.
+#
+# Same shape as every other component image here: the job's own identity
+# pushes, and the pin is re-derived from the branch tip on every attempt, never
+# rebased (see support-agent.yml for why).
+name: analytics-images
+
+on:
+  push:
+    branches: [main, feat/**]
+    paths:
+      - cmd/analytics-controller/**
+      - internal/analyticscontroller/**
+      - internal/platform/analytics/**
+      - packages/analytics-cube/**
+      - images/analytics-dbt/**
+      - images/analytics-cube/**
+      - images/analytics-cubestore/**
+      - go.mod
+      - go.sum
+      - build/go-image.Dockerfile
+      - docker-bake.hcl
+      - .github/workflows/analytics-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/bake-action@v7
+        id: build
+        env:
+          REGISTRY: ghcr.io/${{ github.repository }}
+          SHA_TAG: ${{ github.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
+        with:
+          files: docker-bake.hcl
+          targets: analytics-controller,analytics-dbt,analytics-cube,analytics-cubestore
+          push: true
+          provenance: false
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
+
+      - name: Pin the digests just built, re-deriving from the branch tip
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          VALUES=manifests/tenants/charts/platform-analytics/values.yaml
+
+          apply() (
+          set -euo pipefail
+          for image in analytics-controller analytics-dbt analytics-cube analytics-cubestore; do
+            digest="$(jq -r --arg t "$image" '.[$t]."containerimage.digest"' <<< "${METADATA}")"
+            test -n "${digest}" && [ "${digest}" != "null" ]
+            # Matches the digest form AND the :unbuilt placeholder.
+            sed -i -E \
+              "s|ghcr\.io/kamarkat/kamarkat/${image}(@sha256:[a-f0-9]+\|:[A-Za-z0-9._-]+)\$|ghcr.io/${{ github.repository }}/${image}@${digest}|" \
+              "${VALUES}"
+            grep -q "${image}@${digest}" "${VALUES}" || {
+              echo "::error::the ${image} reference did not update; the pattern no longer matches"
+              exit 1
+            }
+          done
+          )
+
+          for attempt in 1 2 3 4 5; do
+            git fetch --quiet origin "${GITHUB_REF_NAME}"
+            git reset --quiet --hard "origin/${GITHUB_REF_NAME}"
+            apply || exit 1
+            git add "${VALUES}"
+            if git diff --cached --quiet; then
+              echo "digests already pinned on ${GITHUB_REF_NAME} -- nothing to do"
+              exit 0
+            fi
+            git commit --quiet -m "chore(analytics): update images to ${{ github.sha }}"
+            if git push --quiet origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "pinned on attempt ${attempt}"
+              exit 0
+            fi
+            echo "attempt ${attempt} lost a push race; re-deriving from the new tip"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not pin the analytics image digests after 5 attempts"
+          exit 1

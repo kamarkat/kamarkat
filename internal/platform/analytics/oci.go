@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 )
 
@@ -58,14 +59,32 @@ type OCIClient struct {
 	// Base is the registry's scheme and host, e.g. http://127.0.0.1:5000.
 	Base string
 	HTTP *http.Client
+	// TokenFile holds the builder's projected token (audience
+	// analytics-signing), sent as a bearer on every request and re-read each
+	// time, since the kubelet rewrites it.
+	TokenFile string
 }
 
-func digestOf(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
+// do sends req with the builder's bearer token.
+func (c OCIClient) do(req *http.Request) (*http.Response, error) {
+	if strings.TrimSpace(c.TokenFile) == "" {
+		return nil, fmt.Errorf("the analytics registry needs the builder's token file")
+	}
+	tok, err := os.ReadFile(c.TokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading the builder's token: %w", err)
+	}
+	req.Header.Set(HeaderAuthorization, BearerPrefix+strings.TrimSpace(string(tok)))
+	return c.HTTP.Do(req)
+}
+
+// DigestOf is the OCI digest of b: sha256:<hex>.
+func DigestOf(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
 
 func (c OCIClient) pushBlob(ctx context.Context, repo string, b []byte) (ociDescriptor, error) {
-	d := digestOf(b)
+	d := DigestOf(b)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+ociBlobUploadsPath(repo), nil)
-	res, err := c.HTTP.Do(req)
+	res, err := c.do(req)
 	if err != nil {
 		return ociDescriptor{}, err
 	}
@@ -84,7 +103,7 @@ func (c OCIClient) pushBlob(ctx context.Context, repo string, b []byte) (ociDesc
 	loc.RawQuery = q.Encode()
 	req, _ = http.NewRequestWithContext(ctx, http.MethodPut, loc.String(), bytes.NewReader(b))
 	req.Header.Set(HeaderContentType, ociBlobMediaType)
-	res, err = c.HTTP.Do(req)
+	res, err = c.do(req)
 	if err != nil {
 		return ociDescriptor{}, err
 	}
@@ -102,7 +121,7 @@ func (c OCIClient) pushManifest(ctx context.Context, repo, reference string, m o
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, c.Base+ociManifestPath(repo, reference), bytes.NewReader(b))
 	req.Header.Set(HeaderContentType, OCIManifestMediaType)
-	res, err := c.HTTP.Do(req)
+	res, err := c.do(req)
 	if err != nil {
 		return "", err
 	}
@@ -110,7 +129,7 @@ func (c OCIClient) pushManifest(ctx context.Context, repo, reference string, m o
 	if res.StatusCode != http.StatusCreated {
 		return "", fmt.Errorf("pushing manifest %s:%s: HTTP %d", repo, reference, res.StatusCode)
 	}
-	return digestOf(b), nil
+	return DigestOf(b), nil
 }
 
 func (c OCIClient) pushSingleLayer(ctx context.Context, repo, reference, artifactType, configType, layerType string, layer []byte) (string, error) {
@@ -127,7 +146,7 @@ func (c OCIClient) pushSingleLayer(ctx context.Context, repo, reference, artifac
 	m := ociManifest{SchemaVersion: 2, MediaType: OCIManifestMediaType, ArtifactType: artifactType, Config: cfg, Layers: []ociDescriptor{l}}
 	if reference == "" {
 		b, _ := json.Marshal(m)
-		reference = digestOf(b)
+		reference = DigestOf(b)
 	}
 	return c.pushManifest(ctx, repo, reference, m)
 }
@@ -158,7 +177,7 @@ func (c OCIClient) get(ctx context.Context, path, accept string, limit int64) ([
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	res, err := c.HTTP.Do(req)
+	res, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -176,8 +195,22 @@ func (c OCIClient) get(ctx context.Context, path, accept string, limit int64) ([
 	return b, nil
 }
 
-func (c OCIClient) manifest(ctx context.Context, repo, reference string) (ociManifest, string, error) {
-	b, err := c.get(ctx, ociManifestPath(repo, reference), OCIManifestMediaType, maxManifestBytes)
+// ociReader reads manifests and blobs: an OCIClient over HTTP, or a store.
+type ociReader interface {
+	manifestBytes(ctx context.Context, repo, reference string) ([]byte, error)
+	blobBytes(ctx context.Context, repo, digest string) ([]byte, error)
+}
+
+func (c OCIClient) manifestBytes(ctx context.Context, repo, reference string) ([]byte, error) {
+	return c.get(ctx, ociManifestPath(repo, reference), OCIManifestMediaType, maxManifestBytes)
+}
+
+func (c OCIClient) blobBytes(ctx context.Context, repo, digest string) ([]byte, error) {
+	return c.get(ctx, ociBlobPath(repo, digest), "", maxLayerBytes)
+}
+
+func readManifest(ctx context.Context, r ociReader, repo, reference string) (ociManifest, string, error) {
+	b, err := r.manifestBytes(ctx, repo, reference)
 	if err != nil {
 		return ociManifest{}, "", err
 	}
@@ -185,18 +218,18 @@ func (c OCIClient) manifest(ctx context.Context, repo, reference string) (ociMan
 	if err := json.Unmarshal(b, &m); err != nil {
 		return ociManifest{}, "", fmt.Errorf("manifest %s:%s: %w", repo, reference, err)
 	}
-	return m, digestOf(b), nil
+	return m, DigestOf(b), nil
 }
 
-func (c OCIClient) singleLayer(ctx context.Context, repo string, m ociManifest, layerType string) ([]byte, error) {
+func singleLayer(ctx context.Context, r ociReader, repo string, m ociManifest, layerType string) ([]byte, error) {
 	if len(m.Layers) != 1 || m.Layers[0].MediaType != layerType {
 		return nil, fmt.Errorf("admission: %s must have exactly one %s layer", repo, layerType)
 	}
-	b, err := c.get(ctx, ociBlobPath(repo, m.Layers[0].Digest), "", maxLayerBytes)
+	b, err := r.blobBytes(ctx, repo, m.Layers[0].Digest)
 	if err != nil {
 		return nil, err
 	}
-	if digestOf(b) != m.Layers[0].Digest {
+	if DigestOf(b) != m.Layers[0].Digest {
 		return nil, fmt.Errorf("digest mismatch: layer %s does not hash to its digest", m.Layers[0].Digest)
 	}
 	return b, nil
@@ -218,7 +251,11 @@ func SplitArtefactRef(ref string) (host, repo, digest string, err error) {
 // FetchArtefact fetches an artefact and its attestation by digest. The digest
 // is recomputed from the manifest bytes, never taken from the registry.
 func (c OCIClient) FetchArtefact(ctx context.Context, repo, digest string) (Fetched, error) {
-	m, got, err := c.manifest(ctx, repo, digest)
+	return fetchArtefact(ctx, c, repo, digest)
+}
+
+func fetchArtefact(ctx context.Context, r ociReader, repo, digest string) (Fetched, error) {
+	m, got, err := readManifest(ctx, r, repo, digest)
 	if err != nil {
 		return Fetched{}, fmt.Errorf("admission: fetching %s@%s: %w", repo, digest, err)
 	}
@@ -228,7 +265,7 @@ func (c OCIClient) FetchArtefact(ctx context.Context, repo, digest string) (Fetc
 	if m.Config.MediaType != ArtefactConfigMediaType {
 		return Fetched{}, fmt.Errorf("admission: %s@%s is not an analytics artefact (config %q)", repo, digest, m.Config.MediaType)
 	}
-	layer, err := c.singleLayer(ctx, repo, m, ArtefactLayerMediaType)
+	layer, err := singleLayer(ctx, r, repo, m, ArtefactLayerMediaType)
 	if err != nil {
 		return Fetched{}, err
 	}
@@ -237,11 +274,11 @@ func (c OCIClient) FetchArtefact(ctx context.Context, repo, digest string) (Fetc
 		return Fetched{}, err
 	}
 	tag, _ := AttestationTag(digest)
-	am, _, err := c.manifest(ctx, repo, tag)
+	am, _, err := readManifest(ctx, r, repo, tag)
 	if err != nil {
 		return Fetched{}, fmt.Errorf("admission: %s@%s has no attestation (%s): %w", repo, digest, tag, err)
 	}
-	ab, err := c.singleLayer(ctx, repo, am, AttestationMediaType)
+	ab, err := singleLayer(ctx, r, repo, am, AttestationMediaType)
 	if err != nil {
 		return Fetched{}, err
 	}
@@ -250,16 +287,4 @@ func (c OCIClient) FetchArtefact(ctx context.Context, repo, digest string) (Fetc
 		return Fetched{}, fmt.Errorf("admission: attestation of %s is not a DSSE envelope: %w", digest, err)
 	}
 	return Fetched{Digest: digest, Files: files, Attestation: env}, nil
-}
-
-// HasManifest reports whether repo holds a manifest with exactly digest.
-func (c OCIClient) HasManifest(ctx context.Context, repo, digest string) error {
-	_, got, err := c.manifest(ctx, repo, digest)
-	if err != nil {
-		return err
-	}
-	if got != digest {
-		return fmt.Errorf("digest mismatch: %s@%s", repo, digest)
-	}
-	return nil
 }

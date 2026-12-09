@@ -93,3 +93,10 @@ ENTRYPOINT ["/usr/local/bin/mcp-server"]
 FROM runtime-debian-fuse AS workspace-sync
 COPY --from=builder /out/workspace-sync /usr/local/bin/workspace-sync
 ENTRYPOINT ["workspace-sync"]
+
+# ADR-123 §5. Also the entrypoint of the analytics-dbt image and Cube's sync
+# sidecar (images/analytics-dbt copies /analytics-controller from this target).
+FROM ${BASE_IMAGE} AS analytics-controller
+COPY --from=builder /out/analytics-controller /analytics-controller
+USER 65532:65532
+ENTRYPOINT ["/analytics-controller"]

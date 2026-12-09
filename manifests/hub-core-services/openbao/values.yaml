@@ -225,6 +225,15 @@ server:
             type = "database"
           }
         }
+        # ADR-123 §4a: each analytics application's artefact signing key. Keys
+        # never leave it; a cluster's analytics-controller signs through it.
+        request "transit" {
+          operation = "update"
+          path      = "sys/mounts/transit"
+          data = {
+            type = "transit"
+          }
+        }
       }
 
       initialize "auth" {
@@ -324,6 +333,7 @@ server:
               path "database/config/*"         { capabilities = ["create", "read", "update", "delete", "list"] }
               path "database/static-roles/*"   { capabilities = ["create", "read", "update", "delete", "list"] }
               path "sys/policies/password/+/generate" { capabilities = ["read"] }
+              path "transit/keys/analytics-*"  { capabilities = ["create", "read", "update"] }
             EOP
           }
         }

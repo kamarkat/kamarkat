@@ -64,6 +64,7 @@ spec:
                         # empty environmentSlug points the spoke's secret store at no
                         # environment at all.
                         take-along-label.capi-to-argocd.environment: ""
+                        take-along-label.capi-to-argocd.analytics: ""
                         take-along-label.capi-to-argocd.provider: ""
                         take-along-label.capi-to-argocd.argocd-agent.argoproj-labs.io/agent-name: ""
                     spec:
@@ -122,6 +123,19 @@ spec:
               - type: FromCompositeFieldPath
                 fromFieldPath: metadata.labels.environment
                 toFieldPath: spec.forProvider.manifest.metadata.labels.environment
+              # ADR-123 §1: the cluster's analytics opt-in, always written (the
+              # XRD defaults it), so turning it off reaches the cluster too.
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.analytics.enabled
+                toFieldPath: spec.forProvider.manifest.metadata.labels.analytics
+                transforms:
+                  - type: convert
+                    convert:
+                      toType: string
+                  - type: map
+                    map:
+                      "true": enabled
+                      "false": disabled
               - type: FromCompositeFieldPath
                 fromFieldPath: metadata.name
                 toFieldPath: spec.forProvider.manifest.metadata.labels["argocd-agent.argoproj-labs.io/agent-name"]

@@ -1,0 +1,495 @@
+---
+# ADR-123: one application's analytics on this cluster, sent by the hub's
+# AppAnalytics. Composed here (database, roles, credentials) and read by
+# analytics-controller.
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: tenantanalytics.nutgraf.in
+spec:
+  group: nutgraf.in
+  names:
+    kind: TenantAnalytics
+    plural: tenantanalytics
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [tenantId, appId, clusterName, namespace, database, roles, declaration, serviceAccounts]
+            properties:
+              tenantId:
+                type: string
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              appId:
+                type: string
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              clusterName:
+                type: string
+                description: "The managed cluster this instance runs on."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+              namespace:
+                type: string
+                description: "The application's namespace on that cluster."
+              database:
+                type: string
+                description: "Derived by universal-tenant; analytics-controller refuses a name it does not derive itself."
+                maxLength: 63
+              roles:
+                type: object
+                required: [owner, ingest, dbt, cube]
+                properties:
+                  owner: {type: string, maxLength: 63}
+                  ingest: {type: string, maxLength: 63}
+                  dbt: {type: string, maxLength: 63}
+                  cube: {type: string, maxLength: 63}
+              serviceAccounts:
+                type: object
+                description: "Each declared workload's ServiceAccount."
+                additionalProperties:
+                  type: string
+              declaration:
+                type: object
+                description: "The application's capabilities.analytics, as declared (ADR-123 §1)."
+                required: [ingestionWorkload, callingWorkloads, retentionDays, idempotencyHorizonDays, builders, sourceRepositories, limits]
+                properties:
+                  ingestionWorkload: {type: string}
+                  callingWorkloads:
+                    type: array
+                    items: {type: string}
+                  retentionDays: {type: integer, minimum: 1, maximum: 800}
+                  idempotencyHorizonDays: {type: integer, minimum: 1, maximum: 800}
+                  builders:
+                    type: array
+                    items:
+                      type: object
+                      required: [workload]
+                      properties:
+                        workload: {type: string}
+                  sourceRepositories:
+                    type: array
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                  limits:
+                    type: object
+                    required: [queryConcurrency, queryTimeoutSeconds, connections]
+                    properties:
+                      queryConcurrency: {type: integer, minimum: 1, maximum: 16}
+                      queryTimeoutSeconds: {type: integer, minimum: 1, maximum: 300}
+                      connections: {type: integer, minimum: 1, maximum: 40}
+          status:
+            type: object
+            properties:
+              ready:
+                type: boolean
+---
+# ADR-123 §2: one declaring application's database, roles and credentials on
+# this cluster's analytics-cnpg. analytics-controller then owns its raw schema,
+# partitions, retention and builds.
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: tenantanalytics-spoke
+  labels:
+    resource-type: tenant-analytics
+spec:
+  compositeTypeRef:
+    apiVersion: nutgraf.in/v1alpha1
+    kind: TenantAnalytics
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: credentials
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies: ["*"]
+                providerConfigRef:
+                  name: default
+                forProvider:
+                  manifest:
+                    apiVersion: external-secrets.io/v1
+                    kind: ExternalSecret
+                    metadata:
+                      name: ""  # Patched: analytics-<appId>-credentials
+                      namespace: platform-analytics
+                    spec:
+                      refreshInterval: 1h
+                      secretStoreRef: {name: openbao-platform, kind: ClusterSecretStore}
+                      target:
+                        name: ""  # Patched: analytics-<appId>-credentials
+                        creationPolicy: Owner
+                      data:
+                        - secretKey: ingest-password
+                          remoteRef: {key: "", property: ingest-password}
+                        - secretKey: dbt-password
+                          remoteRef: {key: "", property: dbt-password}
+                        - secretKey: cube-password
+                          remoteRef: {key: "", property: cube-password}
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.spec.target.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.clusterName
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "spokes/%s/analytics/%s"
+                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.key
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.clusterName
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "spokes/%s/analytics/%s"
+                toFieldPath: spec.forProvider.manifest.spec.data[1].remoteRef.key
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.clusterName
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "spokes/%s/analytics/%s"
+                toFieldPath: spec.forProvider.manifest.spec.data[2].remoteRef.key
+          - name: cube-credential
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies: ["*"]
+                providerConfigRef:
+                  name: default
+                forProvider:
+                  manifest:
+                    apiVersion: external-secrets.io/v1
+                    kind: ExternalSecret
+                    metadata:
+                      name: ""  # Patched: analytics-<appId>-cube
+                      namespace: platform-analytics
+                    spec:
+                      refreshInterval: 1h
+                      secretStoreRef: {name: openbao-platform, kind: ClusterSecretStore}
+                      target:
+                        name: analytics-cube-credentials
+                        creationPolicy: Merge
+                        deletionPolicy: Merge
+                      data:
+                        - secretKey: ""  # Patched: <appId>
+                          remoteRef: {key: "", property: cube-password}
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-cube"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-cube"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.spec.data[0].secretKey
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.clusterName
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "spokes/%s/analytics/%s"
+                toFieldPath: spec.forProvider.manifest.spec.data[0].remoteRef.key
+          - name: dbt-service-account
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies: ["*"]
+                providerConfigRef:
+                  name: default
+                forProvider:
+                  manifest:
+                    apiVersion: v1
+                    kind: ServiceAccount
+                    metadata:
+                      name: ""  # Patched: analytics-dbt-<appId>
+                      namespace: platform-analytics
+                    automountServiceAccountToken: false
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-dbt-%s"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.metadata.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-dbt-%s"
+          - name: role-owner
+            base:
+              apiVersion: postgresql.sql.crossplane.io/v1alpha1
+              kind: Role
+              metadata:
+                annotations:
+                  crossplane.io/external-name: ""  # Patched: spec.roles.owner
+              spec:
+                forProvider:
+                  privileges:
+                    login: false
+                    createDb: false
+                    createRole: false
+                    superUser: false
+                    inherit: false
+                providerConfigRef:
+                  name: analytics-cnpg
+                deletionPolicy: Delete
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles.owner
+                toFieldPath: metadata.annotations[crossplane.io/external-name]
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "analytics-%s-%s-owner"
+                toFieldPath: metadata.name
+          - name: role-ingest
+            base:
+              apiVersion: postgresql.sql.crossplane.io/v1alpha1
+              kind: Role
+              metadata:
+                annotations:
+                  crossplane.io/external-name: ""  # Patched: spec.roles.ingest
+              spec:
+                forProvider:
+                  privileges:
+                    login: true
+                    createDb: false
+                    createRole: false
+                    superUser: false
+                    inherit: false
+                  passwordSecretRef:
+                    namespace: platform-analytics
+                    name: ""  # Patched: analytics-<appId>-credentials
+                    key: ingest-password
+                providerConfigRef:
+                  name: analytics-cnpg
+                deletionPolicy: Delete
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles.ingest
+                toFieldPath: metadata.annotations[crossplane.io/external-name]
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "analytics-%s-%s-ingest"
+                toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.passwordSecretRef.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.declaration.limits.connections
+                toFieldPath: spec.forProvider.connectionLimit
+          - name: role-dbt
+            base:
+              apiVersion: postgresql.sql.crossplane.io/v1alpha1
+              kind: Role
+              metadata:
+                annotations:
+                  crossplane.io/external-name: ""  # Patched: spec.roles.dbt
+              spec:
+                forProvider:
+                  privileges:
+                    login: true
+                    createDb: false
+                    createRole: false
+                    superUser: false
+                    inherit: false
+                  passwordSecretRef:
+                    namespace: platform-analytics
+                    name: ""  # Patched: analytics-<appId>-credentials
+                    key: dbt-password
+                  connectionLimit: 4
+                providerConfigRef:
+                  name: analytics-cnpg
+                deletionPolicy: Delete
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles.dbt
+                toFieldPath: metadata.annotations[crossplane.io/external-name]
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "analytics-%s-%s-dbt"
+                toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.passwordSecretRef.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+          - name: role-cube
+            base:
+              apiVersion: postgresql.sql.crossplane.io/v1alpha1
+              kind: Role
+              metadata:
+                annotations:
+                  crossplane.io/external-name: ""  # Patched: spec.roles.cube
+              spec:
+                forProvider:
+                  privileges:
+                    login: true
+                    createDb: false
+                    createRole: false
+                    superUser: false
+                    inherit: false
+                  passwordSecretRef:
+                    namespace: platform-analytics
+                    name: ""  # Patched: analytics-<appId>-credentials
+                    key: cube-password
+                providerConfigRef:
+                  name: analytics-cnpg
+                deletionPolicy: Delete
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles.cube
+                toFieldPath: metadata.annotations[crossplane.io/external-name]
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "analytics-%s-%s-cube"
+                toFieldPath: metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.passwordSecretRef.name
+                transforms:
+                  - type: string
+                    string:
+                      type: Format
+                      fmt: "analytics-%s-credentials"
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.declaration.limits.connections
+                toFieldPath: spec.forProvider.connectionLimit
+          - name: database
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies: ["*"]
+                providerConfigRef:
+                  name: default
+                forProvider:
+                  manifest:
+                    apiVersion: postgresql.cnpg.io/v1
+                    kind: Database
+                    metadata:
+                      name: ""  # Patched: <tenantId>-<appId>-analytics-db
+                      namespace: platform-analytics
+                    spec:
+                      cluster: {name: analytics-cnpg}
+                      name: ""   # Patched: spec.database
+                      owner: ""  # Patched: spec.roles.owner
+                      ensure: present
+            patches:
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "analytics-%s-%s-database"
+                toFieldPath: metadata.name
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-analytics-db"
+                toFieldPath: spec.forProvider.manifest.metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.database
+                toFieldPath: spec.forProvider.manifest.spec.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles.owner
+                toFieldPath: spec.forProvider.manifest.spec.owner

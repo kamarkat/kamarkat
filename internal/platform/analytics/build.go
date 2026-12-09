@@ -45,6 +45,9 @@ type DBTConnection struct {
 	Database     string
 	User         string
 	PasswordFile string
+	// SSLMode is libpq's sslmode: SSLModeDisable on the emulator's loopback,
+	// SSLModeRequire on a cluster.
+	SSLMode string
 }
 
 // DBTRunner runs `dbt build` for one DBTRun and returns a named failure.

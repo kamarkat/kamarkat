@@ -3,7 +3,6 @@ package analytics
 import (
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -74,24 +73,7 @@ func pae(payloadType string, payload []byte) []byte {
 	return []byte("DSSEv1 " + strconv.Itoa(len(payloadType)) + " " + payloadType + " " + strconv.Itoa(len(payload)) + " " + string(payload))
 }
 
-// SignStatement signs a statement with key into a DSSE envelope. It is the
-// signing half the builder-workload signing service runs (ADR-123 §4a).
-func SignStatement(st Statement, key *ecdsa.PrivateKey, keyID string) (Envelope, error) {
-	payload, err := json.Marshal(st)
-	if err != nil {
-		return Envelope{}, err
-	}
-	sum := sha256.Sum256(pae(DSSEPayloadType, payload))
-	sig, err := ecdsa.SignASN1(rand.Reader, key, sum[:])
-	if err != nil {
-		return Envelope{}, err
-	}
-	return Envelope{
-		PayloadType: DSSEPayloadType,
-		Payload:     base64.StdEncoding.EncodeToString(payload),
-		Signatures:  []Signature{{KeyID: keyID, Sig: base64.StdEncoding.EncodeToString(sig)}},
-	}, nil
-}
+func encodeB64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
 // TrustPolicy is what an artefact's attestation is verified against.
 type TrustPolicy struct {

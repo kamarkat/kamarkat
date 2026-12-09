@@ -261,6 +261,17 @@ capabilities:
   grafanaMcp:
     enabled: false
 
+  # ADR-123: applications' analytics models (dbt and Cube) on managed clusters.
+  # OFF by default -- it is new, so false removes nothing from a running box.
+  #
+  # PERMISSION ONLY. Selecting it runs nothing anywhere by itself: a managed
+  # cluster runs the analytics stack only when its SpokePool also sets
+  # spec.analytics.enabled, and within it Cube runs only while a model set
+  # exists. An application declaring capabilities.analytics on a box without
+  # this, or placed on a cluster that doesn't opt in, fails to render.
+  analytics:
+    enabled: false
+
 # On-prem nodes (ADR-075): machines on the tenant's own premises, joining over
 # their tailnet. A selectable capability (ADR-066), not a property of the
 # provider, and revisable at any point in a cluster's life -- the datapath every

@@ -2,6 +2,7 @@ package openbao
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -35,6 +36,12 @@ const (
 	TenantServiceAccount = "openbao-secrets"
 	// SpokePlatformRole is the role name on each spoke mount.
 	SpokePlatformRole = "platform"
+	// SpokeAnalyticsRole, SpokeAnalyticsNamespace, SpokeAnalyticsServiceAccount:
+	// the spoke's analytics-controller, which signs build provenance with its
+	// applications' transit keys and does nothing else here (ADR-123 §4a).
+	SpokeAnalyticsRole           = "analytics"
+	SpokeAnalyticsNamespace      = "platform-analytics"
+	SpokeAnalyticsServiceAccount = "analytics-controller"
 	// SpokeIssuerRole, SpokeIssuerNamespace, SpokeIssuerServiceAccount: the spoke's
 	// cert-manager Vault ClusterIssuer (openbao-fleet) logs in as this identity.
 	SpokeIssuerRole           = "cert-manager"
@@ -119,10 +126,16 @@ func spokePKIRoles(cluster string) map[string]map[string]any {
 // SpokeMount is the auth mount for one workload cluster.
 func SpokeMount(cluster string) string { return "spoke-" + cluster }
 
-// SpokePolicyName, SpokePKIPolicyName and TenantPolicyName are UID-scoped.
-func SpokePolicyName(uid string) string    { return "spoke-" + uid }
-func SpokePKIPolicyName(uid string) string { return "spoke-pki-" + uid }
-func TenantPolicyName(uid string) string   { return "tenant-" + uid }
+// SpokePolicyName, SpokePKIPolicyName, SpokeAnalyticsPolicyName and
+// TenantPolicyName are UID-scoped.
+func SpokePolicyName(uid string) string          { return "spoke-" + uid }
+func SpokePKIPolicyName(uid string) string       { return "spoke-pki-" + uid }
+func SpokeAnalyticsPolicyName(uid string) string { return "spoke-analytics-" + uid }
+
+// AnalyticsTransitKey is one application's artefact signing key on a cluster
+// (ADR-123 §4a). analytics-controller derives the same name.
+func AnalyticsTransitKey(cluster, app string) string { return "analytics-" + cluster + "-" + app }
+func TenantPolicyName(uid string) string             { return "tenant-" + uid }
 
 // TenantRole is the role on the cluster's mount for one application.
 func TenantRole(app string) string { return "tenant-" + app }
@@ -149,7 +162,8 @@ func (c *Client) EnsureSpokeAuth(ctx context.Context, cluster, uid, signingKeyPE
 	}
 	policy := SpokePolicyName(uid)
 	if err := c.PutPolicy(ctx, policy, fmt.Sprintf(
-		"path \"kv/data/%s\" { capabilities = [\"read\"] }\n", SpokePlatformScope(cluster))); err != nil {
+		"path \"kv/data/%s\" { capabilities = [\"read\"] }\n"+
+			"path \"kv/data/%s\" { capabilities = [\"read\"] }\n", SpokePlatformScope(cluster), analyticsScopes(cluster))); err != nil {
 		return fmt.Errorf("write policy %s: %w", policy, err)
 	}
 	if err := c.putJWTRole(ctx, mount, SpokePlatformRole,
@@ -163,6 +177,20 @@ func (c *Client) EnsureSpokeAuth(ctx context.Context, cluster, uid, signingKeyPE
 		if err := c.PutPKIRole(ctx, role, params); err != nil {
 			return fmt.Errorf("pki_int role %s: %w", role, err)
 		}
+	}
+	// The spoke's analytics-controller: sign with, and read the public half of,
+	// this cluster's applications' transit keys. Nothing else, and no other
+	// cluster's keys.
+	analyticsPolicy := SpokeAnalyticsPolicyName(uid)
+	keys := AnalyticsTransitKey(cluster, "*")
+	if err := c.PutPolicy(ctx, analyticsPolicy, fmt.Sprintf(
+		"path \"transit/sign/%s\" { capabilities = [\"update\"] }\n"+
+			"path \"transit/keys/%s\" { capabilities = [\"read\"] }\n", keys, keys)); err != nil {
+		return fmt.Errorf("write policy %s: %w", analyticsPolicy, err)
+	}
+	if err := c.putJWTRole(ctx, mount, SpokeAnalyticsRole,
+		subject(SpokeAnalyticsNamespace, SpokeAnalyticsServiceAccount), analyticsPolicy); err != nil {
+		return err
 	}
 	pkiPolicy := SpokePKIPolicyName(uid)
 	if err := c.PutPolicy(ctx, pkiPolicy, fmt.Sprintf(
@@ -216,7 +244,7 @@ func (c *Client) RemoveTenantAuth(ctx context.Context, cluster, app, uid string)
 // RemoveSpoke withdraws a cluster entirely: its policy, its mount (which revokes
 // every token the mount issued) and its KV tree.
 func (c *Client) RemoveSpoke(ctx context.Context, cluster, uid string) error {
-	for _, p := range []string{SpokePolicyName(uid), SpokePKIPolicyName(uid)} {
+	for _, p := range []string{SpokePolicyName(uid), SpokePKIPolicyName(uid), SpokeAnalyticsPolicyName(uid)} {
 		if err := c.DeletePolicy(ctx, p); err != nil {
 			return err
 		}
@@ -230,4 +258,21 @@ func (c *Client) RemoveSpoke(ctx context.Context, cluster, uid string) error {
 		}
 	}
 	return c.DeleteTree(ctx, "spokes/"+cluster)
+}
+
+// EnsureTransitKey creates an ecdsa-p256 transit key if absent. An existing key
+// is left as it is: replacing it would invalidate every signature made with it.
+func (c *Client) EnsureTransitKey(ctx context.Context, name string) error {
+	var out map[string]any
+	err := c.Read(ctx, "transit/keys/"+name, &out)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("read transit/keys/%s: %w", name, err)
+	}
+	if err := c.Write(ctx, "transit/keys/"+name, map[string]any{"type": "ecdsa-p256", "exportable": false}, nil); err != nil {
+		return fmt.Errorf("create transit/keys/%s: %w", name, err)
+	}
+	return nil
 }

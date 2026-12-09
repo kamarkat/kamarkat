@@ -27,6 +27,7 @@ universal-tenant
 tenant-public-tls
 platform-spoke-gateway
 platform-spoke-datasources
+platform-analytics
 platform-workload
 
 # The image packages. These have no connected repository, so the Write role is
@@ -41,3 +42,7 @@ spoke-identity-operator
 workspace-sync
 support-agent
 postgres-partman
+analytics-controller
+analytics-dbt
+analytics-cube
+analytics-cubestore

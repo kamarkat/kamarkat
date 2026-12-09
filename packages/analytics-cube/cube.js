@@ -24,6 +24,7 @@ const HEADER_APP = 'x-analytics-app'; // HeaderApp
 const META_PATH = '/v1/meta'; // CubeMetaPath
 const SCOPE_DIMENSION = 'scope'; // ScopeDimension
 const SSL_DISABLE = 'disable'; // SSLModeDisable
+const SSL_REQUIRE = 'require'; // SSLModeRequire
 const SA_USER_PREFIX = 'system:serviceaccount:'; // ServiceAccountUserPrefix
 
 const REGISTRY = process.env[ENV_REGISTRY];
@@ -180,6 +181,14 @@ function referencedCubes(query) {
   return [...cubes];
 }
 
+// libpq's sslmode, as the registry names it: the emulator's loopback is
+// plaintext; a cluster's analytics-cnpg is encrypted (libpq `require`).
+function sslOption(mode) {
+  if (mode === SSL_DISABLE) return false;
+  if (mode === SSL_REQUIRE) return { rejectUnauthorized: false };
+  throw new Error(`analytics registry: sslMode ${JSON.stringify(mode)} is not ${SSL_DISABLE} or ${SSL_REQUIRE}`);
+}
+
 module.exports = {
   // Surfaces off (§7): no dev mode, no Playground, no SQL or Postgres-wire API.
   devServer: false,
@@ -226,7 +235,7 @@ module.exports = {
       database: db.database,
       user: db.user,
       password: fs.readFileSync(db.passwordFile, 'utf8').trim(),
-      ssl: db.sslMode === SSL_DISABLE ? false : { rejectUnauthorized: true },
+      ssl: sslOption(db.sslMode),
       maxPoolSize: reg.apps[s.app].limits.connections,
     });
   },

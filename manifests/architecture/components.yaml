@@ -322,7 +322,7 @@ capabilities:
     lifecycle: supported
     status: shipped
     declared_by: [066-the-platform-boundary.md, 112-each-platform-application-owns-its-postgresql-cluster.md]
-    interacts_with: [metering, credits, billing]
+    interacts_with: [metering, credits, billing, analytics]
     note: >-
       Required, not selectable (ADR-112). Each application owns its own PostgreSQL
       cluster, so there is no single component a flag could remove: switching this
@@ -447,6 +447,23 @@ capabilities:
       caller and collects nothing: payment is the caller's. Planned until
       ADR-113's isolation proof passes, billing-db's recovery is qualified,
       and the engine's encryption keys are escrowed -- see ADR-113.
+
+  - name: analytics
+    kind: selectable
+    enable: capabilities.analytics.enabled
+    lifecycle: declared
+    status: planned
+    declared_by:
+      - 123-an-application-runs-its-analytics-models-on-the-platform.md
+    interacts_with: [database]
+    note: >-
+      Applications' analytics models: dbt builds and Cube serving over each
+      application's own analytics database (ADR-123). Permission only at the
+      box: the stack (analytics-cnpg, analytics-controller, Cube and Cube
+      Store, chart platform-analytics) runs on a managed cluster only when its
+      SpokePool also sets spec.analytics.enabled, and Cube and Cube Store run
+      only while that cluster has a model set. Planned until the managed-cluster
+      validation passes on a CAPD box -- see ADR-123 §9 and Stage 2.
 
   - name: platformMcp
     kind: selectable

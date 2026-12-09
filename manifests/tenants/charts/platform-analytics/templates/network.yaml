@@ -1,0 +1,163 @@
+# ADR-123 §7, §7a: who reaches what. A declared workload reaches the stack
+# only with its pod's role label (platform-workload's workload.analytics) in a
+# namespace whose application declares analytics (universal-tenant labels it).
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: analytics-cnpg
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: analytics-cnpg
+  ingress:
+    # The controller, dbt builds, Cube, and CNPG's own instances and operator.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: cnpg-system
+    # The one declared ingestion workload of each declaring application.
+    - fromEndpoints:
+        - matchLabels:
+            analytics.platform.io/ingestion: "true"
+            k8s:io.cilium.k8s.namespace.labels.analytics.platform.io/enabled: "true"
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: analytics-cube
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-cube
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+            app.kubernetes.io/name: analytics-controller
+        - matchLabels:
+            analytics.platform.io/calling: "true"
+            k8s:io.cilium.k8s.namespace.labels.analytics.platform.io/enabled: "true"
+      toPorts:
+        - ports: [{port: "4000", protocol: TCP}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: analytics-controller
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-controller
+  ingress:
+    # Cube's sync sidecar and dbt builds.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+    # Declared builders: the registry and the signing endpoint.
+    - fromEndpoints:
+        - matchLabels:
+            analytics.platform.io/builder: "true"
+            k8s:io.cilium.k8s.namespace.labels.analytics.platform.io/enabled: "true"
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: analytics-cubestore
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-cubestore
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+            app.kubernetes.io/name: analytics-cube
+      toPorts:
+        - ports: [{port: "3030", protocol: TCP}]
+---
+# A build reaches analytics-cnpg, the controller (for its project) and DNS,
+# and nothing else: `dbt deps` can't fetch anything (ADR-123 §4a).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: analytics-dbt
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-dbt
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            cnpg.io/cluster: analytics-cnpg
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: analytics-controller
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports: [{port: "53", protocol: UDP}, {port: "53", protocol: TCP}]
+---
+# Tenant side: a declared workload's egress to the stack, by role.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: tenant-analytics-egress
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpointSelector:
+    matchLabels:
+      k8s:io.cilium.k8s.namespace.labels.analytics.platform.io/enabled: "true"
+    matchExpressions:
+      - key: tenant-id
+        operator: Exists
+      - key: agents.x-k8s.io/sandbox
+        operator: DoesNotExist
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+            cnpg.io/cluster: analytics-cnpg
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+            app.kubernetes.io/name: analytics-cube
+      toPorts:
+        - ports: [{port: "4000", protocol: TCP}]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: platform-analytics
+            app.kubernetes.io/name: analytics-controller
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]

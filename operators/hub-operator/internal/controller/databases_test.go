@@ -109,7 +109,9 @@ func (f *fakeDBSecretStore) EnsureTenantFolderAndCredentials(
 	return s.EnsureTenantFolderAndCredentials(ctx, clusterName, tenantId, appId, databases, oauthClients, cacheEnabled, cacheIsFirstTime, gatewayEnabled, privateImages)
 }
 
-func (f *fakeDBSecretStore) GetSecret(context.Context, string, string) (string, error) { return "", nil }
+func (f *fakeDBSecretStore) GetSecret(context.Context, string, string) (string, error) {
+	return "", nil
+}
 func (f *fakeDBSecretStore) SecretExists(context.Context, string, string) (bool, error) {
 	return false, nil
 }
@@ -122,8 +124,9 @@ func (f *fakeDBSecretStore) EnsureTenantAuth(context.Context, string, string, st
 func (f *fakeDBSecretStore) RemoveTenantAuth(context.Context, string, string, string) error {
 	return nil
 }
-func (f *fakeDBSecretStore) HexKey(context.Context, int) (string, error)   { return "deadbeef", nil }
-func (f *fakeDBSecretStore) GenerationAllowed(context.Context) error       { return nil }
+func (f *fakeDBSecretStore) HexKey(context.Context, int) (string, error)                 { return "deadbeef", nil }
+func (f *fakeDBSecretStore) GenerationAllowed(context.Context) error                     { return nil }
+func (f *fakeDBSecretStore) EnsureAnalytics(context.Context, string, string, bool) error { return nil }
 
 func TestAINativeSaaSReconcileDatabasesAndMissingPasswordError(t *testing.T) {
 	scheme := runtime.NewScheme()

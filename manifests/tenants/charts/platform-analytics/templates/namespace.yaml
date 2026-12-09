@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform-analytics
+  labels:
+    app.kubernetes.io/part-of: platform
+    # The controller, Cube and Cube Store run hardened; dbt builds are Jobs
+    # under the same restriction.
+    pod-security.kubernetes.io/enforce: restricted

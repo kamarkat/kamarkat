@@ -39,16 +39,22 @@ func ProvisionDatabase(ctx context.Context, adminURL string, n Names) error {
 	return err
 }
 
-// ProvisionRaw makes the application's roles, the raw schema, raw.append and
-// the current and next partitions (ADR-123 §2, §3). dbURL connects to the
-// application's analytics database as a superuser. Idempotent.
+// DBTConnectionLimit bounds the dbt role: one build at a time per application.
+const DBTConnectionLimit = 4
+
+// ProvisionRaw makes the application's roles, then its raw schema (ADR-123 §2,
+// §3). It is `kakt emu`'s path; on a managed cluster Crossplane makes the roles
+// and the controller runs ProvisionSchema alone. Idempotent.
 func ProvisionRaw(ctx context.Context, dbURL string, n Names, pw Passwords, lim Limits) error {
-	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		return fmt.Errorf("connect to %s: %w", n.Database(), err)
+	if err := ProvisionRoles(ctx, dbURL, n, pw, lim); err != nil {
+		return err
 	}
-	defer conn.Close(ctx)
-	db := quoteIdent(n.Database())
+	return ProvisionSchema(ctx, dbURL, n, lim)
+}
+
+// ProvisionRoles makes the owner and the three login roles with their
+// passwords and connection limits. dbURL connects as a superuser. Idempotent.
+func ProvisionRoles(ctx context.Context, dbURL string, n Names, pw Passwords, lim Limits) error {
 	owner, ingest, dbt, cube := quoteIdent(n.RawOwnerRole()), quoteIdent(n.IngestRole()), quoteIdent(n.DBTRole()), quoteIdent(n.CubeRole())
 	stmts := []string{}
 	role := func(name, opts string) {
@@ -58,8 +64,18 @@ func ProvisionRaw(ctx context.Context, dbURL string, n Names, pw Passwords, lim 
 	}
 	role(owner, "NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT")
 	role(ingest, fmt.Sprintf("LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT %d PASSWORD %s", lim.Connections, quoteLiteral(pw.Ingest)))
-	role(dbt, fmt.Sprintf("LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT %d PASSWORD %s", 4, quoteLiteral(pw.DBT)))
+	role(dbt, fmt.Sprintf("LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT %d PASSWORD %s", DBTConnectionLimit, quoteLiteral(pw.DBT)))
 	role(cube, fmt.Sprintf("LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT %d PASSWORD %s", lim.Connections, quoteLiteral(pw.Cube)))
+	return execTx(ctx, dbURL, n, "provision roles", stmts)
+}
+
+// ProvisionSchema makes the raw schema, raw.append, the grants on the four
+// existing roles and the current and next partitions. dbURL connects to the
+// application's analytics database as a superuser. Idempotent.
+func ProvisionSchema(ctx context.Context, dbURL string, n Names, lim Limits) error {
+	db := quoteIdent(n.Database())
+	owner, ingest, dbt, cube := quoteIdent(n.RawOwnerRole()), quoteIdent(n.IngestRole()), quoteIdent(n.DBTRole()), quoteIdent(n.CubeRole())
+	stmts := []string{}
 	stmts = append(stmts,
 		fmt.Sprintf("ALTER ROLE %s SET statement_timeout = '%ds'", cube, lim.QueryTimeoutSeconds),
 		fmt.Sprintf("ALTER ROLE %s SET statement_timeout = '30s'", ingest),
@@ -149,6 +165,24 @@ func ProvisionRaw(ctx context.Context, dbURL string, n Names, pw Passwords, lim 
 		fmt.Sprintf("GRANT USAGE ON SCHEMA raw TO %s", ingest),
 		fmt.Sprintf("GRANT EXECUTE ON FUNCTION raw.append(text, text, text, text, timestamptz, jsonb) TO %s", ingest),
 	)
+	if err := execTx(ctx, dbURL, n, "provision raw", stmts); err != nil {
+		return err
+	}
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w", n.Database(), err)
+	}
+	defer conn.Close(ctx)
+	return EnsurePartitions(ctx, conn)
+}
+
+// execTx runs stmts in one transaction on dbURL.
+func execTx(ctx context.Context, dbURL string, n Names, what string, stmts []string) error {
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w", n.Database(), err)
+	}
+	defer conn.Close(ctx)
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -156,13 +190,10 @@ func ProvisionRaw(ctx context.Context, dbURL string, n Names, pw Passwords, lim 
 	defer tx.Rollback(ctx) //nolint:errcheck
 	for _, s := range stmts {
 		if _, err := tx.Exec(ctx, s); err != nil {
-			return fmt.Errorf("provision raw (%s…): %w", firstLine(s), err)
+			return fmt.Errorf("%s (%s…): %w", what, firstLine(s), err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	return EnsurePartitions(ctx, conn)
+	return tx.Commit(ctx)
 }
 
 // rawLockKey is the advisory lock that serialises retention with builds in one

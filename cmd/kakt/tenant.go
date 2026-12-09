@@ -43,6 +43,7 @@ func newTenantCmd() *cobra.Command {
 	cmd.AddCommand(newClusterStatusCmd())
 	cmd.AddCommand(newAddAppCmd())
 	cmd.AddCommand(newAddWorkloadCmd())
+	cmd.AddCommand(newTenantCapabilitiesCmd())
 	return cmd
 }
 
@@ -814,4 +815,56 @@ func resolveAppRegistry(ctx context.Context, appDir string, charts, images tenan
 		return err
 	}
 	return tenant.WriteRegistryDecl(appDir, decl)
+}
+
+func newTenantCapabilitiesCmd() *cobra.Command {
+	var opts tenant.CapabilitiesOptions
+	cmd := &cobra.Command{
+		Use:   "capabilities",
+		Short: "Inspect or toggle selectable platform capabilities (observability, support, credits, billing, MCP)",
+		Long: `Inspect or update selectable platform capabilities on a box's management cluster.
+
+With no mutation flags, prints the current capabilities state from
+registry/clusters/<mgmt>/values.yaml. Pass --machinery-only to disable all
+selectable capabilities and keep only required platform machinery, or pass
+--enable / --disable to toggle individual capabilities.`,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			res, err := tenant.ManageCapabilities(opts)
+			if err != nil {
+				return err
+			}
+			for _, st := range res.States {
+				fmt.Printf("  %-14s %t", st.Name, st.After)
+				if st.Before != st.After {
+					fmt.Printf(" (was %t)", st.Before)
+				}
+				fmt.Println()
+			}
+			if !res.Changed {
+				fmt.Printf("Capabilities unchanged on %s (%s).\n", res.Cluster, res.ValuesFile)
+				return nil
+			}
+			if opts.DryRun {
+				fmt.Printf("Dry run: would update %s on %s.\n", res.ValuesFile, res.Cluster)
+				return nil
+			}
+			fmt.Printf("✓ Updated capabilities on %s (%s, committed=%t, pushed=%t)\n",
+				res.Cluster, res.ValuesFile, res.Committed, res.Pushed)
+			if res.Pushed {
+				fmt.Println("  Argo CD reconciles or prunes capability applications on the next sync.")
+			}
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&opts.GitopsDir, "gitops-dir", ".", "root of the tenant GitOps repository")
+	f.StringVar(&opts.Cluster, "cluster", "", "management cluster name (defaults to the box's single management cluster)")
+	f.StringSliceVar(&opts.Enable, "enable", nil, "capabilities to enable ("+strings.Join(tenant.SelectableCapabilities, ", ")+")")
+	f.StringSliceVar(&opts.Disable, "disable", nil, "capabilities to disable ("+strings.Join(tenant.SelectableCapabilities, ", ")+")")
+	f.BoolVar(&opts.MachineryOnly, "machinery-only", false, "disable all selectable capabilities, keeping only required machinery")
+	f.BoolVar(&opts.DryRun, "dry-run", false, "report capability changes without modifying or pushing")
+	f.BoolVar(&opts.NoPush, "no-push", false, "commit capability changes locally without pushing to git remote")
+	return cmd
 }

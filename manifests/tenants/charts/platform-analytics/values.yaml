@@ -1,0 +1,34 @@
+# The analytics capability on one managed cluster (ADR-123).
+#
+# Rendered by the environment manager's platform-analytics ApplicationSet, on a
+# cluster only when the box selects capabilities.analytics AND the cluster's
+# SpokePool sets spec.analytics.enabled (ADR-123 §1). Every value below the
+# images is supplied by that ApplicationSet; none has a usable default.
+
+# This cluster's name: its OpenBao auth mount (spoke-<name>), its transit key
+# names and its backup prefix.
+spokeName: ""
+
+# Images, each pinned by digest by its workflow. `:unbuilt` is never pullable,
+# so a chart rendered before the first build fails visibly rather than running
+# something else.
+images:
+  controller: ghcr.io/kamarkat/kamarkat/analytics-controller:unbuilt
+  dbt: ghcr.io/kamarkat/kamarkat/analytics-dbt:unbuilt
+  cube: ghcr.io/kamarkat/kamarkat/analytics-cube:unbuilt
+  cubestore: ghcr.io/kamarkat/kamarkat/analytics-cubestore:unbuilt
+  postgres: ghcr.io/cloudnative-pg/postgresql:18.6
+
+# analytics-cnpg's volume. Cube Store's is a fixed, small, disposable one.
+storage:
+  databaseSize: 50Gi
+  cubestoreSize: 10Gi
+
+global:
+  environmentSlug: ""
+  provider: ""
+  hubDomain: ""
+  boxId: ""
+  region: ""
+  tls:
+    caTrustConfigMap: ""

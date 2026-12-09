@@ -57,6 +57,18 @@ terminationGracePeriodSeconds: 30
 telemetry:
   otlp: false
   query: false
+# ADR-123: this workload's role in its application's analytics. Each needs the
+# application's universal-tenant capabilities.analytics declaration naming this
+# workload in that role; the pod label alone reaches nothing.
+#   ingestion  raw.append on the application's analytics database:
+#              ANALYTICS_DB_* and ANALYTICS_DB_PASSWORD_FILE.
+#   calling    Cube: ANALYTICS_CUBE_URL and ANALYTICS_TOKEN_FILE.
+#   builder    the platform registry and signing: ANALYTICS_REGISTRY,
+#              ANALYTICS_SIGNING_URL and ANALYTICS_SIGNING_TOKEN_FILE.
+analytics:
+  ingestion: false
+  calling: false
+  builder: false
 spreadAcrossNodes: true
 serviceAccount:
   automountToken: false
@@ -132,6 +144,49 @@ migration:
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- $_ := set $v "env" (concat $v.env $telemetryEnv) -}}
+{{- range $k, $_ := $v.podLabels -}}
+{{- if hasPrefix "analytics.platform.io/" $k -}}
+{{- fail (printf "workload.podLabels may not set %s: it is a platform grant, written from workload.analytics (ADR-123)" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $cm := printf "%s-analytics" $.Values.appId -}}
+{{- $analyticsEnv := list -}}
+{{- $tokenSources := list -}}
+{{- if $v.analytics.ingestion -}}
+{{- $_ := set $v.podLabels "analytics.platform.io/ingestion" "true" -}}
+{{- range $k := list "ANALYTICS_DB_HOST" "ANALYTICS_DB_PORT" "ANALYTICS_DB_NAME" "ANALYTICS_DB_USER" "ANALYTICS_DB_SSLMODE" -}}
+{{- $analyticsEnv = append $analyticsEnv (dict "name" $k "valueFrom" (dict "configMapKeyRef" (dict "name" $cm "key" $k))) -}}
+{{- end -}}
+{{- $analyticsEnv = append $analyticsEnv (dict "name" "ANALYTICS_DB_PASSWORD_FILE" "value" "/var/run/kamarkat/analytics/ingest/password") -}}
+{{- $_ := set $v "extraVolumes" (append $v.extraVolumes (dict "name" "analytics-ingest" "secret" (dict "secretName" (printf "%s-analytics-ingest" $.Values.appId) "defaultMode" 288))) -}}
+{{- $_ := set $v "extraVolumeMounts" (append $v.extraVolumeMounts (dict "name" "analytics-ingest" "mountPath" "/var/run/kamarkat/analytics/ingest" "readOnly" true)) -}}
+{{- end -}}
+{{- if $v.analytics.calling -}}
+{{- $_ := set $v.podLabels "analytics.platform.io/calling" "true" -}}
+{{- $analyticsEnv = concat $analyticsEnv (list
+  (dict "name" "ANALYTICS_CUBE_URL" "valueFrom" (dict "configMapKeyRef" (dict "name" $cm "key" "ANALYTICS_CUBE_URL")))
+  (dict "name" "ANALYTICS_TOKEN_FILE" "value" "/var/run/kamarkat/analytics/tokens/analytics-cube")) -}}
+{{- $tokenSources = append $tokenSources (dict "serviceAccountToken" (dict "audience" "analytics-cube" "expirationSeconds" 600 "path" "analytics-cube")) -}}
+{{- end -}}
+{{- if $v.analytics.builder -}}
+{{- $_ := set $v.podLabels "analytics.platform.io/builder" "true" -}}
+{{- $analyticsEnv = concat $analyticsEnv (list
+  (dict "name" "ANALYTICS_REGISTRY" "valueFrom" (dict "configMapKeyRef" (dict "name" $cm "key" "ANALYTICS_REGISTRY")))
+  (dict "name" "ANALYTICS_SIGNING_URL" "valueFrom" (dict "configMapKeyRef" (dict "name" $cm "key" "ANALYTICS_SIGNING_URL")))
+  (dict "name" "ANALYTICS_SIGNING_TOKEN_FILE" "value" "/var/run/kamarkat/analytics/tokens/analytics-signing")) -}}
+{{- $tokenSources = append $tokenSources (dict "serviceAccountToken" (dict "audience" "analytics-signing" "expirationSeconds" 600 "path" "analytics-signing")) -}}
+{{- end -}}
+{{- if $tokenSources -}}
+{{- $_ := set $v "extraVolumes" (append $v.extraVolumes (dict "name" "analytics-tokens" "projected" (dict "defaultMode" 288 "sources" $tokenSources))) -}}
+{{- $_ := set $v "extraVolumeMounts" (append $v.extraVolumeMounts (dict "name" "analytics-tokens" "mountPath" "/var/run/kamarkat/analytics/tokens" "readOnly" true)) -}}
+{{- end -}}
+{{- range $e := $analyticsEnv -}}
+{{- range $own := $v.env -}}
+{{- if eq $own.name $e.name -}}
+{{- fail (printf "workload.env sets %s, which workload.analytics provides: remove it from env (ADR-123)" $e.name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $v "env" (concat $v.env $telemetryEnv $analyticsEnv) -}}
 {{- toJson $v -}}
 {{- end -}}

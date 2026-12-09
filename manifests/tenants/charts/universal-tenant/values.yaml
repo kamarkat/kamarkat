@@ -154,6 +154,11 @@ capabilities:
     enabled: false
   billing:
     enabled: false
+  # ADR-123: this application's analytics models. The declaration is the
+  # top-level `analytics:` block below; it renders only on a box that selects
+  # the capability and on a cluster whose SpokePool opts in.
+  analytics:
+    enabled: false
   # Per-application OpenFGA authorizer instance (ADR-121).
   # Declare `key` (one of `databases[].key`) and non-empty `workloads` (subset of `workloads`).
   openfga:
@@ -474,3 +479,21 @@ resourceQuota:
 #           databaseKey: main
 #       privileges: [CONNECT]    # optional; CONNECT when omitted
 sharedData: []
+
+# ADR-123 §1: the analytics declaration, required in full when
+# capabilities.analytics.enabled. The same schema `kakt emu` reads.
+#   ingestionWorkload       the one workload that calls raw.append
+#   callingWorkloads        the workloads that query Cube
+#   builders                [{workload}]: the workloads that publish and sign artefacts
+#   sourceRepositories      [{host, organization, repositories?}]: where builds come from
+#   retentionDays, idempotencyHorizonDays   at most 800
+#   limits                  {queryConcurrency, queryTimeoutSeconds, connections}
+# Each workload named must be in `workloads`, and its chart must set the
+# matching platform-workload grant (workload.analytics.ingestion, .calling,
+# .builder).
+analytics: {}
+
+# Set by the environment manager, never by the application: whether the box
+# selects capabilities.analytics, and this cluster's `analytics` label.
+analyticsEnabled: false
+clusterAnalytics: ""

@@ -1,0 +1,225 @@
+# ADR-123 §7: the cluster's Cube stack. Both workloads are declared at zero
+# replicas: analytics-controller scales them while the cluster has a model set
+# (ADR-123 §1, the resource scope), and the ApplicationSet ignores replicas.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: analytics-cube
+  namespace: platform-analytics
+# The sync sidecar reads the cluster's service-account keys with it.
+automountServiceAccountToken: true
+---
+# Each declaring application's Cube password, one key per application, merged
+# in by its TenantAnalytics. Declared empty here so the merges have a target.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: analytics-cube-credentials
+  namespace: platform-analytics
+type: Opaque
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-cube
+  namespace: platform-analytics
+spec:
+  selector:
+    app.kubernetes.io/name: analytics-cube
+  ports:
+    - {name: http, port: 4000, targetPort: 4000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analytics-cube
+  namespace: platform-analytics
+  labels:
+    app.kubernetes.io/name: analytics-cube
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-cube
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: analytics-cube
+    spec:
+      serviceAccountName: analytics-cube
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector:
+        node-role.kubernetes.io/worker: ""
+      initContainers:
+        # A native sidecar: it starts first and runs for the pod's life,
+        # mirroring the controller's serving bundle and the cluster's
+        # service-account keys into the shared directory Cube reads.
+        - name: cube-sync
+          image: {{ .Values.images.controller }}
+          restartPolicy: Always
+          args:
+            - cube-sync
+            - --controller-url=http://{{ include "platform-analytics.controllerHost" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: serving, mountPath: /var/run/kamarkat/analytics/serving}
+            - {name: sync-token, mountPath: /var/run/kamarkat/analytics/token, readOnly: true}
+      containers:
+        - name: cube
+          image: {{ .Values.images.cube }}
+          env:
+            - {name: PORT, value: "4000"}
+            - {name: KAMARKAT_ANALYTICS_BIND, value: "0.0.0.0"}
+            - {name: KAMARKAT_ANALYTICS_REGISTRY, value: /var/run/kamarkat/analytics/serving/registry.json}
+            - {name: CUBEJS_DB_TYPE, value: postgres}
+            - {name: CUBEJS_CUBESTORE_HOST, value: analytics-cubestore.platform-analytics.svc.cluster.local}
+            - {name: CUBEJS_CUBESTORE_PORT, value: "3030"}
+            - {name: CUBEJS_DEV_MODE, value: "false"}
+            - {name: CUBEJS_TELEMETRY, value: "false"}
+            - {name: HOME, value: /tmp}
+            - {name: NODE_ENV, value: production}
+          ports:
+            - {name: http, containerPort: 4000}
+          # The platform's checkAuth answers 401 to an anonymous /meta once the
+          # configuration is loaded: that is readiness.
+          readinessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: serving, mountPath: /var/run/kamarkat/analytics/serving, readOnly: true}
+            - {name: status, mountPath: /var/run/kamarkat/analytics/status, readOnly: true}
+            - {name: credentials, mountPath: /var/run/kamarkat/analytics/cube-credentials, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: serving, emptyDir: {}}
+        - name: sync-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: analytics-serving
+                  expirationSeconds: 600
+                  path: token
+        - name: status
+          secret:
+            secretName: analytics-status-token
+            defaultMode: 0440
+        - name: credentials
+          secret:
+            secretName: analytics-cube-credentials
+            defaultMode: 0440
+---
+# Cube Store: its router and one worker, containers of one pod on one volume
+# (ADR-123 §7). Disposable and not backed up; no high availability is claimed.
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-cubestore
+  namespace: platform-analytics
+spec:
+  selector:
+    app.kubernetes.io/name: analytics-cubestore
+  ports:
+    - {name: http, port: 3030, targetPort: 3030}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: analytics-cubestore
+  namespace: platform-analytics
+  labels:
+    app.kubernetes.io/name: analytics-cubestore
+spec:
+  replicas: 0
+  serviceName: analytics-cubestore
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-cubestore
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: analytics-cubestore
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector:
+        node-role.kubernetes.io/worker: ""
+      containers:
+        - name: router
+          image: {{ .Values.images.cubestore }}
+          env:
+            - {name: CUBESTORE_SERVER_NAME, value: "localhost:9999"}
+            - {name: CUBESTORE_META_PORT, value: "9999"}
+            - {name: CUBESTORE_WORKERS, value: "localhost:10001"}
+            - {name: CUBESTORE_HTTP_PORT, value: "3030"}
+            - {name: CUBESTORE_STATUS_PORT, value: "3031"}
+            - {name: CUBESTORE_DATA_DIR, value: /data/router}
+            - {name: CUBESTORE_REMOTE_DIR, value: /data/remote}
+            - {name: CUBESTORE_TELEMETRY, value: "false"}
+            - {name: CUBESTORE_LOG_LEVEL, value: warn}
+          ports:
+            - {name: http, containerPort: 3030}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 3031}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 2Gi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+        - name: worker
+          image: {{ .Values.images.cubestore }}
+          env:
+            - {name: CUBESTORE_SERVER_NAME, value: "localhost:10001"}
+            - {name: CUBESTORE_WORKER_PORT, value: "10001"}
+            - {name: CUBESTORE_META_ADDR, value: "localhost:9999"}
+            - {name: CUBESTORE_WORKERS, value: "localhost:10001"}
+            - {name: CUBESTORE_STATUS_PORT, value: "3032"}
+            - {name: CUBESTORE_DATA_DIR, value: /data/worker}
+            - {name: CUBESTORE_REMOTE_DIR, value: /data/remote}
+            - {name: CUBESTORE_TELEMETRY, value: "false"}
+            - {name: CUBESTORE_LOG_LEVEL, value: warn}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "2", memory: 4Gi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: {{ include "platform-analytics.storageClass" . }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.cubestoreSize }}

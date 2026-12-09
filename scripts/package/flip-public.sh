@@ -23,6 +23,8 @@ PACKAGES=(
   # the already-published check, not here, because they were not listed.
   "platform-spoke-gateway|kamarkat/charts/platform-spoke-gateway|$PKG/charts%2Fplatform-spoke-gateway/settings"
   "platform-spoke-datasources|kamarkat/charts/platform-spoke-datasources|$PKG/charts%2Fplatform-spoke-datasources/settings"
+  # ADR-123: rendered on opted-in spokes by the platform-analytics ApplicationSet.
+  "platform-analytics|kamarkat/charts/platform-analytics|$PKG/charts%2Fplatform-analytics/settings"
   "platform-workload|kamarkat/charts/platform-workload|$PKG/charts%2Fplatform-workload/settings"
   # ADR-078 add.12 §6: rendered on the hub by the tenant-dashboards
   # ApplicationSets, which pull it like every other bundle chart.
@@ -38,6 +40,11 @@ PACKAGES=(
   # postgres-partman by the billing cluster (CNPG pulls it on each node), so
   # both must be anonymously pullable and neither was listed.
   "support-agent|kamarkat/kamarkat/support-agent|$PKG/kamarkat%2Fsupport-agent/settings"
+  # ADR-123: pulled by spokes with no imagePullSecret.
+  "analytics-controller|kamarkat/kamarkat/analytics-controller|$PKG/kamarkat%2Fanalytics-controller/settings"
+  "analytics-dbt|kamarkat/kamarkat/analytics-dbt|$PKG/kamarkat%2Fanalytics-dbt/settings"
+  "analytics-cube|kamarkat/kamarkat/analytics-cube|$PKG/kamarkat%2Fanalytics-cube/settings"
+  "analytics-cubestore|kamarkat/kamarkat/analytics-cubestore|$PKG/kamarkat%2Fanalytics-cubestore/settings"
   "postgres-partman|kamarkat/kamarkat/postgres-partman|$PKG/kamarkat%2Fpostgres-partman/settings"
 )
 

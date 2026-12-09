@@ -68,7 +68,7 @@ sources:
 		"outputs": map[string]any{"platform": map[string]any{
 			"type": "postgres", "host": r.Conn.Host, "port": r.Conn.Port, "dbname": r.Conn.Database,
 			"user": r.Conn.User, "password": strings.TrimSpace(string(pw)), "schema": r.Schema, "threads": 2,
-			"sslmode": SSLModeDisable,
+			"sslmode": r.Conn.SSLMode,
 		}},
 	}}
 	pb, _ := json.Marshal(profile) // JSON is valid YAML.

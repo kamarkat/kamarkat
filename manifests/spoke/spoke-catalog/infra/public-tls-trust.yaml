@@ -24,7 +24,7 @@ spec:
   matchConditions:
     - name: tls-consumer-namespace
       expression: >-
-        object.metadata.name in ['platform-ops', 'platform-observability'] ||
+        object.metadata.name in ['platform-ops', 'platform-observability', 'platform-analytics'] ||
         (has(object.metadata.labels) && 'tenant-id' in object.metadata.labels)
   variables:
     - name: sourceConfigMap

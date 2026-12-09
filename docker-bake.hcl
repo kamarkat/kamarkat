@@ -39,6 +39,10 @@ group "default" {
     "ephemeral-job-operator",
     "ephemeral-vm-provisioner",
     "workspace-sync",
+    "analytics-controller",
+    "analytics-dbt",
+    "analytics-cube",
+    "analytics-cubestore",
   ]
 }
 
@@ -155,3 +159,45 @@ target "workspace-sync" {
     BASE_IMAGE = "debian:bookworm-slim"
   }
 }
+
+# ADR-123: the analytics capability's images on managed clusters.
+target "analytics-controller" {
+  inherits = ["go-image-common"]
+  target   = "analytics-controller"
+  tags     = image_tags("analytics-controller")
+  args = {
+    TARGET     = "cmd/analytics-controller"
+    BIN        = "analytics-controller"
+    BASE_IMAGE = "gcr.io/distroless/static:nonroot"
+  }
+}
+
+target "analytics-images-common" {
+  context   = "."
+  platforms = ["linux/amd64", "linux/arm64"]
+  labels = {
+    "org.opencontainers.image.source" = SOURCE_URL
+  }
+}
+
+target "analytics-dbt" {
+  inherits   = ["analytics-images-common"]
+  dockerfile = "images/analytics-dbt/Dockerfile"
+  tags       = image_tags("analytics-dbt")
+  contexts = {
+    controller = "target:analytics-controller"
+  }
+}
+
+target "analytics-cube" {
+  inherits   = ["analytics-images-common"]
+  dockerfile = "images/analytics-cube/Dockerfile"
+  tags       = image_tags("analytics-cube")
+}
+
+target "analytics-cubestore" {
+  inherits   = ["analytics-images-common"]
+  dockerfile = "images/analytics-cubestore/Dockerfile"
+  tags       = image_tags("analytics-cubestore")
+}
+

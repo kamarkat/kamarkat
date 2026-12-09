@@ -73,4 +73,8 @@ spec:
     # hub-bootstrap.sh refuses to wait on a database when no node can schedule.
     count: 0
     instanceType: cx33
+  # ADR-123 §1: run the analytics stack on this cluster. Takes effect only
+  # while the box also selects capabilities.analytics.
+  analytics:
+    enabled: false
   maxTenantCapacity: 20

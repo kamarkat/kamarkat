@@ -49,7 +49,7 @@ func Publish(ctx context.Context, r PublishRequest) (PublishResult, error) {
 		return PublishResult{}, err
 	}
 	client := &http.Client{Timeout: 2 * time.Minute}
-	oci := OCIClient{Base: "http://" + r.Registry, HTTP: client}
+	oci := OCIClient{Base: "http://" + r.Registry, HTTP: client, TokenFile: r.TokenFile}
 	digest, err := oci.PushArtefact(ctx, r.Repository, layer)
 	if err != nil {
 		return PublishResult{}, err

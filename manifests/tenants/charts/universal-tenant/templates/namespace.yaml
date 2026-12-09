@@ -22,6 +22,11 @@ metadata:
     # A pod still needs its own client label (platform-workload telemetry.query).
     observability.platform.io/query: enabled
 {{- end }}
+{{- if ((.Values.capabilities).analytics).enabled }}
+    # ADR-123: the namespace's grant to the cluster's analytics stack. A pod
+    # still needs its own role label (platform-workload workload.analytics).
+    analytics.platform.io/enabled: "true"
+{{- end }}
 {{- if (.Values.burstCompute | default dict).enabled }}
     # ADR-052 §4: the capability grant. The burst placement policy matches on
     # this label, so a sandbox pod in this namespace is mutated onto burst

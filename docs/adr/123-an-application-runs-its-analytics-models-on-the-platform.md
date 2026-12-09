@@ -1,7 +1,7 @@
 # ADR-123: An application runs its analytics models on the platform
 
 **Date:** 2026-12-08
-**Status:** Accepted as design (2026-12-08), revision 6. Stage 1, `kakt emu` (§9), is implemented. Stage 2, managed clusters, is not.
+**Status:** Accepted as design (2026-12-08), revision 7. Stage 1, `kakt emu` (§9), is implemented. Stage 2, managed clusters, is being implemented.
 - Revision 1 was rejected at design review on 2026-12-08. The review approved the architecture and ownership boundaries, including the new controller, and required four corrections:
   - a production-stable dbt;
   - Cube's production cache and queue;
@@ -31,6 +31,7 @@
   - scoped joins (§4a);
   - the retention ceiling (§3);
   - tenant ids that aren't DNS labels, and names for long ids (§2).
+- Revision 7 (2026-12-09, the platform owner's decision) scopes what runs where (§1, §1a, §2, §5, §7): the box permits the capability, each managed cluster opts in, and within an opted-in cluster each component runs only while something uses it.
 **Amends:** ADR-118 (the analytics database is not the lakehouse's; its projection cluster is renamed), ADR-119 (`kakt emu` gains the capability), ADR-120 (an analytics database is not a declared database and has three roles)
 **Relates to:** ADR-066 (selectable capabilities), ADR-078 (observability), ADR-112 (each platform application owns its PostgreSQL cluster), ADR-117 (OpenBao), ADR-121 (an application's own authorizer); Waypoint ADR-077 (business analytics)
 **Requested by:** Waypoint, in `.agents/spec/analytics/analytics-capability-request.md` and `analytics-delivery-request.md`
@@ -63,7 +64,15 @@
 
 ### 1. The capability
 
-- **The box selects it** with `capabilities.analytics.enabled`, off by default: the pattern of ADR-066, as for credits, billing and the lakehouse. An application declaring it on a box that doesn't select it fails to render.
+- **Three scopes decide what runs:**
+
+  | Scope | Set by | Effect |
+  |---|---|---|
+  | Box | `capabilities.analytics.enabled` in the box's management values, off by default (ADR-066) | Permission only. Nothing runs on any cluster because of it. An application declaring analytics on a box that doesn't select it fails to render. |
+  | Managed cluster | `spec.analytics.enabled` on that cluster's `SpokePool`, false by default, carried to the cluster's ArgoCD entry as the label `analytics: enabled` | The shared stack (§1a) is installed on that cluster only, and only while the box also selects the capability. An application declaring analytics that is placed on a cluster without it fails to render, naming the cluster. A cluster that should stay light never carries it. |
+  | Resource | The cluster's own state | Within an opted-in cluster, `analytics-cnpg` and the controller run; the Cube API instances and Cube Store run only while the cluster has at least one model set, and dbt runs only as a Job during a build (§5, §7). |
+
+  The cluster flag is explicit, not derived from what is placed there, so the hub checks it when it renders an application and nothing computes demand per cluster.
 - **An application declares it** in its own values: the ingestion workload, the calling workloads, the raw retention period and resource limits. A declaration naming an unknown workload fails to render.
 - **Turning it off** follows ADR-118 §10's states: Enabled, Retained while any application's analytics database remains, Disabled. Nothing is deleted while data remains.
 
@@ -91,7 +100,7 @@
 ### 2. The analytics cluster and database
 
 - **`analytics-cnpg` belongs to this capability.**
-  - It is a CNPG cluster on each managed cluster, present while the box selects `capabilities.analytics`.
+  - It is a CNPG cluster on each managed cluster that opts in (§1), present while the box also selects `capabilities.analytics`.
   - It is a platform application cluster in ADR-112's sense: owner roles separate from login roles, a pooler, backups to the cluster's object store, the 1/2/3 replica ladder by environment, metrics and a NetworkPolicy.
 - **The lakehouse keeps its own cluster.** ADR-118's projection cluster is renamed `lakehouse-projection-cnpg`. It stays single-instance, rebuildable and unbacked. Adopting the lakehouse later never touches analytics data.
 - **Each declaring application gets one database,** `<tenantId>-<appId>-analytics`, with three login roles:
@@ -226,9 +235,10 @@ Failure at any step is a named admission failure, and nothing from the artefact 
   - tell Cube which digests to serve;
   - report status per model.
 
-  A Crossplane composition can't report per-model status, and hub-operator reconciles only hub resources. **This is a new controller, `analytics-controller`, in a platform namespace on each managed cluster, present while the capability is selected.** The design review approved it (2026-12-08).
+  A Crossplane composition can't report per-model status, and hub-operator reconciles only hub resources. **This is a new controller, `analytics-controller`, in a platform namespace on each managed cluster that opts in (§1).** The design review approved it (2026-12-08).
 - **One implementation.** Its logic lives in one shared package, run by the controller on clusters and in-process by `kakt emu`, as the lakehouse reconciler is (ADR-118, ADR-119).
 - **It also owns the raw schema's partitions and retention** (§3).
+- **It decides which serving components run.** It scales the Cube API instances and Cube Store from zero when the cluster's first model set appears, and back to zero when its last one is retired. ArgoCD ignores their replica counts.
 
 ### 6. Builds and the ingestion watermark
 
@@ -270,7 +280,7 @@ Failure at any step is a named admission failure, and nothing from the artefact 
   | Component | Instances | Role |
   |---|---|---|
   | API instances | the 1/2/3 ladder by environment | Serve queries |
-  | Refresh worker | 1 | Refresh-key checks and cache invalidation; pre-aggregation builds once they are decided |
+  | Refresh worker | 0 | Not run: the platform schedules no refresh contexts, and API instances check refresh keys per query. It returns with pre-aggregations |
   | Cube Store router | 1 | The cache and queue store for every API instance and the refresh worker; routes to workers |
   | Cube Store workers | at least 1 | Execution; pre-aggregation storage once they are decided |
 
@@ -388,6 +398,7 @@ Failure at any step is a named admission failure, and nothing from the artefact 
 | Resource Class | System of Record | Lifecycle Owner | Reconciler | Consumer | Phase |
 |---|---|---|---|---|---|
 | Capability selection | The box's management values | Box owner | ArgoCD | All below | Day-1+ |
+| A managed cluster's opt-in | `spec.analytics.enabled` on its `SpokePool` (the box's repository) | Box owner | Crossplane, Cluster API, capi2argo (label propagation); ArgoCD | The analytics ApplicationSet, universal-tenant | Day-1+ |
 | Application declaration | The application's values | Application | ArgoCD (universal-tenant) | The analytics controller, Crossplane | Day-1+ |
 | `analytics-cnpg` | Git (managed-cluster catalogue) | Platform | CNPG | Analytics databases | Day-1+ |
 | Analytics database, roles, `raw` schema, partitions | `analytics-cnpg` | Platform | Crossplane (database, roles); analytics controller (schema, partitions, retention) | Ingestion workload, dbt, Cube | Day-1+ |
@@ -414,7 +425,7 @@ Failure at any step is a named admission failure, and nothing from the artefact 
 
 - A new controller on every managed cluster that selects the capability.
 - Each build copies the current schema before building, which costs storage and time in proportion to the data. Acceptable at the expected scale, and measured before it isn't.
-- One Cube stack per managed cluster (API instances, a refresh worker, and one Cube Store pod with its volume) while the capability is selected, whatever the number of applications.
+- One Cube stack per opted-in managed cluster (API instances and one Cube Store pod with its volume) while it has at least one model set, whatever the number of applications.
 - Any Cube Store failure makes the cluster's analytics serving unavailable until it recovers.
 - Offline token checks leave a revocation window of up to 10 minutes.
 - Applications on a cluster share the Cube process and Cube Store; their isolation is the platform's configuration, not separate processes.
@@ -422,7 +433,8 @@ Failure at any step is a named admission failure, and nothing from the artefact 
 - No pre-aggregations until they are decided, so heavy queries run against Postgres.
 - Applications must sign their artefacts and publish provenance from their CI; an unsigned artefact never runs.
 - Applications share `analytics-cnpg`'s compute; the limits in §2 bound, but don't remove, a noisy neighbour.
-- One more backed-up CNPG cluster per managed cluster while the capability is on.
+- One more backed-up CNPG cluster per opted-in managed cluster.
+- A cluster's operator must opt it in before an application placed there can declare analytics.
 
 ## Impact
 
@@ -430,7 +442,7 @@ Failure at any step is a named admission failure, and nothing from the artefact 
 - **ADR-119:** `kakt emu` gains `capabilities.analytics` (§9).
 - **ADR-120:** analytics databases are outside `databases[]`, and have three roles.
 - **ADR-078:** dbt, model-set and Cube health are observed like any platform service.
-- **The managed-cluster catalogue** (`analytics-cnpg`, `platform-analytics`, the controller and the Cube stack, gated by the capability), **universal-tenant** (the declaration and the ingest credential), **hub-operator** (credentials), **the component inventory and `kakt emu`.**
+- **The managed-cluster catalogue** (`analytics-cnpg`, `platform-analytics`, the controller and the Cube stack, gated by the box capability and the cluster's opt-in), **the SpokePool XRD and compositions** (`spec.analytics.enabled` and the cluster label), **universal-tenant** (the declaration and the ingest credential), **hub-operator** (credentials), **the component inventory and `kakt emu`.**
 
 ## References
 

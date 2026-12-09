@@ -1,0 +1,144 @@
+# ADR-123 §2: analytics-cnpg, one per opted-in cluster; a database per declaring
+# application, composed by its TenantAnalytics. ADR-112's shape: the platform's
+# replica ladder, worker nodes only, backups to the cluster's object store.
+{{- $spoke := include "platform-analytics.spoke" . }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: s3-credentials
+  namespace: platform-analytics
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: openbao-platform
+    kind: ClusterSecretStore
+  target:
+    name: s3-credentials
+    creationPolicy: Owner
+    template:
+      type: Opaque
+      data:
+        access-key-id: "{{ "{{" }} .accessKeyId {{ "}}" }}"
+        secret-access-key: "{{ "{{" }} .secretAccessKey {{ "}}" }}"
+        region: {{ required "global.region is required" .Values.global.region | quote }}
+  data:
+    - secretKey: accessKeyId
+      remoteRef:
+        key: spokes/{{ $spoke }}/platform
+        property: S3_ACCESS_KEY_ID
+    - secretKey: secretAccessKey
+      remoteRef:
+        key: spokes/{{ $spoke }}/platform
+        property: S3_SECRET_ACCESS_KEY
+---
+# Crossplane's login on analytics-cnpg, for the roles it composes: the same
+# per-cluster crossplane-admin password shared-cnpg's managed role uses.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: crossplane-admin-credentials
+  namespace: platform-analytics
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: openbao-platform
+    kind: ClusterSecretStore
+  target:
+    name: crossplane-admin-credentials
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      data:
+        username: crossplane_admin
+        password: "{{ "{{" }} .password {{ "}}" }}"
+        endpoint: analytics-cnpg-rw.platform-analytics.svc.cluster.local
+        port: "5432"
+  data:
+    - secretKey: password
+      remoteRef:
+        key: spokes/{{ $spoke }}/platform
+        property: crossplane-admin-password
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: analytics-cnpg
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  instances: {{ include "platform-analytics.ladder" . }}
+  imageName: {{ .Values.images.postgres }}
+  # analytics-controller's own login: it creates the artefacts database and
+  # owns each application's raw schema, partitions and retention (ADR-123 §3).
+  enableSuperuserAccess: true
+  managed:
+    roles:
+      - name: crossplane_admin
+        ensure: present
+        login: true
+        createdb: true
+        createrole: true
+        connectionLimit: -1
+        inherit: true
+        passwordSecret:
+          name: crossplane-admin-credentials
+  postgresql:
+    parameters:
+      max_connections: "300"
+      shared_buffers: "256MB"
+  storage:
+    size: {{ .Values.storage.databaseSize }}
+    storageClass: {{ include "platform-analytics.storageClass" . }}
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    nodeSelector:
+      node-role.kubernetes.io/worker: ""
+  backup:
+    barmanObjectStore:
+      destinationPath: s3://{{ required "global.boxId is required" .Values.global.boxId }}/spokes/{{ $spoke }}/analytics/
+      endpointURL: {{ include "platform-analytics.objectStore" . }}
+      s3Credentials:
+        accessKeyId: {name: s3-credentials, key: access-key-id}
+        secretAccessKey: {name: s3-credentials, key: secret-access-key}
+        region: {name: s3-credentials, key: region}
+      wal:
+        compression: gzip
+      data:
+        compression: gzip
+    retentionPolicy: "30d"
+  monitoring:
+    enablePodMonitor: true
+  resources:
+    requests: {memory: 512Mi, cpu: 250m}
+    limits: {memory: 2Gi, cpu: "2"}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: analytics-cnpg-daily
+  namespace: platform-analytics
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  schedule: "0 0 3 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: analytics-cnpg
+---
+apiVersion: postgresql.sql.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: analytics-cnpg
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  credentials:
+    source: PostgreSQLConnectionSecret
+    connectionSecretRef:
+      namespace: platform-analytics
+      name: crossplane-admin-credentials
+  defaultDatabase: postgres
+  sslMode: require

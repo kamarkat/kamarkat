@@ -1,0 +1,88 @@
+---
+# ADR-123: sends an application's analytics declaration to its managed cluster,
+# where the platform-analytics chart composes the database, roles and
+# credentials, and analytics-controller reads it (mirrors appdatabase-spoke).
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: appanalytics-spoke
+  labels:
+    resource-type: app-analytics
+spec:
+  compositeTypeRef:
+    apiVersion: nutgraf.in/v1alpha1
+    kind: AppAnalytics
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: tenant-analytics-remote
+            base:
+              apiVersion: kubernetes.crossplane.io/v1alpha2
+              kind: Object
+              spec:
+                managementPolicies:
+                  - "*"
+                forProvider:
+                  manifest:
+                    apiVersion: nutgraf.in/v1alpha1
+                    kind: TenantAnalytics
+                    metadata:
+                      name: ""  # Patched: <tenantId>-<appId>
+                    spec: {}
+                providerConfigRef:
+                  name: ""  # Patched: clusterName
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.clusterName
+                toFieldPath: spec.providerConfigRef.name
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "%s-%s-tenant-analytics"
+                toFieldPath: metadata.name
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: spec.tenantId
+                    - fromFieldPath: spec.appId
+                  strategy: string
+                  string:
+                    fmt: "%s-%s"
+                toFieldPath: spec.forProvider.manifest.metadata.name
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.tenantId
+                toFieldPath: spec.forProvider.manifest.spec.tenantId
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.appId
+                toFieldPath: spec.forProvider.manifest.spec.appId
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.clusterName
+                toFieldPath: spec.forProvider.manifest.spec.clusterName
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.namespace
+                toFieldPath: spec.forProvider.manifest.spec.namespace
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.database
+                toFieldPath: spec.forProvider.manifest.spec.database
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.roles
+                toFieldPath: spec.forProvider.manifest.spec.roles
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.declaration
+                toFieldPath: spec.forProvider.manifest.spec.declaration
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.serviceAccounts
+                toFieldPath: spec.forProvider.manifest.spec.serviceAccounts
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.manifest.status.ready
+                toFieldPath: status.ready

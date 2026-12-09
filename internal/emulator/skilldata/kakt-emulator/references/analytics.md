@@ -141,7 +141,16 @@ kakt emu analytics publish --dir ./analytics --repository acme/shop-analytics \
 # {"artefact": "127.0.0.1:…/acme/shop-analytics@sha256:…", "digest": "sha256:…", ...}
 ```
 
-or, without `kakt`, push the config, layer and manifest above to `$ANALYTICS_REGISTRY` (the OCI distribution API, plain HTTP in the emulator), then call the signing endpoint. The same call is served on clusters:
+or, without `kakt`, push the config, layer and manifest above to `$ANALYTICS_REGISTRY`, then call the signing endpoint. Both are the same on clusters.
+
+**The registry** is the platform's, in the emulator and on clusters:
+- the OCI distribution API over plain HTTP, at `$ANALYTICS_REGISTRY`;
+- every request carries `Authorization: Bearer <contents of ANALYTICS_SIGNING_TOKEN_FILE>`, the same token as signing; any other caller gets `401` or `403`;
+- what a builder pushes is its own application's: another application's builder can neither read nor overwrite it;
+- supported: blob uploads (monolithic, or `POST` then `PATCH`… `PUT`), blob and manifest `GET`/`HEAD`, and manifest `PUT` by tag or digest. Nothing is listed or deleted through it;
+- **the platform owns the artefacts' lifecycle:** an artefact no model set names is removed with its attestation after 7 days. Retiring a model set is all an application does.
+
+The signing call:
 
 ```
 POST $ANALYTICS_SIGNING_URL/v1/sign
@@ -251,9 +260,21 @@ x-analytics-digest: sha256:…
 
 - One Postgres with trust authentication: role passwords are issued and used as on a cluster, but the server does not enforce them.
 - No resource-limit enforcement (CPU or memory), and network isolation by the emulator's guard, not Cilium.
-- Artefacts come from the emulator's registry, signed by the emulator's per-instance key.
+- The registry keeps artefacts in memory for the instance's life, and signs with a per-instance key. On a cluster both are durable: artefacts in the cluster's analytics database, the key in OpenBao.
 - One Cube instance, and Cube Store on local disk.
 - Throughput and scale.
 - `POST /__emu/reset` doesn't clear analytics. Run `kakt emu down` for a clean instance.
 
 Identical to a cluster: refresh bounds, the watermark, admission and contract checks, failures, scope enforcement and workload identity.
+
+## On managed clusters
+
+The same variables, headers, endpoints, artefact, admission and model sets. What differs is where things are:
+- **Which clusters:** the box selects `capabilities.analytics`, and the cluster your application runs on opts in. Declaring analytics anywhere else fails to render, naming what's missing.
+- **Your values:** `capabilities.analytics.enabled: true` and the `analytics:` block above in the application's universal-tenant values. Each declared workload's chart sets its grant in `platform-workload`: `workload.analytics.ingestion`, `.calling` or `.builder`. That grant mounts the variables, the credential and the tokens; nothing else does.
+- **Variables:**
+  - `ANALYTICS_DB_HOST` is the cluster's analytics database, and `ANALYTICS_DB_SSLMODE` is `require`;
+  - `ANALYTICS_CUBE_URL` is Cube's in-cluster Service;
+  - `ANALYTICS_REGISTRY` and `ANALYTICS_SIGNING_URL` are analytics-controller's in-cluster Service.
+- **The platform clock** has no offset, and there is no `/__emu/analytics/clock`.
+

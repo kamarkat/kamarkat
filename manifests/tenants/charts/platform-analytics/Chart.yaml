@@ -1,0 +1,5 @@
+apiVersion: v2
+name: platform-analytics
+description: The analytics capability's shared stack on one managed cluster (ADR-123 §1a), installed only where the box selects the capability and the cluster opts in
+type: application
+version: 0.1.0

@@ -23,6 +23,14 @@ const (
 func SpokePlatformScope(cluster string) string { return "spokes/" + cluster + "/platform" }
 func TenantScope(cluster, app string) string   { return "spokes/" + cluster + "/tenants/" + app }
 
+// AnalyticsScope holds one application's analytics passwords on its cluster
+// (ADR-123 §2): read by that cluster's platform identity, never the
+// application's, which receives only the ingest password, in its own scope.
+func AnalyticsScope(cluster, app string) string { return "spokes/" + cluster + "/analytics/" + app }
+
+// analyticsScopes is every AnalyticsScope of a cluster, as a policy path.
+func analyticsScopes(cluster string) string { return "spokes/" + cluster + "/analytics/*" }
+
 type kvDoc struct {
 	Data struct {
 		Data     map[string]any `json:"data"`

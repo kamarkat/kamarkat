@@ -1,0 +1,93 @@
+---
+# ADR-123: one application's analytics declaration on one managed cluster,
+# rendered on the hub by universal-tenant and sent to that cluster as a
+# TenantAnalytics by the appanalytics-spoke composition, as AppDatabase is.
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: appanalytics.nutgraf.in
+spec:
+  group: nutgraf.in
+  names:
+    kind: AppAnalytics
+    plural: appanalytics
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [tenantId, appId, clusterName, namespace, database, roles, declaration, serviceAccounts]
+            properties:
+              tenantId:
+                type: string
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              appId:
+                type: string
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              clusterName:
+                type: string
+                description: "The managed cluster this instance runs on."
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+              namespace:
+                type: string
+                description: "The application's namespace on that cluster."
+              database:
+                type: string
+                description: "Derived by universal-tenant; analytics-controller refuses a name it does not derive itself."
+                maxLength: 63
+              roles:
+                type: object
+                required: [owner, ingest, dbt, cube]
+                properties:
+                  owner: {type: string, maxLength: 63}
+                  ingest: {type: string, maxLength: 63}
+                  dbt: {type: string, maxLength: 63}
+                  cube: {type: string, maxLength: 63}
+              serviceAccounts:
+                type: object
+                description: "Each declared workload's ServiceAccount."
+                additionalProperties:
+                  type: string
+              declaration:
+                type: object
+                description: "The application's capabilities.analytics, as declared (ADR-123 §1)."
+                required: [ingestionWorkload, callingWorkloads, retentionDays, idempotencyHorizonDays, builders, sourceRepositories, limits]
+                properties:
+                  ingestionWorkload: {type: string}
+                  callingWorkloads:
+                    type: array
+                    items: {type: string}
+                  retentionDays: {type: integer, minimum: 1, maximum: 800}
+                  idempotencyHorizonDays: {type: integer, minimum: 1, maximum: 800}
+                  builders:
+                    type: array
+                    items:
+                      type: object
+                      required: [workload]
+                      properties:
+                        workload: {type: string}
+                  sourceRepositories:
+                    type: array
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                  limits:
+                    type: object
+                    required: [queryConcurrency, queryTimeoutSeconds, connections]
+                    properties:
+                      queryConcurrency: {type: integer, minimum: 1, maximum: 16}
+                      queryTimeoutSeconds: {type: integer, minimum: 1, maximum: 300}
+                      connections: {type: integer, minimum: 1, maximum: 40}
+          status:
+            type: object
+            properties:
+              ready:
+                type: boolean

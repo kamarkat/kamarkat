@@ -1,0 +1,79 @@
+{{- if (dig "analytics" "enabled" false .Values.capabilities) }}
+---
+# ADR-123 §1: the analytics stack, on the managed clusters that opt in.
+#
+# TWO SCOPES DECIDE IT. The box's capabilities.analytics.enabled makes this
+# ApplicationSet exist at all; the cluster generator then selects only the
+# clusters whose SpokePool sets spec.analytics.enabled, which the SpokePool
+# composition writes as the cluster label `analytics: enabled` (carried to the
+# ArgoCD cluster by capi2argo, like `environment`). A cluster without the label
+# runs none of it.
+#
+# The third scope is inside the chart: Cube and Cube Store are declared at zero
+# replicas and analytics-controller scales them while the cluster has a model
+# set, so their replica counts are ignored here.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-analytics
+  namespace: platform-ops
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    # The analytics databases are authoritative data: removing this
+    # Application (the box or cluster flag turned off) must not delete them.
+    # ADR-123 §1: nothing is deleted while data remains.
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            spoke-type: pool
+            analytics: enabled
+  template:
+    metadata:
+      name: 'platform-analytics-{{"{{"}} .name {{"}}"}}'
+      namespace: platform-ops
+      labels:
+        app.kubernetes.io/part-of: platform
+        resource-type: analytics
+    spec:
+      project: boundary-03
+      source:
+        {{ include "environment-manager.chartSource" (dict "root" $ "chart" "platform-analytics") | indent 8 | trim }}
+        helm:
+          values: |
+            spokeName: '{{"{{"}}.name{{"}}"}}'
+      {{- include "environment-manager.globalValues" (dict "root" $ "environmentSlug" (printf "'%s index .metadata.labels \"environment\" %s'" "{{" "}}") "provider" (printf "'%s index .metadata.labels \"provider\" %s'" "{{" "}}")) | nindent 12 }}
+      destination:
+        name: '{{"{{"}} .name {{"}}"}}'
+        namespace: platform-analytics
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          name: analytics-cube
+          jsonPointers: [/spec/replicas]
+        - group: apps
+          kind: StatefulSet
+          name: analytics-cubestore
+          jsonPointers: [/spec/replicas]
+        # Each application's Cube password is merged in by ESO.
+        - kind: Secret
+          name: analytics-cube-credentials
+          jsonPointers: [/data]
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+          - RespectIgnoreDifferences=true
+        retry:
+          limit: 5
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 3m
+{{- end }}

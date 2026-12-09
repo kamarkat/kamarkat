@@ -118,6 +118,19 @@ spec:
                   minimum: 1
                   maximum: 100
                   default: 100
+                analytics:
+                  type: object
+                  description: >
+                    ADR-123 §1: whether this cluster runs the analytics stack. Takes
+                    effect only while the box also selects capabilities.analytics.
+                    Propagated to the cluster's ArgoCD entry as the label
+                    `analytics: enabled|disabled`, which the platform-analytics
+                    ApplicationSet selects on and universal-tenant checks.
+                  default: {}
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
             status:
               type: object
               properties:

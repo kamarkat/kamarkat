@@ -1,0 +1,63 @@
+# AnalyticsModelSet (ADR-123 §4): one per artefact, in the application's
+# namespace. Reconciled by analytics-controller on a managed cluster and in
+# process by `kakt emu`, from internal/platform/analytics.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: analyticsmodelsets.analytics.kamarkat.io
+spec:
+  group: analytics.kamarkat.io
+  scope: Namespaced
+  names:
+    kind: AnalyticsModelSet
+    listKind: AnalyticsModelSetList
+    plural: analyticsmodelsets
+    singular: analyticsmodelset
+    shortNames: [ams]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Reason, type: string, jsonPath: .status.reason}
+        - {name: Watermark, type: string, jsonPath: .status.watermark}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [artefact, refreshSeconds, models]
+              properties:
+                artefact:
+                  type: string
+                  description: The artefact by digest, <repository>@sha256:<hex>. A tag is not accepted.
+                  pattern: '^[^@\s]+@sha256:[0-9a-f]{64}$'
+                  maxLength: 512
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: a model set's artefact can't change; apply a new model set for a new release
+                refreshSeconds:
+                  type: integer
+                  minimum: 300
+                  maximum: 86400
+                models:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  x-kubernetes-list-type: set
+                  items:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_]{0,62}$'
+                buildRequest:
+                  type: string
+                  maxLength: 128
+                  description: Changing this asks for an immediate build (activation).
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

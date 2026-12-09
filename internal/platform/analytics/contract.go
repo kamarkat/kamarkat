@@ -7,6 +7,9 @@ const (
 	// Projected token audiences: queries to Cube, and a builder's signing call.
 	CubeAudience    = "analytics-cube"
 	SigningAudience = "analytics-signing"
+	// ServingAudience is the platform's own: Cube's sync sidecar and a build
+	// Job authenticate to the controller with it. No application holds it.
+	ServingAudience = "analytics-serving"
 
 	// Request headers a calling workload sends with its token (cube.js HEADER_*).
 	HeaderScope  = "x-analytics-scope"
@@ -19,6 +22,10 @@ const (
 	CubeMetaPath = "/v1/meta"
 	// SignPath is the builder-workload signing endpoint (POST).
 	SignPath = "/v1/sign"
+	// ServingBundlePath is the controller's serving bundle for Cube (GET).
+	ServingBundlePath = "/v1/serving"
+	// BuildProjectPath is the controller's dbt project for a build Job (GET).
+	BuildProjectPath = "/v1/build/project"
 
 	// HTTP header names and values the analytics APIs use.
 	HeaderAuthorization = "Authorization"
@@ -30,8 +37,10 @@ const (
 	EnvCubeRegistry = "KAMARKAT_ANALYTICS_REGISTRY"
 	EnvCubeBind     = "KAMARKAT_ANALYTICS_BIND"
 
-	// SSLModeDisable is the emulator's loopback Postgres mode (cube.js SSL_DISABLE).
+	// SSLModeDisable is the emulator's loopback Postgres mode (cube.js SSL_DISABLE);
+	// SSLModeRequire is a cluster's, where analytics-cnpg serves TLS.
 	SSLModeDisable = "disable"
+	SSLModeRequire = "require"
 
 	// ServiceAccountUserPrefix is a ServiceAccount's username in a TokenReview.
 	ServiceAccountUserPrefix = "system:serviceaccount:"

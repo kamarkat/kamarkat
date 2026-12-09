@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,12 +23,10 @@ import (
 	"syscall"
 	"time"
 
-	ggcrregistry "github.com/google/go-containerregistry/pkg/registry"
 	"github.com/jackc/pgx/v5"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -72,8 +69,6 @@ const (
 	EnvAnalyticsSigningTokenFile = "ANALYTICS_SIGNING_TOKEN_FILE"
 )
 
-var modelSetGVR = schema.GroupVersionResource{Group: analytics.ModelSetGroup, Version: analytics.ModelSetVersion, Resource: analytics.ModelSetResource}
-
 // AnalyticsSupervisor runs capabilities.analytics (ADR-123 §9): the raw schema
 // and its roles, the pinned Cube and Cube Store, the platform Cube
 // configuration, a local OCI registry, the builder-workload signing key, and
@@ -99,10 +94,8 @@ type AnalyticsSupervisor struct {
 	registry     analytics.Registry
 	registryPath string
 	statusToken  string
-	signKey      *ecdsa.PrivateKey
-	keyID        string
 	trust        analytics.TrustPolicy
-	oci          analytics.OCIClient
+	store        *analytics.MemStore
 	dbtPassword  string
 	ingestPWFile string
 
@@ -113,14 +106,8 @@ type AnalyticsSupervisor struct {
 	wg      sync.WaitGroup
 
 	recMu   sync.Mutex
-	seen    map[string]modelSetSeen
 	tokens  map[string]bool
 	lastRet time.Time
-}
-
-type modelSetSeen struct {
-	generation int64
-	next       time.Time
 }
 
 // StartAnalytics provisions and starts the capability from the verified cache.
@@ -158,7 +145,7 @@ func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *Postgr
 	s := &AnalyticsSupervisor{
 		cfg: cfg, decl: *cfg.Analytics, names: names, dir: dir, rt: rt,
 		pgHost: pgu.Hostname(), pgPort: port, clientset: clientset, dyn: dyn,
-		saOf: map[string]string{}, seen: map[string]modelSetSeen{}, tokens: map[string]bool{},
+		saOf: map[string]string{}, tokens: map[string]bool{},
 	}
 	for _, a := range cfg.Apps {
 		s.saOf[a.Name] = strings.TrimSpace(a.Identity)
@@ -276,120 +263,47 @@ func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) er
 	return s.registry.Save(s.registryPath)
 }
 
-// startRegistryAndSigner starts the local OCI registry and the builder-workload
-// signing endpoint (ADR-123 §4a, §9).
+// startRegistryAndSigner starts the platform registry and the builder-workload
+// signing endpoint (ADR-123 §4, §4a, §9): the shared Service on loopback, with
+// an in-memory store and a per-instance key.
 func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
 	}
-	reg := &http.Server{Handler: ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))), ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = reg.Serve(ln) }()
-	s.servers = append(s.servers, reg)
-	s.RegistryHost = ln.Addr().String()
-	s.oci = analytics.OCIClient{Base: "http://" + s.RegistryHost, HTTP: &http.Client{Timeout: time.Minute}}
-
-	if s.signKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
-		return err
-	}
-	if s.keyID, err = analytics.KeyID(&s.signKey.PublicKey); err != nil {
+	keyID, err := analytics.KeyID(&key.PublicKey)
+	if err != nil {
 		return err
 	}
 	builders := map[string]bool{}
 	for _, b := range s.decl.Builders {
 		builders[analytics.BuilderWorkloadIDScheme+s.cfg.Namespace+"/"+s.saOf[b.Workload]] = true
 	}
-	s.trust = analytics.TrustPolicy{PublicKey: &s.signKey.PublicKey, Builders: builders, Repositories: s.decl.SourceRepositories}
+	s.trust = analytics.TrustPolicy{PublicKey: &key.PublicKey, Builders: builders, Repositories: s.decl.SourceRepositories}
+	s.store = analytics.NewMemStore()
+	signer := analytics.LocalSigner{Key: key, ID: keyID}
 
-	sl, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc(http.MethodPost+" "+analytics.SignPath, s.handleSign)
-	signer := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = signer.Serve(sl) }()
-	s.servers = append(s.servers, signer)
-	s.SigningURL = "http://" + sl.Addr().String()
+	s.RegistryHost = ln.Addr().String()
+	s.SigningURL = "http://" + s.RegistryHost
+	svc := &analytics.Service{
+		Reviewer: analytics.KubeReviewer{Client: s.clientset},
+		Builders: func(id string) (analytics.BuilderApp, bool) {
+			if !builders[id] {
+				return analytics.BuilderApp{}, false
+			}
+			return analytics.BuilderApp{App: s.cfg.AppID, Signer: signer}, true
+		},
+		Store: s.store,
+		Host:  s.RegistryHost,
+	}
+	srv := &http.Server{Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	s.servers = append(s.servers, srv)
 	return nil
-}
-
-func signError(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
-
-// handleSign signs build provenance for a declared builder workload only. The
-// builder identity in the provenance is the authenticated ServiceAccount,
-// never a value the caller supplies.
-func (s *AnalyticsSupervisor) handleSign(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get(analytics.HeaderAuthorization), analytics.BearerPrefix))
-	if token == "" {
-		signError(w, http.StatusUnauthorized, "analytics signing: a projected ServiceAccount token is required")
-		return
-	}
-	tr, err := s.clientset.AuthenticationV1().TokenReviews().Create(r.Context(), &authenticationv1.TokenReview{
-		Spec: authenticationv1.TokenReviewSpec{Token: token, Audiences: []string{analytics.SigningAudience}},
-	}, metav1.CreateOptions{})
-	if err != nil {
-		signError(w, http.StatusBadGateway, "analytics signing: token review failed")
-		return
-	}
-	if !tr.Status.Authenticated {
-		signError(w, http.StatusUnauthorized, "analytics signing: the token is not valid for audience "+analytics.SigningAudience)
-		return
-	}
-	builderID := ""
-	if rest, ok := strings.CutPrefix(tr.Status.User.Username, analytics.ServiceAccountUserPrefix); ok {
-		builderID = analytics.BuilderWorkloadIDScheme + strings.Replace(rest, ":", "/", 1)
-	}
-	if !s.trust.Builders[builderID] {
-		signError(w, http.StatusForbidden, fmt.Sprintf("analytics signing: %s is not a declared builder", tr.Status.User.Username))
-		return
-	}
-	var req analytics.SignBody
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		signError(w, http.StatusBadRequest, "analytics signing: "+err.Error())
-		return
-	}
-	if req.Source.GitCommit == "" || req.Repository == "" {
-		signError(w, http.StatusBadRequest, "analytics signing: repository, digest, source.uri and source.gitCommit are required")
-		return
-	}
-	host, segs, err := analytics.CanonicalRepository(req.Source.URI)
-	if err != nil {
-		signError(w, http.StatusBadRequest, "analytics signing: "+err.Error())
-		return
-	}
-	uri := "https://" + host + "/" + strings.Join(segs, "/")
-	if err := s.oci.HasManifest(r.Context(), req.Repository, req.Digest); err != nil {
-		signError(w, http.StatusNotFound, "analytics signing: the artefact is not in the registry: "+err.Error())
-		return
-	}
-	h, _ := strings.CutPrefix(req.Digest, "sha256:")
-	st := analytics.Statement{Type: analytics.InTotoStatementType, PredicateType: analytics.SLSAProvenanceType,
-		Subject: []analytics.Subject{{Name: s.RegistryHost + "/" + req.Repository, Digest: map[string]string{"sha256": h}}}}
-	st.Predicate.BuildDefinition.BuildType = analytics.BuildTypeBuilderWorkload
-	st.Predicate.BuildDefinition.ExternalParameters.Source.URI = uri
-	st.Predicate.BuildDefinition.ExternalParameters.Source.Digest = map[string]string{"gitCommit": req.Source.GitCommit}
-	st.Predicate.RunDetails.Builder.ID = builderID
-	env, err := analytics.SignStatement(st, s.signKey, s.keyID)
-	if err != nil {
-		signError(w, http.StatusInternalServerError, "analytics signing: "+err.Error())
-		return
-	}
-	if err := s.oci.PushAttestation(r.Context(), req.Repository, req.Digest, env); err != nil {
-		signError(w, http.StatusBadGateway, "analytics signing: publishing the attestation: "+err.Error())
-		return
-	}
-	tag, _ := analytics.AttestationTag(req.Digest)
-	w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"artefact":    s.RegistryHost + "/" + req.Repository + "@" + req.Digest,
-		"attestation": s.RegistryHost + "/" + req.Repository + ":" + tag,
-		"builder":     builderID,
-	})
 }
 
 // startCube starts Cube Store and Cube with the platform configuration, both
@@ -595,7 +509,7 @@ func (s *AnalyticsSupervisor) Fetch(ctx context.Context, ref string) (analytics.
 	if host != s.RegistryHost {
 		return analytics.Fetched{}, fmt.Errorf("admission: %s is not the emulator's registry (%s)", host, s.RegistryHost)
 	}
-	return s.oci.FetchArtefact(ctx, repo, digest)
+	return analytics.FetchStored(ctx, s.store, s.cfg.AppID, repo, digest)
 }
 
 func (s *AnalyticsSupervisor) Runner() analytics.DBTRunner {
@@ -681,18 +595,19 @@ func (s *AnalyticsSupervisor) ProbeCubes(ctx context.Context, app, digest string
 func (s *AnalyticsSupervisor) reconcileApp() analytics.App {
 	return analytics.App{
 		ID: s.cfg.AppID, Names: s.names, Namespace: s.cfg.Namespace, AdminDBURL: s.adminURL,
-		DBT:   analytics.DBTConnection{Host: s.pgHost, Port: s.pgPort, Database: s.names.Database(), User: s.names.DBTRole(), PasswordFile: s.dbtPassword},
+		DBT:   analytics.DBTConnection{Host: s.pgHost, Port: s.pgPort, Database: s.names.Database(), User: s.names.DBTRole(), PasswordFile: s.dbtPassword, SSLMode: analytics.SSLModeDisable},
 		Trust: s.trust,
 	}
 }
 
 func (s *AnalyticsSupervisor) controlLoop(ctx context.Context) {
 	rec := &analytics.Reconciler{Env: s, Now: time.Now}
+	loop := &analytics.ModelSetLoop{Dyn: s.dyn}
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
 		s.maintainRaw(ctx)
-		s.reconcileAll(ctx, rec)
+		loop.Sync(ctx, s.cfg.Namespace, s.reconcileApp(), rec)
 		select {
 		case <-ctx.Done():
 			return
@@ -723,6 +638,12 @@ func (s *AnalyticsSupervisor) applyRaw(ctx context.Context) error {
 	return analytics.ApplyRetention(ctx, conn, s.decl.RetentionDays, s.decl.IdempotencyHorizonDays)
 }
 
+func controlError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
 // ControlHandler serves the emulator-only analytics controls under
 // AnalyticsControlPrefix:
 //
@@ -738,134 +659,35 @@ func (s *AnalyticsSupervisor) ControlHandler() http.Handler {
 			AdvanceDays int `json:"advanceDays"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.AdvanceDays < 1 {
-			signError(w, http.StatusBadRequest, "analytics clock: advanceDays must be a positive whole number of days")
+			controlError(w, http.StatusBadRequest, "analytics clock: advanceDays must be a positive whole number of days")
 			return
 		}
 		conn, err := pgx.Connect(r.Context(), s.adminURL)
 		if err != nil {
-			signError(w, http.StatusBadGateway, "analytics clock: "+err.Error())
+			controlError(w, http.StatusBadGateway, "analytics clock: "+err.Error())
 			return
 		}
 		defer conn.Close(r.Context())
 		if err := analytics.AdvanceClock(r.Context(), conn, time.Duration(req.AdvanceDays)*24*time.Hour); err != nil {
-			signError(w, http.StatusInternalServerError, "analytics clock: "+err.Error())
+			controlError(w, http.StatusInternalServerError, "analytics clock: "+err.Error())
 			return
 		}
 		if err := s.applyRaw(r.Context()); err != nil {
-			signError(w, http.StatusInternalServerError, "analytics retention: "+err.Error())
+			controlError(w, http.StatusInternalServerError, "analytics retention: "+err.Error())
 			return
 		}
 		var now time.Time
 		if err := conn.QueryRow(r.Context(), `SELECT raw.platform_now()`).Scan(&now); err != nil {
-			signError(w, http.StatusInternalServerError, err.Error())
+			controlError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		boundary, err := analytics.RetentionBoundary(r.Context(), conn)
 		if err != nil {
-			signError(w, http.StatusInternalServerError, err.Error())
+			controlError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
 		_ = json.NewEncoder(w).Encode(map[string]string{"now": now.UTC().Format(time.RFC3339), "retentionBoundary": boundary})
 	})
 	return mux
-}
-
-func (s *AnalyticsSupervisor) reconcileAll(ctx context.Context, rec *analytics.Reconciler) {
-	api := s.dyn.Resource(modelSetGVR).Namespace(s.cfg.Namespace)
-	list, err := api.List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return
-	}
-	app := s.reconcileApp()
-	for i := range list.Items {
-		obj := &list.Items[i]
-		uid := string(obj.GetUID())
-		var spec analytics.ModelSetSpec
-		var st analytics.ModelSetStatus
-		if err := fromUnstructured(obj.Object["spec"], &spec); err != nil {
-			continue
-		}
-		_ = fromUnstructured(obj.Object["status"], &st)
-
-		if obj.GetDeletionTimestamp() != nil {
-			if !hasString(obj.GetFinalizers(), analytics.ModelSetFinalizer) {
-				continue
-			}
-			if err := rec.Finalize(ctx, app, spec); err != nil {
-				continue
-			}
-			obj.SetFinalizers(removeString(obj.GetFinalizers(), analytics.ModelSetFinalizer))
-			_, _ = api.Update(ctx, obj, metav1.UpdateOptions{})
-			delete(s.seen, uid)
-			continue
-		}
-		if !hasString(obj.GetFinalizers(), analytics.ModelSetFinalizer) {
-			obj.SetFinalizers(append(obj.GetFinalizers(), analytics.ModelSetFinalizer))
-			_, _ = api.Update(ctx, obj, metav1.UpdateOptions{})
-			continue
-		}
-		seen, known := s.seen[uid]
-		due := !known || seen.generation != obj.GetGeneration() || spec.BuildRequest != st.ObservedBuildRequest || !time.Now().Before(seen.next)
-		if !due {
-			continue
-		}
-		if st.BuildID == "" && st.Phase != analytics.PhaseFailed {
-			st.Phase = analytics.PhaseBuilding
-			obj.Object["status"] = toUnstructured(st)
-			if updated, err := api.UpdateStatus(ctx, obj, metav1.UpdateOptions{}); err == nil {
-				obj = updated
-			}
-		}
-		newSt, after := rec.Reconcile(ctx, app, obj.GetGeneration(), spec, st)
-		obj.Object["status"] = toUnstructured(newSt)
-		if _, err := api.UpdateStatus(ctx, obj, metav1.UpdateOptions{}); err != nil {
-			// A conflicting edit is reconciled again on the next tick.
-			delete(s.seen, uid)
-			continue
-		}
-		next := time.Now().Add(after)
-		if after <= 0 {
-			// A failure that only a spec change can fix.
-			next = time.Now().Add(100 * 365 * 24 * time.Hour)
-		}
-		s.seen[uid] = modelSetSeen{generation: obj.GetGeneration(), next: next}
-	}
-}
-
-func fromUnstructured(v any, out any) error {
-	if v == nil {
-		return nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(b, out)
-}
-
-func toUnstructured(v any) map[string]any {
-	b, _ := json.Marshal(v)
-	var m map[string]any
-	_ = json.Unmarshal(b, &m)
-	return m
-}
-
-func hasString(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
-			return true
-		}
-	}
-	return false
-}
-
-func removeString(xs []string, x string) []string {
-	var out []string
-	for _, v := range xs {
-		if v != x {
-			out = append(out, v)
-		}
-	}
-	return out
 }

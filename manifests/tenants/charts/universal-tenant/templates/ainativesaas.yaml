@@ -29,6 +29,11 @@ spec:
   tier: {{ .Values.tier }}
   clusterName: {{ .Values.clusterName }}
 
+  {{- if ((.Values.capabilities).analytics).enabled }}
+  analytics:
+    enabled: true
+  {{- end }}
+
   {{- with .Values.databases }}
   databases:
     {{- range . }}

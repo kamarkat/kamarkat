@@ -185,6 +185,20 @@ check(rc == 0 and pub.get("artefact"), f"the declared builder published and sign
 ref_a, dig_a = pub["artefact"], pub["digest"]
 rc, _, err = publish({**builder, "ANALYTICS_SIGNING_TOKEN_FILE": reader["ANALYTICS_TOKEN_FILE"]}, SAMPLE, "example/other", "customer-org")
 check(rc != 0 and ("401" in err or "403" in err), "a signing request with any other identity is refused", f"signing with the reader's token: rc={rc} {err.strip()}")
+# The registry is the platform's and admits declared builders only.
+def registry_get(token_file):
+    req = urllib.request.Request(f"http://{builder['ANALYTICS_REGISTRY']}/v2/")
+    if token_file:
+        req.add_header(HEADER_AUTHORIZATION, "Bearer " + Path(token_file).read_text().strip())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+for label, tok, want in (("without a token", None, 401), ("with a calling workload's token", reader["ANALYTICS_TOKEN_FILE"], 401),
+                         ("as the declared builder", builder["ANALYTICS_SIGNING_TOKEN_FILE"], 200)):
+    code = registry_get(tok)
+    check(code == want, f"the registry answers {want} {label}", f"registry {label}: HTTP {code}, want {want}")
 
 apply_modelset("release-a", ref_a)
 st = wait_status("release-a", lambda s: s.get("phase") in ("Ready", "Failed"))

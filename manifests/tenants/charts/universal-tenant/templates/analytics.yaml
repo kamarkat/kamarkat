@@ -1,0 +1,81 @@
+{{- include "universal-tenant.assertAnalytics" . -}}
+{{- if eq (include "universal-tenant.analyticsDeclared" .) "true" }}
+{{- $t := include "universal-tenant.tenantId" . }}
+{{- $a := include "universal-tenant.appId" . }}
+{{- $ns := include "universal-tenant.namespace" . }}
+{{- $n := include "universal-tenant.analyticsNames" . | fromJson }}
+{{- $d := .Values.analytics }}
+{{- if .Values.deployXR }}
+---
+# ADR-123: this application's analytics on cluster {{ .Values.clusterName }}. The
+# appanalytics-spoke composition sends it there as a TenantAnalytics.
+apiVersion: nutgraf.in/v1alpha1
+kind: AppAnalytics
+metadata:
+  name: {{ $t }}-{{ $a }}-{{ .Values.clusterName }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+    cluster-name: {{ .Values.clusterName }}
+spec:
+  tenantId: {{ $t }}
+  appId: {{ $a }}
+  clusterName: {{ .Values.clusterName }}
+  namespace: {{ $ns }}
+  database: {{ $n.database }}
+  roles:
+    owner: {{ $n.owner }}
+    ingest: {{ $n.ingest }}
+    dbt: {{ $n.dbt }}
+    cube: {{ $n.cube }}
+  serviceAccounts:
+    {{- range $w := .Values.workloads }}
+    {{ $w }}: {{ $w }}-workload-sa
+    {{- end }}
+  declaration:
+    {{- toYaml (pick $d "ingestionWorkload" "callingWorkloads" "retentionDays" "idempotencyHorizonDays" "builders" "sourceRepositories" "limits") | nindent 4 }}
+{{- else }}
+---
+# The ingest password: the one analytics credential this namespace holds, for
+# its declared ingestion workload (ADR-123 §2).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $a }}-analytics-ingest
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: tenant-secret-store
+    kind: SecretStore
+  target:
+    name: {{ $a }}-analytics-ingest
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef:
+        key: {{ include "universal-tenant.secretPrefix" . }}
+        property: ANALYTICS_INGEST_PASSWORD
+---
+# Where this application's analytics are on this cluster: the same variables
+# `kakt emu` gives (ADR-123 §9). platform-workload maps them onto each
+# declared workload by its grant.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $a }}-analytics
+  namespace: {{ $ns }}
+  labels:
+    {{- include "universal-tenant.abiLabels" . | nindent 4 }}
+data:
+  ANALYTICS_DB_HOST: analytics-cnpg-rw.platform-analytics.svc.cluster.local
+  ANALYTICS_DB_PORT: "5432"
+  ANALYTICS_DB_NAME: {{ $n.database | quote }}
+  ANALYTICS_DB_USER: {{ $n.ingest | quote }}
+  ANALYTICS_DB_SSLMODE: require
+  ANALYTICS_CUBE_URL: http://analytics-cube.platform-analytics.svc.cluster.local:4000/cubejs-api
+  ANALYTICS_REGISTRY: analytics-controller.platform-analytics.svc.cluster.local:8080
+  ANALYTICS_SIGNING_URL: http://analytics-controller.platform-analytics.svc.cluster.local:8080
+{{- end }}
+{{- end }}
