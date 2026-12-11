@@ -13,10 +13,10 @@ spokeName: ""
 # so a chart rendered before the first build fails visibly rather than running
 # something else.
 images:
-  controller: ghcr.io/kamarkat/kamarkat/analytics-controller:unbuilt
-  dbt: ghcr.io/kamarkat/kamarkat/analytics-dbt:unbuilt
-  cube: ghcr.io/kamarkat/kamarkat/analytics-cube:unbuilt
-  cubestore: ghcr.io/kamarkat/kamarkat/analytics-cubestore:unbuilt
+  controller: ghcr.io/kamarkat/kamarkat/analytics-controller@sha256:f8ee123f7475e356a88f0b8ffce6e25c2d2793b9df1fd1c0f3617f3a5f826a89
+  dbt: ghcr.io/kamarkat/kamarkat/analytics-dbt@sha256:2114a2f9b9740dcd88d794f7e36560db33927799fd0077a1ecf1ed8df3bff3d1
+  cube: ghcr.io/kamarkat/kamarkat/analytics-cube@sha256:225d8e40c8eb3dea344e3c7fe501ff394fdfc2e8608b3334bd95e05a30f56e6c
+  cubestore: ghcr.io/kamarkat/kamarkat/analytics-cubestore@sha256:90ca9d754023ba2286e872f7a51cd99dc7e162466a7dfc2e100d3ef122eb5818
   postgres: ghcr.io/cloudnative-pg/postgresql:18.6
 
 # analytics-cnpg's volume. Cube Store's is a fixed, small, disposable one.
