@@ -13,5 +13,5 @@ resources:
 # Pinned by digest, not by tag -- the mcp-server workflow rewrites this with
 # `kustomize edit set image` after each build.
 images:
-- digest: sha256:207dc7ad1cf02e187fdab1329d012834d33fd1f25f2e12d78a5c5ad7248a7af9
+- digest: sha256:5e9b250f8820e2008628a6288d479e6bff22fe425ccfd4fb4bffcd7313b75c61
   name: ghcr.io/kamarkat/kamarkat/mcp-server
