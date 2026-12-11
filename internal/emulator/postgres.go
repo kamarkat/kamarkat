@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,6 +46,8 @@ type PostgresSupervisor struct {
 	Managed      bool
 	DataDir      string
 	Port         int
+	pgRoot       string
+	mu           sync.Mutex
 	cmd          *exec.Cmd
 	pgid         int
 	logs         *bytes.Buffer
@@ -209,6 +212,12 @@ func unpackPostgresJar(jarPath, destDir, wantSHA string) error {
 // StartPostgresSupervisor validates an external postgresUrl (when provided) or
 // starts an isolated native PostgreSQL instance in stateDir (when databases[] is non-empty).
 func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolvedExternalURL string) (*PostgresSupervisor, error) {
+	return StartPostgresSupervisorWithPort(ctx, cfg, stateDir, resolvedExternalURL, 0, nil)
+}
+
+// StartPostgresSupervisorWithPort behaves like StartPostgresSupervisor while
+// preferring preferredPort when free on loopback (for stable ports across resume).
+func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, resolvedExternalURL string, preferredPort int, reserved map[int]bool) (*PostgresSupervisor, error) {
 	if cfg.Capabilities.Postgres != nil {
 		return nil, fmt.Errorf("capabilities.postgres is removed (ADR-120): declare entries in databases[] with key instead")
 	}
@@ -248,53 +257,48 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 	if err != nil {
 		return nil, err
 	}
-	port, err := allocFreePort()
+	var port int
+	if preferredPort > 0 {
+		port, err = FindAvailablePort(preferredPort, reserved, os.Stderr)
+	} else {
+		port, err = allocFreePort()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("allocating postgres port: %w", err)
 	}
 	pgDir := filepath.Join(stateDir, "postgres")
 	dataDir := filepath.Join(pgDir, "data")
-	_ = os.RemoveAll(pgDir)
-	if err := os.MkdirAll(pgDir, 0o755); err != nil {
-		return nil, err
+	resuming := false
+	if _, err := os.Stat(filepath.Join(dataDir, "PG_VERSION")); err == nil {
+		resuming = true
+	}
+	if !resuming {
+		_ = os.RemoveAll(pgDir)
+		if err := os.MkdirAll(pgDir, 0o755); err != nil {
+			return nil, err
+		}
 	}
 	cred, chownErr := resolvePostgresCredential(pgDir)
 	if chownErr != nil {
 		return nil, chownErr
 	}
 
-	initCmd := exec.CommandContext(ctx, filepath.Join(pgRoot, "bin", "initdb"),
-		"-D", dataDir, "-U", "kakt", "--auth=trust", "--encoding=UTF8", "--no-sync",
-	)
-	initCmd.Env = append(os.Environ(), "LC_ALL=C")
-	if cred != nil {
-		initCmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
-	}
-	if out, err := initCmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("initdb failed (%w):\n%s", err, strings.TrimSpace(string(out)))
+	if !resuming {
+		initCmd := exec.CommandContext(ctx, filepath.Join(pgRoot, "bin", "initdb"),
+			"-D", dataDir, "-U", "kakt", "--auth=trust", "--encoding=UTF8", "--no-sync",
+		)
+		initCmd.Env = append(os.Environ(), "LC_ALL=C")
+		if cred != nil {
+			initCmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+		}
+		if out, err := initCmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("initdb failed (%w):\n%s", err, strings.TrimSpace(string(out)))
+		}
+	} else {
+		// Remove stale lockfile from an unclean exit before booting postgres on the retained PGDATA.
+		_ = os.Remove(filepath.Join(dataDir, "postmaster.pid"))
 	}
 
-	logBuf := &bytes.Buffer{}
-	pgBin := filepath.Join(pgRoot, "bin", "postgres")
-	pgCmd := exec.Command(pgBin,
-		"-D", dataDir,
-		"-h", "127.0.0.1",
-		"-p", strconv.Itoa(port),
-		"-k", "", // Disable Unix domain sockets so deep stateDir paths never exceed sun_path limits
-		"-F",     // Skip fsync for ephemeral test speed
-		"-c", "max_connections=100",
-	)
-	pgCmd.Stdout = logBuf
-	pgCmd.Stderr = logBuf
-	attr := &syscall.SysProcAttr{Setpgid: true}
-	if cred != nil {
-		attr.Credential = cred
-	}
-	pgCmd.SysProcAttr = attr
-	if err := pgCmd.Start(); err != nil {
-		return nil, fmt.Errorf("starting supervised postgres: %w", err)
-	}
-	pgid, _ := syscall.Getpgid(pgCmd.Process.Pid)
 	sup := &PostgresSupervisor{
 		DatabaseURLs: make(map[string]string, len(dbKeys)),
 		DatabaseKeys: dbKeys,
@@ -303,22 +307,17 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 		Managed:      true,
 		DataDir:      dataDir,
 		Port:         port,
-		cmd:          pgCmd,
-		pgid:         pgid,
-		logs:         logBuf,
+		pgRoot:       pgRoot,
 		credential:   cred,
+		AdminURL:     fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port),
 	}
-
-	adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port)
-	sup.AdminURL = adminURL
-	if err := pingPostgresURL(ctx, adminURL, 15*time.Second); err != nil {
-		sup.Stop()
-		return nil, fmt.Errorf("supervised postgres failed readiness (%w); logs:\n%s", err, strings.TrimSpace(logBuf.String()))
+	if err := sup.startPGProcess(ctx); err != nil {
+		return nil, err
 	}
 	for _, k := range dbKeys {
 		dbName := emuDatabaseName(cfg.TenantID, cfg.AppID, k)
 		roleName := emuDatabaseRole(cfg.TenantID, cfg.AppID, k)
-		if err := createIsolatedDatabase(ctx, adminURL, dbName, roleName); err != nil {
+		if err := createIsolatedDatabase(ctx, sup.AdminURL, dbName, roleName); err != nil {
 			sup.Stop()
 			return nil, fmt.Errorf("creating database %q: %w", k, err)
 		}
@@ -328,6 +327,68 @@ func StartPostgresSupervisor(ctx context.Context, cfg Config, stateDir, resolved
 		sup.URL = sup.DatabaseURLs[dbKeys[0]]
 	}
 	return sup, nil
+}
+
+func (s *PostgresSupervisor) startPGProcess(ctx context.Context) error {
+	logBuf := &bytes.Buffer{}
+	pgBin := filepath.Join(s.pgRoot, "bin", "postgres")
+	pgCmd := exec.Command(pgBin,
+		"-D", s.DataDir,
+		"-h", "127.0.0.1",
+		"-p", strconv.Itoa(s.Port),
+		"-k", "", // Disable Unix domain sockets so deep stateDir paths never exceed sun_path limits
+		"-F",     // Skip fsync for ephemeral test speed
+		"-c", "max_connections=100",
+	)
+	pgCmd.Stdout = logBuf
+	pgCmd.Stderr = logBuf
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if s.credential != nil {
+		attr.Credential = s.credential
+	}
+	pgCmd.SysProcAttr = attr
+	if err := pgCmd.Start(); err != nil {
+		return fmt.Errorf("starting supervised postgres: %w", err)
+	}
+	pgid, _ := syscall.Getpgid(pgCmd.Process.Pid)
+	s.cmd = pgCmd
+	s.pgid = pgid
+	s.logs = logBuf
+
+	if err := pingPostgresURL(ctx, s.AdminURL, 15*time.Second); err != nil {
+		s.stopPGProcess()
+		return fmt.Errorf("supervised postgres failed readiness (%w); logs:\n%s", err, strings.TrimSpace(logBuf.String()))
+	}
+	return nil
+}
+
+func (s *PostgresSupervisor) stopPGProcess() {
+	if s == nil || !s.Managed || s.cmd == nil || s.cmd.Process == nil {
+		return
+	}
+	if s.pgRoot != "" {
+		pgCtl := filepath.Join(s.pgRoot, "bin", "pg_ctl")
+		stopCmd := exec.Command(pgCtl, "-D", s.DataDir, "-m", "fast", "-w", "-t", "5", "stop")
+		if s.credential != nil {
+			stopCmd.SysProcAttr = &syscall.SysProcAttr{Credential: s.credential}
+		}
+		_ = stopCmd.Run()
+	}
+	_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- s.cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		if s.pgid > 0 {
+			_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
+		} else {
+			_ = s.cmd.Process.Kill()
+		}
+		<-done
+	}
+	s.cmd = nil
+	s.pgid = 0
 }
 
 func emuDatabaseName(tenantID, appID, key string) string {
@@ -355,12 +416,47 @@ func createIsolatedDatabase(ctx context.Context, adminURL, dbName, roleName stri
 		return err
 	}
 	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`CREATE DATABASE %s OWNER %s`, qDB, qRole)); err != nil {
-		return err
+		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return err
+		}
 	}
 	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`REVOKE ALL ON DATABASE %s FROM PUBLIC`, qDB)); err != nil {
 		return err
 	}
 	return execPostgresSQL(ctx, adminURL, fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s`, qDB, qRole))
+}
+
+// EnsureDatabases creates any newly declared logical databases on an already
+// running supervised Postgres instance (or resolves URLs on an external one)
+// and updates s.DatabaseURLs without touching existing databases.
+func (s *PostgresSupervisor) EnsureDatabases(ctx context.Context, tenantID, appID string, dbKeys []string) error {
+	if s == nil {
+		return nil
+	}
+	if s.DatabaseURLs == nil {
+		s.DatabaseURLs = map[string]string{}
+	}
+	for _, k := range dbKeys {
+		if _, exists := s.DatabaseURLs[k]; exists {
+			continue
+		}
+		if !s.Managed {
+			s.DatabaseURLs[k] = s.URL
+			continue
+		}
+		adminURL := fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", s.Port)
+		dbName := emuDatabaseName(tenantID, appID, k)
+		roleName := emuDatabaseRole(tenantID, appID, k)
+		if err := createIsolatedDatabase(ctx, adminURL, dbName, roleName); err != nil {
+			return fmt.Errorf("creating database %q: %w", k, err)
+		}
+		s.DatabaseURLs[k] = fmt.Sprintf("postgres://%s@127.0.0.1:%d/%s?sslmode=disable", roleName, s.Port, dbName)
+	}
+	s.DatabaseKeys = append([]string{}, dbKeys...)
+	if len(dbKeys) > 0 && s.URL == "" {
+		s.URL = s.DatabaseURLs[dbKeys[0]]
+	}
+	return nil
 }
 
 // Reset wipes and recreates each declared database on a supervised Postgres instance.
@@ -383,25 +479,54 @@ func (s *PostgresSupervisor) Reset(ctx context.Context) error {
 	return nil
 }
 
+// SnapshotPGDATA quiesces the supervised Postgres server cleanly, copies PGDATA
+// into destDir, and restarts Postgres on the exact same port.
+func (s *PostgresSupervisor) SnapshotPGDATA(ctx context.Context, destDir string) error {
+	if s == nil || !s.Managed || s.DataDir == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopPGProcess()
+	_ = os.Remove(filepath.Join(s.DataDir, "postmaster.pid"))
+	_ = os.RemoveAll(destDir)
+	copyErr := copyDir(s.DataDir, destDir)
+	if startErr := s.startPGProcess(ctx); startErr != nil && copyErr == nil {
+		return startErr
+	}
+	return copyErr
+}
+
+// RestorePGDATA stops the supervised Postgres server, replaces PGDATA with srcDir,
+// and restarts Postgres on the exact same port so DATABASE_URLs remain valid.
+func (s *PostgresSupervisor) RestorePGDATA(ctx context.Context, srcDir string) error {
+	if s == nil || !s.Managed || s.DataDir == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopPGProcess()
+	if err := os.RemoveAll(s.DataDir); err != nil {
+		return err
+	}
+	if err := copyDir(srcDir, s.DataDir); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(s.DataDir, "postmaster.pid"))
+	if _, err := resolvePostgresCredential(filepath.Dir(s.DataDir)); err != nil {
+		return err
+	}
+	return s.startPGProcess(ctx)
+}
+
 // Stop cleanly shuts down a supervised Postgres process group.
 func (s *PostgresSupervisor) Stop() {
-	if s == nil || !s.Managed || s.cmd == nil || s.cmd.Process == nil {
+	if s == nil {
 		return
 	}
-	_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
-	done := make(chan error, 1)
-	go func() { done <- s.cmd.Wait() }()
-	select {
-	case <-done:
-		return
-	case <-time.After(5 * time.Second):
-		if s.pgid > 0 {
-			_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
-		} else {
-			_ = s.cmd.Process.Kill()
-		}
-		<-done
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopPGProcess()
 }
 
 func resolvePostgresCredential(dir string) (*syscall.Credential, error) {

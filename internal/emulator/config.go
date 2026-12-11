@@ -47,29 +47,59 @@ type Config struct {
 	Capabilities       CapabilitiesConfig           `yaml:"capabilities" json:"capabilities"`
 	Databases          []DatabaseDecl               `yaml:"databases,omitempty" json:"databases,omitempty"`
 	Lakehouse          LakehouseConfig              `yaml:"lakehouse,omitempty" json:"lakehouse,omitempty"`
+	GitHub             GitHubConfig                 `yaml:"github,omitempty" json:"github,omitempty"`
 	Analytics          *analytics.Declaration       `yaml:"analytics,omitempty" json:"analytics,omitempty"` // ADR-123 §1; workloads are app names
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	Apps               []AppSpec                    `yaml:"apps,omitempty" json:"apps,omitempty"`
+	Callers            []CallerSpec                 `yaml:"callers,omitempty" json:"callers,omitempty"`
 	Routes             []RouteSpec                  `yaml:"routes,omitempty" json:"routes,omitempty"`
 	Webhooks           []WebhookSourceSpec          `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
 	RepoDir            string                       `yaml:"-" json:"repoDir,omitempty"`
 }
 
+// CallerSpec declares a cross-application caller that obtains platform tokens
+// without running as a managed app process under apps[].
+type CallerSpec struct {
+	Name                string   `yaml:"name" json:"name"`
+	AppID               string   `yaml:"appId,omitempty" json:"appId,omitempty"`
+	BackendDependencies []string `yaml:"backendDependencies" json:"backendDependencies"`
+}
+
+// EffectiveAppID returns the caller application identifier recorded in target allowlists.
+func (c CallerSpec) EffectiveAppID() string {
+	if s := strings.TrimSpace(c.AppID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(c.Name)
+}
+
 // AppSpec declares a consumer application executed by PodRunner inside the
 // consumer namespace as a tenant workload.
 type AppSpec struct {
-	Name        string            `yaml:"name" json:"name"`
-	Identity    string            `yaml:"identity,omitempty" json:"identity,omitempty"`
-	ServiceName string            `yaml:"serviceName,omitempty" json:"serviceName,omitempty"`
-	Artifact    AppArtifactSpec   `yaml:"artifact" json:"artifact"`
-	Ports       []AppPortSpec     `yaml:"ports,omitempty" json:"ports,omitempty"`
-	Env         map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
-	Readiness   *AppReadinessSpec `yaml:"readiness,omitempty" json:"readiness,omitempty"`
-	DependsOn   []string          `yaml:"dependsOn,omitempty" json:"dependsOn,omitempty"`
+	Name                string            `yaml:"name" json:"name"`
+	AppID               string            `yaml:"appId,omitempty" json:"appId,omitempty"`
+	Identity            string            `yaml:"identity,omitempty" json:"identity,omitempty"`
+	ServiceName         string            `yaml:"serviceName,omitempty" json:"serviceName,omitempty"`
+	Mode                string            `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Artifact            AppArtifactSpec   `yaml:"artifact" json:"artifact"`
+	Ports               []AppPortSpec     `yaml:"ports,omitempty" json:"ports,omitempty"`
+	Env                 map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Readiness           *AppReadinessSpec `yaml:"readiness,omitempty" json:"readiness,omitempty"`
+	DependsOn           []string          `yaml:"dependsOn,omitempty" json:"dependsOn,omitempty"`
+	BackendDependencies []string          `yaml:"backendDependencies,omitempty" json:"backendDependencies,omitempty"`
 	// Telemetry declares this workload's own telemetry (ADR-078 addendum 12),
 	// as the platform-workload chart's workload.telemetry does on a cluster.
 	Telemetry *AppTelemetrySpec `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+}
+
+// EffectiveAppID returns the caller application identifier recorded when this
+// app calls another application via backendDependencies.
+func (a AppSpec) EffectiveAppID() string {
+	if s := strings.TrimSpace(a.AppID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(a.Name)
 }
 
 // AppTelemetrySpec opts a workload in to sending metrics over OTLP (it receives
@@ -99,11 +129,26 @@ func (a AppSpec) EffectiveServiceName() string {
 	return a.Name
 }
 
+// EffectiveMode returns this app's normalized execution mode, falling back to defaultMode.
+func (a AppSpec) EffectiveMode(defaultMode string) string {
+	if m := strings.ToLower(strings.TrimSpace(a.Mode)); m != "" {
+		return m
+	}
+	m := strings.ToLower(strings.TrimSpace(defaultMode))
+	if m == "" {
+		return ModeRelease
+	}
+	return m
+}
+
 // AppArtifactSpec declares both release (immutable imageMap ref) and source
-// (working-tree command) execution targets for an app.
+// (working-tree command) execution targets for an app, plus optional source and
+// built artifact paths for stale-release build detection.
 type AppArtifactSpec struct {
-	Release string         `yaml:"release,omitempty" json:"release,omitempty"`
-	Source  *AppSourceSpec `yaml:"source,omitempty" json:"source,omitempty"`
+	Release       string         `yaml:"release,omitempty" json:"release,omitempty"`
+	Source        *AppSourceSpec `yaml:"source,omitempty" json:"source,omitempty"`
+	SourcePaths   []string       `yaml:"sourcePaths,omitempty" json:"sourcePaths,omitempty"`
+	ArtifactPaths []string       `yaml:"artifactPaths,omitempty" json:"artifactPaths,omitempty"`
 }
 
 // AppSourceSpec runs an app from the consumer's working tree in source mode.
@@ -189,9 +234,61 @@ type CapabilitiesConfig struct {
 	PlatformMCP   bool  `yaml:"platformMcp" json:"platformMcp"`
 	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
 	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
+	GitHub        bool  `yaml:"github" json:"github"`
 	// Analytics runs ADR-123's analytics capability; it needs the analytics:
 	// declaration.
 	Analytics bool `yaml:"analytics" json:"analytics"`
+}
+
+// GitHubConfig configures the local GitHub App / Git / Actions / Release
+// stand-in enabled by capabilities.github. Zero consumer-specific defaults
+// exist here; consumers supply their own App identity, orgs, and package overrides.
+type GitHubConfig struct {
+	AppID            string            `yaml:"appId,omitempty" json:"appId,omitempty"`
+	Slug             string            `yaml:"slug,omitempty" json:"slug,omitempty"`
+	ClientID         string            `yaml:"clientId,omitempty" json:"clientId,omitempty"`
+	ClientSecret     string            `yaml:"clientSecret,omitempty" json:"clientSecret,omitempty"`
+	PrivateKey       string            `yaml:"privateKey,omitempty" json:"privateKey,omitempty"`
+	WebhookSecret    string            `yaml:"webhookSecret,omitempty" json:"webhookSecret,omitempty"`
+	WebhookName      string            `yaml:"webhookName,omitempty" json:"webhookName,omitempty"`
+	CallbackURL      string            `yaml:"callbackUrl,omitempty" json:"callbackUrl,omitempty"`
+	SourceHost       string             `yaml:"sourceHost,omitempty" json:"sourceHost,omitempty"`
+	Orgs             []GitHubOrgConfig  `yaml:"orgs,omitempty" json:"orgs,omitempty"`
+	Repositories     []GitHubRepoConfig `yaml:"repositories,omitempty" json:"repositories,omitempty"`
+	PackageOverrides map[string]string  `yaml:"packageOverrides,omitempty" json:"packageOverrides,omitempty"`
+}
+
+// EffectiveSourceHost returns the canonical HTTPS hostname used in repo html_url
+// and analytics provenance (lowercase hostname without scheme or port).
+func (g GitHubConfig) EffectiveSourceHost() string {
+	h := strings.ToLower(strings.TrimSpace(g.SourceHost))
+	if h == "" {
+		return "github.local"
+	}
+	return h
+}
+
+// GitHubOrgConfig pre-declares an organisation / user account with an App installation.
+type GitHubOrgConfig struct {
+	Login          string   `yaml:"login" json:"login"`
+	Type           string   `yaml:"type,omitempty" json:"type,omitempty"`
+	InstallationID int64    `yaml:"installationId,omitempty" json:"installationId,omitempty"`
+	UserLogin      string   `yaml:"userLogin,omitempty" json:"userLogin,omitempty"`
+	AllowedApps    []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
+}
+
+// GitHubRepoConfig pre-declares a repository hosted by the local GitHub stand-in,
+// optionally seeded from a local git repository on disk and scoped to specific app IDs.
+type GitHubRepoConfig struct {
+	Owner          string   `yaml:"owner" json:"owner"`
+	Repo           string   `yaml:"repo" json:"repo"`
+	InstallationID int64    `yaml:"installationId,omitempty" json:"installationId,omitempty"`
+	Private        bool     `yaml:"private,omitempty" json:"private,omitempty"`
+	DefaultBranch  string   `yaml:"defaultBranch,omitempty" json:"defaultBranch,omitempty"`
+	Description    string   `yaml:"description,omitempty" json:"description,omitempty"`
+	SourceRepo     string   `yaml:"sourceRepo,omitempty" json:"sourceRepo,omitempty"`
+	Ref            string   `yaml:"ref,omitempty" json:"ref,omitempty"`
+	AllowedApps    []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
 }
 
 // LakehouseConfig configures the optional ADR-118 Iceberg lakehouse capability.
@@ -331,6 +428,15 @@ func LoadConfig(path string) (Config, error) {
 		if cfg.Apps[i].Artifact.Source != nil {
 			cfg.Apps[i].Artifact.Source.Workdir = resolveRel(cfg.Apps[i].Artifact.Source.Workdir)
 		}
+		for j := range cfg.Apps[i].Artifact.SourcePaths {
+			cfg.Apps[i].Artifact.SourcePaths[j] = resolveRel(cfg.Apps[i].Artifact.SourcePaths[j])
+		}
+		for j := range cfg.Apps[i].Artifact.ArtifactPaths {
+			cfg.Apps[i].Artifact.ArtifactPaths[j] = resolveRel(cfg.Apps[i].Artifact.ArtifactPaths[j])
+		}
+	}
+	for i := range cfg.GitHub.Repositories {
+		cfg.GitHub.Repositories[i].SourceRepo = resolveRel(cfg.GitHub.Repositories[i].SourceRepo)
 	}
 	cfg.Lakehouse.OfflineCacheDir = resolveRel(cfg.Lakehouse.OfflineCacheDir)
 	cfg.Lakehouse.JavaHome25 = resolveRel(cfg.Lakehouse.JavaHome25)

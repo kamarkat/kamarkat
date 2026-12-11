@@ -77,6 +77,30 @@ func (g *NetworkPolicyGuard) isAddrAllowed(target string) bool {
 	return g.AllowedAddrs[target]
 }
 
+// SetDynamicRules atomically replaces the configured platform/app allowlist,
+// internal-port deny list, and ExtraFQDNs during in-place config apply.
+func (g *NetworkPolicyGuard) SetDynamicRules(allowedAddrs []string, deniedPorts []int, extraFQDNs []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	nextAllowed := make(map[string]bool, len(allowedAddrs))
+	for _, a := range allowedAddrs {
+		if a != "" {
+			nextAllowed[a] = true
+		}
+	}
+	nextDenied := make(map[int]bool, len(deniedPorts))
+	for _, p := range deniedPorts {
+		if p > 0 {
+			nextDenied[p] = true
+		}
+	}
+	fqdns := make([]string, len(extraFQDNs))
+	copy(fqdns, extraFQDNs)
+	g.AllowedAddrs = nextAllowed
+	g.DeniedPorts = nextDenied
+	g.ExtraFQDNs = fqdns
+}
+
 // PodProxy represents a dedicated HTTP/CONNECT proxy bound to 127.0.0.1:0 for one sandbox pod.
 type PodProxy struct {
 	Addr       string
@@ -185,7 +209,9 @@ func (g *NetworkPolicyGuard) Evaluate(ctx context.Context, namespace, host strin
 	}
 
 	// Check CiliumNetworkPolicy toFQDNs rules in the pod's namespace
+	g.mu.RLock()
 	fqdns := append([]string{}, g.ExtraFQDNs...)
+	g.mu.RUnlock()
 	if g.Client != nil {
 		var list unstructured.UnstructuredList
 		list.SetGroupVersionKind(ciliumPolicyListGVK)

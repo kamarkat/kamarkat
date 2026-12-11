@@ -4,16 +4,28 @@
 
 | Command | Behavior |
 |---|---|
-| `kakt emu run [-c kamarkat-emu.yaml] [--mode release\|source] [--port NAME=PORT]... [--strict-census] -- <cmd...>` | Starts an ephemeral isolated emulator on `:0` control ports, launches declared `apps[]`, exports `KAKT_*` env, runs `<cmd>`, and destroys state on exit. |
-| `kakt emu up [-c kamarkat-emu.yaml] [--mode release\|source] [-n name \| --worktree] [--port NAME=PORT]...` | Starts or reuses a warm background daemon matching config + mode canonical hash (auto-scoped per linked git worktree when `--name` is omitted). |
-| `kakt emu ensure [-c kamarkat-emu.yaml] [--mode release\|source] [-n name \| --worktree] [--restore] -- <cmd...>` | Attaches to or starts an isolated background daemon, optionally restores snapshot state, and runs `<cmd>` with exported env. |
+| `kakt emu run [-c kamarkat-emu.yaml] [--mode release\|source] [--port NAME=PORT]... [--strict-census] -- <cmd...>` | Starts a throwaway isolated emulator on `:0` control ports, launches declared `apps[]`, exports `KAKT_*` env, runs `<cmd>`, and destroys state on exit. |
+| `kakt emu up [-c kamarkat-emu.yaml] [--mode release\|source] [--strict-fresh] [-n name \| --worktree] [--fresh] [--port NAME=PORT]...` | Starts (resuming retained state unless `--fresh` is passed), reuses, or incrementally live-applies compatible changes to a warm background daemon; warns on stale release builds (`--strict-fresh` fails on stale). |
+| `kakt emu ensure [-c kamarkat-emu.yaml] [--mode release\|source] [--strict-fresh] [-n name \| --worktree] [--fresh] [--restore] -- <cmd...>` | Attaches to, starts/resumes, or live-applies an isolated background daemon, optionally restores a snapshot, and runs `<cmd>` with exported env. |
+| `kakt emu app restart <app> [-n name \| --worktree]` | Restarts one declared `apps[]` service cleanly on its existing ports/routes while keeping all other apps, sandboxes, databases, GitHub, and analytics state running. |
+| `kakt emu app mode <app> <release\|source> [-n name \| --worktree]` | Moves one declared `apps[]` service between `release` and `source` live without restarting other apps, moving ports, or losing state. |
+| `kakt emu mode <release\|source> [-n name \| --worktree]` | Switches all declared apps (and instance default mode) between `release` and `source` live without losing platform state or ports. |
+| `kakt emu logs <app> [-f\|--follow] [-n lines] [--path] [--name inst]` | Reads or follows persistent stdout/stderr logs for a declared app (`<stateDir>/logs/apps/<app>.log`, preserved across restarts). |
+| `kakt emu urls [--json] [-n name \| --worktree]` | Prints current gateway, control, OIDC, GitHub, preview, app, and database URLs for a running instance (stable across `down`/`up` on the same `stateDir`). |
+| `kakt emu db list\|tables\|query\|shell [--key k] [-n name \| --worktree]` | Runs built-in read-only PostgreSQL inspection (`pgx.ReadOnly` transaction, no external `psql` required) against declared `databases[]`. |
+| `kakt emu github status\|sync\|access ...` | Compares emulated GitHub `HEAD` commits vs local checkouts (`status`), syncs a local commit (`sync`), and inspects/grants/revokes App repo ACLs (`access list\|grant\|revoke`). |
+| `kakt emu sandbox recycle <sandbox-or-session> [--namespace ns] [--pod-only] [-n name \| --worktree]` | Stops a session sandbox (`<name>` or `sandbox-<name>`) preserving its durable `workspaces/<ns>/<appId>/<workspaceId>/` directory so the next wake loads fresh packs/skills; `--pod-only` deletes only the Pod so `EphemeralJobReconciler` replaces it immediately in-place. |
+| `kakt emu apply [-c kamarkat-emu.yaml] [-n name \| --worktree]` | Applies changed `apps[]`, `secrets`, `callers[]`/`backendDependencies`, `github`, `routes[]`, `webhooks[]`, `allowedEgressHosts`, `imageMap`, and newly added `databases[]` in-place, restarting only affected apps (`409` if an immutable field like `capabilities.*` changed). |
+| `kakt emu snapshot save\|restore\|list [snap-name] [-n name \| --worktree]` | Saves, restores, or lists full on-disk snapshots under `<stateDir>/snapshots/<name>/` (PostgreSQL `PGDATA`, GitHub stand-in, Analytics, Gateway `S3`/`Credits`/`Billing`, `OpenFGA`, and sandbox workspaces). |
 | `kakt emu env [-n name \| --worktree]` | Prints POSIX shell `export KEY=VALUE` statements (`eval "$(kakt emu env)"`). |
 | `kakt emu status` | Reports all running emulator instances, PIDs, endpoints, mode, and resolved ports. |
-| `kakt emu down [-n name \| --worktree] [--all]` | Stops one instance (or all instances) and removes its state directory. |
+| `kakt emu down [-n name \| --worktree] [--all] [--purge]` | Stops one instance (or all) cleanly, **retaining** databases, GitHub stand-in, analytics, and workspaces on disk by default; pass `--purge` only to delete `<stateDir>`. |
+| `kakt emu purge [-n name \| --worktree] [--all] [--force]` | Explicitly deletes retained `<stateDir>` state for stopped (or `--force` stopped) instances. |
 | `kakt emu find-port [preferred]` | Finds an open TCP port starting from `preferred`, logging `"info port X is already in use. trying Y instead"` when busy. |
 | `kakt emu fetch <lakehouse \| postgres \| observability \| analytics> [--offline-dir dir]` | Downloads, SHA-256 verifies, and unpacks/builds pinned runtime artifacts (`postgres` 18.7.0 native binaries, the full ADR-118 `lakehouse` stack, `observability`: VictoriaMetrics and vmauth v1.152.0, or `analytics`: dbt 1.12.8, Cube 1.8.37, Cube Store, Node 22 and CPython 3.12) into the shared cache outside instance `stateDir`. |
 | `kakt emu analytics publish --dir d --repository r --source-uri u --commit c` | Inside a declared analytics builder workload: packs, pushes and signs an analytics artefact (see `references/analytics.md`). |
 | `kakt emu webhook send <name> [-n inst] [--event ev] [--payload json]` | Emits an HMAC-signed webhook delivery using manifest secrets through AgentGateway's `/v1/webhooks/*` route. |
+| `kakt emu token --caller <name> [--kind service\|user] [--target <app>]` | Mints an OIDC access token for a declared `callers[]` entry scoped to its target `backendDependencies` (add `--sub` / `--email` when `--kind user`). |
 | `kakt emu check-project [dir] [--config file]` | Scans a repository and prints JSON compatibility findings (`supported`, `partial`, or `unsupported` prerequisites). |
 | `kakt install-skill kakt-emulator [dir]` | Installs this `.agents/skills/kakt-emulator/` skill bundle into `dir` (defaults to current working directory). |
 | `kakt emu install-skill [dir]` | Alias for `kakt install-skill kakt-emulator [dir]`. |
@@ -60,18 +72,27 @@ capabilities:
   postgres: false      # Set true to supervise pinned native PostgreSQL 18.7 without Docker (`KAKT_POSTGRES_URL`)
   lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
   analytics: false     # Set true with an analytics: declaration for ADR-123 analytics (dbt + Cube); see references/analytics.md
+  github: false        # Set true with github: for local GitHub App/API, bare-git Actions runner, OCI release tar, and webhooks
 
 # Consumer apps managed as tenant workloads via PodRunner (`kakt emu up --mode release|source`)
 # Supports typed variables: ${repo}, ${binding.<KAKT_NAME>}, ${app.<name>.port.<port>},
-# ${app.<name>.url}, ${secret.<group>.<key>} (unknown references fail `up` hard)
+# ${app.<name>.url}, ${app.<name>.{oidcProjectId,oidcOrgId,oidcClientId,allowedAzp,serviceClientId,serviceClientSecret,audienceScopes}},
+# ${caller.<name>.{appId,serviceClientId,serviceClientSecret,userClientId,userClientSecret,audienceScopes}},
+# and ${secret.<group>.<key>} (unknown references fail `up` hard)
 apps:
   - name: api
+    appId: consumer-api        # Optional OIDC project identifier (defaults to name)
     identity: api-sa
+    backendDependencies: []    # Target app names whose OIDC audience scopes this app may request
+    mode: source # Optional per-app override ("release" | "source")
     artifact:
       release: ghcr.io/example/api@sha256:0000...0000
       source:
         command: ["sh", "-c", "exec node src/server.js"]
         workdir: "${repo}"
+      # Optional explicit paths for release staleness detection (auto-inferred when omitted)
+      artifactPaths: ["${repo}/dist/bundle.js"]
+      sourcePaths: ["${repo}/src"]
     ports:
       - name: http
         containerPort: 8080
@@ -110,6 +131,38 @@ webhooks:
     path: /v1/webhooks/github
     secret: "${secret.app-secrets.WEBHOOK_SECRET}"
 
+# Non-hosted callers (test suites, external services) minted via `kakt emu token` / OAuth2
+callers:
+  - name: partner-hook
+    appId: partner-system
+    backendDependencies: [api]
+
+# Optional local GitHub stand-in when capabilities.github: true
+github:
+  appId: "4242"
+  slug: local-gh-app
+  clientId: Iv1.localclient
+  clientSecret: "${secret.app-secrets.GH_CLIENT_SECRET}"
+  privateKey: "${secret.app-secrets.GH_PRIVATE_KEY}"
+  webhookSecret: "${secret.app-secrets.WEBHOOK_SECRET}"
+  webhookName: github
+  callbackUrl: "${app.api.url}/settings/connections/github/callback"
+  sourceHost: github.local   # https://github.local/<org>/<repo> trusted by capabilities.analytics
+  orgs:
+    - login: local-org
+      installationId: 1001
+      allowedApps: ["4242"]
+  repositories:              # Seeded bare repos on startup/apply with optional local checkout + App ACL
+    - owner: local-org
+      repo: example-repo
+      installationId: 1001
+      defaultBranch: main
+      sourceRepo: "${repo}"  # Optional local git checkout seeded at ref (default HEAD)
+      ref: HEAD
+      allowedApps: ["4242"]
+  packageOverrides:          # Maps npm/npx package specs inside .github/workflows to local scripts
+    "@example/cli": "${repo}/packages/cli/bin/cli.cjs"
+
 # Optional ADR-118 lakehouse configuration when capabilities.lakehouse: true
 lakehouse:
   sourcePostgresUrl: postgres://user:pass@127.0.0.1:5432/postgres    # PG >= 18, wal_level=logical, CREATEDB+REPLICATION
@@ -143,9 +196,12 @@ secrets:
 
 ## Snapshot, restore, and clean teardown
 
-Use control endpoints between test suites instead of restarting the full `envtest` control plane:
+Use incremental lifecycle commands and disk snapshots between test suites instead of restarting from scratch:
 
-- **Checkpoint state:** `POST $KAKT_EMU_URL/__emu/snapshot` -> returns a snapshot ID/payload.
-- **Restore state:** `POST $KAKT_EMU_URL/__emu/restore` (or `kakt emu ensure --restore <snapshot>`).
+- **Restart one app:** `kakt emu app restart <app>` (or `POST $KAKT_EMU_URL/__emu/apps/{name}/restart`) keeps ports, DBs, and other apps running.
+- **Recycle one session sandbox:** `kakt emu sandbox recycle <sandbox-or-session>` stops its `EphemeralJob`/Pod while preserving `workspaces/<ns>/<appId>/<workspaceId>/` so the next message wakes fresh; pass `--pod-only` (`?podOnly=true`) if you want `EphemeralJobReconciler` to replace only the Pod in-place immediately without recreating the `EphemeralJob`.
+- **Apply config changes:** `kakt emu apply [-c kamarkat-emu.yaml]` (or `kakt emu up` when config changed) live-applies compatible changes and restarts only affected apps.
+- **Checkpoint / restore on disk:** `kakt emu snapshot save <name>` (`POST $KAKT_EMU_URL/__emu/snapshot?name=<name>`), `kakt emu snapshot list` (`GET $KAKT_EMU_URL/__emu/snapshot`), and `kakt emu snapshot restore <name>` (`POST $KAKT_EMU_URL/__emu/restore?name=<name>`, or `kakt emu ensure --restore`).
+- **Stop vs purge:** `kakt emu down` retains `<stateDir>` so the next `kakt emu up` resumes Postgres, GitHub, analytics, Gateway, OpenFGA, and workspaces automatically. Pass `down --purge`, `purge`, or `up --fresh` when you want a fresh wipe.
 - **Reset workloads:** `POST $KAKT_EMU_URL/__emu/reset` -> clears transient `EphemeralJob` / `PreviewAccess` test resources.
 - **Verify zero leaks:** `GET $KAKT_EMU_URL/__emu/census` -> confirm `"clean": true` before finishing a test run.

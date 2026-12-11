@@ -145,6 +145,13 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 					findings["analytics/postgres"] = CompatibilityFinding{Feature: "analytics/postgres", Status: "unsupported", Note: pErr.Error(), File: resolvedCfgPath}
 				}
 			}
+			if cfg.Capabilities.GitHub {
+				if vErr := validateGitHubConfig(cfg); vErr != nil {
+					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "unsupported", Note: vErr.Error(), File: resolvedCfgPath}
+				} else {
+					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "supported", Note: "Local GitHub stand-in (App, REST, GraphQL, Git Data, Actions runner, OCI release store, signed webhooks, and analytics provenance host trust)", File: resolvedCfgPath}
+				}
+			}
 		}
 		if cErr == nil && cfg.Capabilities.Lakehouse {
 			lakehouseDetected = true

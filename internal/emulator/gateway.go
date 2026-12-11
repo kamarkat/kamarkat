@@ -575,6 +575,51 @@ func (c *CreditsEngine) Reset() {
 	c.idem = map[string]map[string]any{}
 }
 
+// CreditsSnapshot captures balances and posted transaction idempotency keys.
+type CreditsSnapshot struct {
+	Seq      int64                     `json:"seq"`
+	Balances map[string]int64          `json:"balances"`
+	Idem     map[string]map[string]any `json:"idem,omitempty"`
+}
+
+func (c *CreditsEngine) Snapshot() CreditsSnapshot {
+	if c == nil {
+		return CreditsSnapshot{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	bal := make(map[string]int64, len(c.balances))
+	for k, v := range c.balances {
+		bal[k] = v
+	}
+	idem := make(map[string]map[string]any, len(c.idem))
+	for k, v := range c.idem {
+		idem[k] = v
+	}
+	return CreditsSnapshot{Seq: c.seq, Balances: bal, Idem: idem}
+}
+
+func (c *CreditsEngine) Restore(snap CreditsSnapshot) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seq = snap.Seq
+	if len(snap.Balances) == 0 {
+		c.balances = map[string]int64{"world": 1_000_000_000}
+	} else {
+		c.balances = make(map[string]int64, len(snap.Balances))
+		for k, v := range snap.Balances {
+			c.balances[k] = v
+		}
+	}
+	c.idem = make(map[string]map[string]any, len(snap.Idem))
+	for k, v := range snap.Idem {
+		c.idem[k] = v
+	}
+}
+
 type webhookEndpoint struct {
 	LagoID        string `json:"lago_id"`
 	WebhookURL    string `json:"webhook_url"`
@@ -734,6 +779,110 @@ func (b *BillingEngine) Reset() {
 	b.subs = map[string]map[string]any{}
 	b.invoices = map[string]map[string]any{}
 	b.webhooks = nil
+}
+
+// BillingSnapshot captures Lago stand-in plans, add-ons, customers, subscriptions,
+// invoices, and registered webhook endpoints.
+type BillingSnapshot struct {
+	Seq       int                       `json:"seq"`
+	Customers []map[string]any          `json:"customers,omitempty"`
+	Plans     map[string]map[string]any `json:"plans,omitempty"`
+	AddOns    map[string]map[string]any `json:"addOns,omitempty"`
+	Subs      map[string]map[string]any `json:"subs,omitempty"`
+	Invoices  map[string]map[string]any `json:"invoices,omitempty"`
+	Webhooks  []webhookEndpoint         `json:"webhooks,omitempty"`
+}
+
+func (b *BillingEngine) Snapshot() BillingSnapshot {
+	if b == nil {
+		return BillingSnapshot{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	raw, _ := json.Marshal(BillingSnapshot{
+		Seq:       b.seq,
+		Customers: b.customers,
+		Plans:     b.plans,
+		AddOns:    b.addOns,
+		Subs:      b.subs,
+		Invoices:  b.invoices,
+		Webhooks:  b.webhooks,
+	})
+	var out BillingSnapshot
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (b *BillingEngine) Restore(snap BillingSnapshot) {
+	if b == nil {
+		return
+	}
+	raw, _ := json.Marshal(snap)
+	var cp BillingSnapshot
+	_ = json.Unmarshal(raw, &cp)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seq = cp.Seq
+	b.customers = cp.Customers
+	if cp.Plans != nil {
+		b.plans = cp.Plans
+	} else {
+		b.plans = map[string]map[string]any{}
+	}
+	if cp.AddOns != nil {
+		b.addOns = cp.AddOns
+	} else {
+		b.addOns = map[string]map[string]any{}
+	}
+	if cp.Subs != nil {
+		b.subs = cp.Subs
+	} else {
+		b.subs = map[string]map[string]any{}
+	}
+	if cp.Invoices != nil {
+		b.invoices = cp.Invoices
+	} else {
+		b.invoices = map[string]map[string]any{}
+	}
+	b.webhooks = cp.Webhooks
+}
+
+// GatewaySnapshot captures in-process gateway store state (S3, Credits, Billing)
+// for disk persistence across down/up and /__emu/snapshot + /restore.
+type GatewaySnapshot struct {
+	S3Keys  map[string][]byte `json:"s3Keys,omitempty"`
+	Credits CreditsSnapshot   `json:"credits"`
+	Billing BillingSnapshot   `json:"billing"`
+}
+
+func (g *GatewayServer) Snapshot() GatewaySnapshot {
+	snap := GatewaySnapshot{
+		S3Keys:  map[string][]byte{},
+		Credits: g.Credits.Snapshot(),
+		Billing: g.Billing.Snapshot(),
+	}
+	if g.S3 != nil {
+		for _, k := range g.S3.Keys() {
+			if v, ok := g.S3.Get(k); ok {
+				snap.S3Keys[k] = append([]byte(nil), v...)
+			}
+		}
+	}
+	return snap
+}
+
+func (g *GatewayServer) Restore(snap GatewaySnapshot) {
+	if g == nil {
+		return
+	}
+	if g.S3 != nil {
+		g.S3.Reset()
+		for k, v := range snap.S3Keys {
+			g.S3.Put(k, v)
+		}
+	}
+	g.Credits.Restore(snap.Credits)
+	g.Billing.Restore(snap.Billing)
 }
 
 type OTLPReceiver struct {

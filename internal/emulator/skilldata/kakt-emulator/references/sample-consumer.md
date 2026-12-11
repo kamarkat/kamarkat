@@ -299,3 +299,39 @@ if __name__ == "__main__":
     threading.Thread(target=internal_srv.serve_forever, daemon=True).start()
     HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 ```
+
+---
+
+## Optional Extensions: Consumer Callers and Local GitHub Stand-In
+
+Add `backendDependencies` + `callers[]` to test cross-service and external OIDC caller validation (`OIDC_ALLOWED_AZP` / `OIDC_PROJECT_ID` / `OIDC_ORG_ID`), or `capabilities.github: true` to run offline GitHub App repos, PRs, Actions release workflows (`oras`, `gh`, `github.packageOverrides`), and analytics provenance checks:
+
+```yaml
+capabilities:
+  github: true
+
+apps:
+  - name: gateway-api
+    appId: events-api
+    # ... existing fields ...
+
+callers:
+  - name: event-producer
+    appId: billing-worker
+    backendDependencies: [gateway-api]
+
+github:
+  webhookName: sample
+  orgs:
+    - login: sample-org
+  packageOverrides:
+    "@acme/authoring-sdk": "${repo}/bin/authoring-cli.cjs"
+```
+
+```bash
+# Mint a service caller token scoped to gateway-api's OIDC project
+kakt emu token --caller event-producer --kind service --target gateway-api
+
+# Mint a user caller token (also omits at_hash)
+kakt emu token --caller event-producer --kind user --target gateway-api --sub alice --email alice@example.com
+```

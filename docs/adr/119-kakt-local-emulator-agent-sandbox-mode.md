@@ -118,3 +118,56 @@ Per ADR-039, resources inside an active emulator instance are isolated to that i
 - ADR-113: The Billing Capability
 - ADR-116: The Box Serves Its Platform over MCP
 - ADR-117: Self-Hosted Secret Management on OpenBao
+
+---
+
+## Addendum (2026-12-11): Consumer Callers (`backendDependencies` / `callers[]`) and Local GitHub Stand-In (`capabilities.github`)
+
+### 1. Consumer Callers and Per-App OIDC Projects
+To test cross-application and external caller-to-callee authorization without manually minting ad-hoc JWTs or bypassing `consumerApiValidator`:
+- Declared apps (`apps[]`) accept `appId` (defaults to app `name`) and `backendDependencies: [<app-name>]`.
+- External non-hosted callers (CLI test runners, CI hooks, integration harnesses) declare `callers: [{name, appId, backendDependencies}]` at the manifest root, exposing public client descriptors via `status` (`callers[]`) and mintable via `kakt emu token` or `POST /__emu/auth/token`.
+- `OIDCServer` derives one deterministic project ID (`proj-<appId>`) and shared organization ID (`tenantId`) per declared app/caller and enforces registered client secrets and `urn:zitadel:iam:org:project:id:<targetProject>:aud` scope intersection on `POST /oauth/v2/token` (`client_credentials`, plus `password`/resource-owner exchange for `:user` callers).
+- Managed callee processes receive `OIDC_ISSUER_URL`, `OIDC_JWKS_URL`, `OIDC_ORG_ID`, `OIDC_PROJECT_ID`, `OIDC_CLIENT_ID`, and `OIDC_ALLOWED_AZP` (`<clientId>=<callerAppId>:<user|service>`) only when declared callers depend on them; callers receive `OIDC_SERVICE_CLIENT_ID`, `OIDC_SERVICE_CLIENT_SECRET`, `OIDC_BACKEND_AUDIENCE_SCOPES`, and `OIDC_BACKEND_PROJECT_ID_<APP>`. Both service and user caller tokens omit `at_hash` so `rejectIdTokens` accepts caller access tokens.
+
+### 2. Local GitHub Stand-In (`capabilities.github`) and Analytics Provenance Trust
+To exercise GitHub App installation/OAuth, repository creation, PR creation/merge, CI workflow execution, OCI tar release creation, signed webhooks, and analytics build provenance completely offline:
+- Enabling `capabilities.github: true` and `github:` starts in-process HTTP servers bound to loopback, exporting `KAKT_GITHUB_API_URL`, `KAKT_GITHUB_WEB_URL`, and `KAKT_GITHUB_SOURCE_HOST` (default `github.local`).
+- Repositories are backed by real bare `git` repositories on disk under the instance `stateDir`; REST (repos, contents, Git Data refs/commits/trees/blobs, pulls, merge, check-runs, workflow runs/artifacts zip, immutable-releases, branch protection, releases/assets) and GraphQL (`markPullRequestReadyForReview`) operate against real git history and deliver HMAC-SHA256 webhooks through `AgentGateway` (`/v1/webhooks/<webhookName>`).
+- Workflows under `.github/workflows/*.yml` matching `pull_request` or `push` triggers (with branch and path glob filtering) execute in isolated temporary checkouts via bash steps with local shims for `oras` (local OCI blob store + `--to-oci-layout`), `gh release create` (uploading assets before publishing `draft: false` so `release` webhooks see attached assets), and offline `npx` mapped through `github.packageOverrides`.
+- When `capabilities.analytics: true` is also enabled, `AnalyticsSupervisor` trusts repositories on `https://<github.EffectiveSourceHost()>` in `TrustPolicy.Repositories` while keeping `https`-only and host validation intact. Zero consumer-specific names exist in emulator code.
+
+---
+
+## Addendum (2026-12-11): Incremental App Restarts, Sandbox Recycling, Live Config Apply, and Default State Retention
+
+### 1. Single-App Restarts (`kakt emu app restart` / `POST /__emu/apps/{name}/restart`)
+- `Emulator.RestartApp` resolves a single declared app's target using its current `mode` (`release` or `source`) and calls `PodRunner.RestartAppPod`, stopping only that app's process group (`SIGTERM` + grace + `SIGKILL`) and restarting it on its **existing** host port, Kubernetes `Service`, `Gateway` route, and OIDC identity bindings while leaving every other running app and all platform/database/GitHub/analytics state untouched.
+
+### 2. Single-Sandbox Recycling (`kakt emu sandbox recycle` / `POST /__emu/sandboxes/{name}/recycle`)
+- `PodRunner.resolvePodWorkspaceDir` backs pods whose `EphemeralJob.Spec.WorkspacePersistence` specifies `workspaceId` + `appId` with a durable host directory under `<stateDir>/workspaces/<namespace>/<appId>/<workspaceId>` (and `.global` symlink when `sharedWorkspaceId` is set) rather than a per-pod path.
+- Default `sandbox recycle` deletes the `EphemeralJob` first (preventing `EphemeralJobReconciler` from spawning a replacement pod during teardown), runs `cleanupEphemeralJobDependents` (stopping processes and removing owned Pods/Services/PreviewAccesses/companions), and preserves `<stateDir>/workspaces/` so the next wake loads fresh packs/skills into the same workspace. Passing `?podOnly=true` (`--pod-only`) deletes only the running Pod so `EphemeralJobReconciler` replaces it in-place without waiting for the consumer to recreate the `EphemeralJob`.
+
+### 3. Incremental Config Apply (`kakt emu apply` / `POST /__emu/apply` & Live `up`/`ensure`)
+- `Emulator.ApplyConfig` diffs compiled per-app targets (`appTargetDigest`, including resolved command, workdir, env, ports, identity, telemetry, and analytics bindings). Unchanged apps keep running undisturbed on their existing ports; added apps launch via `launchSingleDeclaredApp`; removed apps stop via `RemoveAppPod`; only apps whose compiled target changed restart on their preserved ports.
+- `Secrets`, `Callers`/`BackendDependencies` (`OIDCServer.ConfigureCallers`), newly added `Databases[]` (`PostgresSupervisor.EnsureDatabases`), `Gateway` routes, `Webhooks`, `GitHubServer.ApplyConfig`, `ImageMap`, and `NetworkPolicyGuard` dynamic rules update in-place. Structural mutations (`namespace`, `tenantId`, `appId`, `platformNamespace`, `capabilities.*` toggles, `postgresUrl`, or removing `databases[]`) fail fast with `409 Conflict`. Running `kakt emu up`/`ensure` against a running daemon whose config hash changed applies deltas in-place rather than tearing down or wiping state.
+
+### 4. Default State Retention Across `down`/`up` and Quiesced Disk Snapshots
+- `kakt emu down` (with or without `--all`) stops the background daemon and clears only the active runtime descriptor, retaining `<stateDir>` (`PGDATA`, GitHub stand-in bare repos/releases/metadata, Analytics OCI store/`models/`/`registry.json`/`AnalyticsModelSet` CRs, Gateway `S3`/`Credits`/`Billing`, `OpenFGA`, and sandbox `workspaces/`) by default. `kakt emu up`/`ensure` automatically resumes from retained `<stateDir>` on startup. State deletion is explicit via `--purge`, `kakt emu purge`, or `--fresh`.
+- `pglite` is unsuitable as a replacement for supervised native PostgreSQL 18.7 because consumer stacks and `capabilities.analytics` / `capabilities.lakehouse` rely on concurrent pooled + `LISTEN`/`NOTIFY` client connections, multi-role DDL with `CONNECTION LIMIT`, declarative range partitioning, advisory locks, and `wal_level=logical` replication. Retaining `PGDATA` across `down`/`up` avoids repeated `initdb` cost while preserving full Postgres fidelity.
+- `SaveSnapshot` / `RestoreSnapshot` (`kakt emu snapshot save|restore|list`, `POST /__emu/snapshot?name=...`, `POST /__emu/restore?name=...`) write and restore self-contained disk snapshots under `<stateDir>/snapshots/<name>/`. Because the cached PostgreSQL 18 distribution ships `initdb`, `pg_ctl`, and `postgres` without `pg_dump`, Postgres snapshots quiesce (`pg_ctl -m fast stop`), copy `PGDATA`, and restart on the exact same loopback port (`s.Port`), while Analytics runtime processes pause/resume behind a persistent Cube reverse proxy (`CubeURL`), OpenFGA serializes protobuf models/tuples via `protojson`, and declared apps cleanly reconnect.
+
+### 5. Projected ServiceAccount Identity Token Renewal (`KAKT_IDENTITY_TOKEN_FILE`)
+- `PodRunner.launchPodProcess` extracts both the audience and `ExpirationSeconds` from the Pod's projected `ServiceAccountToken` volume (matching the cluster `ephemeraljob-operator` default of `600s` when `identityToken.expirationSeconds` is omitted, or `3600s` fallback when unspecified), and starts a per-pod renewal goroutine bound to the child process lifecycle.
+- At half the remaining TTL (`ttl / 2`), `PodRunner` mints a fresh bound `TokenRequest` with identical audience, ServiceAccount `sub`, and `Pod` `BoundObjectRef` (`Name` + `UID`) and atomically replaces `KAKT_IDENTITY_TOKEN_FILE` (`tmp` + `rename`). Renewal failures preserve the last valid token on disk, log to stderr naming the sandbox and namespace, emit `identity_token_renewal_failed` in `/__emu/events`, and retry on short backoff.
+
+---
+
+## Addendum (2026-12-12): Product-Loop Diagnostics, Live Mode Switching, Declarative GitHub ACL/Sync, Read-Only SQL, and Stable Instance State
+To support long-running product development and agent-loop testing cleanly without breaking emulator generality:
+1. **Per-app mode & stale release build detection:** `apps[].mode` overrides instance `mode`, while `status`, `up`, and `ensure` compare release artifacts (`artifact.artifactPaths` / `artifact.sourcePaths`, or inferred `imageMap` entrypoints vs `workdir`) against source timestamps and warn prominently when an artifact is older than its source (`--strict-fresh` fails on stale builds).
+2. **Live mode switching:** `kakt emu app mode <app> <release|source>` (`POST /__emu/apps/{name}/mode`) and `kakt emu mode <release|source>` (`POST /__emu/mode`) switch one app or all apps in-place without stopping sibling apps, moving ports, or losing database/GitHub/analytics state, and persist per-app mode overrides in `<stateDir>/state/modes.json`.
+3. **Persistent, followable logs:** `PodRunner` tees all stdout/stderr into `<stateDir>/logs/apps/<app>.log` (and `<stateDir>/logs/pods/<ns>/<pod>.log`) across restarts and serves tail/streaming logs via `GET /__emu/apps/{name}/logs` and `kakt emu logs <app> [-f] [-n] [--path]`.
+4. **Declarative GitHub repos, App ACLs & local commit sync:** `github.repositories[]` seeds bare repos cleanly on startup/`apply` (from `sourceRepo` + `ref` when specified) with installation/repo-scoped App ACLs enforced on installation tokens and repo REST/Git endpoints; `kakt emu github access {list,grant,revoke}` (`/__emu/github/access*`) manages grants and emits signed webhooks; `kakt emu github status` and `sync` surface local vs emulated commit/dirty drift and advance stand-in branches to a chosen commit.
+5. **Read-only SQL inspection:** `kakt emu db list|tables|query|shell` connects over `pgx` inside `pgx.TxOptions{AccessMode: pgx.ReadOnly}` transactions against `Endpoints.Databases` so developers can inspect records safely without external `psql`.
+6. **Registry isolation, disambiguated teardown & stable ports:** Only `kakt emu serve` enables descriptor persistence (`SetPersistDescriptor(true)`), keeping in-process Go tests out of developer instance registries; `kakt emu down` fails fast naming existing instances when `default` is absent and no `--name` or `--all` is passed; `<stateDir>/state/ports.json` persists listener and app ports for reuse on resume and `kakt emu urls` exposes current URLs.

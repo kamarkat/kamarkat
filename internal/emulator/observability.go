@@ -54,10 +54,11 @@ type ObservabilitySupervisor struct {
 
 	dir      string
 	storeURL string
-	procs    []*obsProc
-	mu       sync.Mutex
-	senders  map[string]*http.Server
-	client   *http.Client
+	procs      []*obsProc
+	mu         sync.Mutex
+	senders    map[string]*http.Server
+	senderURLs map[string]string
+	client     *http.Client
 }
 
 type obsProc struct {
@@ -97,9 +98,10 @@ func StartObservability(ctx context.Context, cfg Config, stateDir string) (*Obse
 		TenantID:  cfg.TenantID,
 		AppID:     cfg.AppID,
 		Cluster:   "emu-" + cfg.Name,
-		dir:       dir,
-		senders:   map[string]*http.Server{},
-		client:    &http.Client{Timeout: 30 * time.Second},
+		dir:        dir,
+		senders:    map[string]*http.Server{},
+		senderURLs: map[string]string{},
+		client:     &http.Client{Timeout: 30 * time.Second},
 	}
 
 	storePort, err := freeLoopbackPort()
@@ -194,6 +196,9 @@ func (s *ObservabilitySupervisor) start(ctx context.Context, name, bin string, a
 func (s *ObservabilitySupervisor) RegisterSender(pod, workload string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, exists := s.senderURLs[pod]; exists {
+		return existing, nil
+	}
 	if _, exists := s.senders[pod]; exists {
 		return "", fmt.Errorf("pod %s already has an OTLP receiver", pod)
 	}
@@ -212,7 +217,9 @@ func (s *ObservabilitySupervisor) RegisterSender(pod, workload string) (string, 
 	srv := &http.Server{Handler: s.senderHandler(identity), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	s.senders[pod] = srv
-	return "http://" + ln.Addr().String(), nil
+	ep := "http://" + ln.Addr().String()
+	s.senderURLs[pod] = ep
+	return ep, nil
 }
 
 const maxOTLPBody = 16 << 20

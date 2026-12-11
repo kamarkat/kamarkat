@@ -26,7 +26,8 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `KAKT_ENV` / `KAKT_IN_CLUSTER` / `KAKT_EMU_MODE` | Set to `emulated`, `false`, and active mode (`release` or `source`). |
 | `KUBECONFIG` / `KAKT_KUBECONFIG` / `KAKT_K8S_NAMESPACE` | Path to per-instance kubeconfig, API endpoint, and tenant namespace. |
 | `KAKT_EMU_URL` / `KAKT_EMU_INSTANCE` | HTTP base URL for `/__emu/*` control routes and instance name. |
-| `KAKT_OIDC_ISSUER_URL` / `KAKT_OIDC_JWKS_URL` / `KAKT_ID_TOKEN_AUDIENCE` | Local RS256 OIDC issuer, JWKS endpoint, and configured token audience (`KAKT_OIDC_CLIENT_ID=<appId>-sdk`). |
+| `KAKT_OIDC_ISSUER_URL` / `KAKT_OIDC_JWKS_URL` / `KAKT_OIDC_ORG_ID` / `KAKT_ID_TOKEN_AUDIENCE` | Local RS256 OIDC issuer, JWKS endpoint, tenant org ID, and configured token audience (`KAKT_OIDC_CLIENT_ID=<appId>-sdk`). |
+| `KAKT_GITHUB_API_URL` / `KAKT_GITHUB_WEB_URL` / `KAKT_GITHUB_SOURCE_HOST` | Present when `capabilities.github: true`; REST/GraphQL/Git/Releases base, OAuth/Install web base, and canonical source host trusted by analytics provenance. |
 | `KAKT_GATEWAY_URL` / `KAKT_CALLBACK_PUBLIC_BASE_URL` | Local AgentGateway endpoint serving declared `routes[]` and enforcing JWT/headers/CEL rules. |
 | `KAKT_PREVIEW_ACCESS_URL` / `KAKT_PREVIEW_HOST_URL` | PreviewAccess API and preview proxy host (`preview.localhost`). |
 | `KAKT_S3_ENDPOINT` / `KAKT_WORKSPACE_SYNC_URL` | In-memory S3 endpoint and `/checkpoint`, `/flush`, `/restore` sync service. |
@@ -73,13 +74,20 @@ TOKEN=$(curl -fsS -X POST "$KAKT_EMU_URL/__emu/auth/token" \
   -H 'Content-Type: application/json' \
   -d '{"subject":"user-1","azp":"kakt-gateway","tenantId":"local"}' | jq -r '.token // .access_token')
 curl -fsS -H "Authorization: Bearer $TOKEN" "$KAKT_GATEWAY_URL/"
+
+# Or mint a caller token scoped to an app declaring backendDependencies
+CALLER_TOKEN=$(kakt emu token --caller partner-hook --kind service --target api)
 ```
+
+Managed `apps[]` processes automatically receive caller/callee OIDC variables when involved in `backendDependencies` or `callers[]`:
+- **Callee apps:** `OIDC_ISSUER_URL`, `OIDC_JWKS_URL`, `OIDC_ORG_ID`, `OIDC_PROJECT_ID`, `OIDC_CLIENT_ID`, and `OIDC_ALLOWED_AZP` (`<clientId>=<callerAppId>:<user|service>`, omitted when no caller targets the app).
+- **Caller apps:** `OIDC_SERVICE_CLIENT_ID`, `OIDC_SERVICE_CLIENT_SECRET`, `OIDC_BACKEND_AUDIENCE_SCOPES`, and `OIDC_BACKEND_PROJECT_ID_<APP>` (access tokens obtained from `$OIDC_ISSUER_URL/oauth/v2/token` omit `at_hash`).
 
 ## 5. Sandbox subprocess environment (`EphemeralJob` / Process Workload Runner)
 
 Processes launched by `EphemeralJobReconciler` via `imageMap` automatically receive:
 
-- `KAKT_IDENTITY_TOKEN_FILE`: path to projected Kubernetes `ServiceAccount` JWT (verifiable via Kubernetes `TokenReview`).
+- `KAKT_IDENTITY_TOKEN_FILE`: path to projected Kubernetes `ServiceAccount` JWT (verifiable via Kubernetes `TokenReview`). Matches the pod's projected audience and `expirationSeconds` (`600s` default on `EphemeralJob`s, `3600s` fallback otherwise) and is automatically renewed atomically in place at half-life (`ttl / 2`) with the same `sub`, audience, and `Pod` binding (`identity_token_renewal_failed` event and stderr log if renewal fails).
 - `NODE_EXTRA_CA_CERTS` (`ca.crt`) and `SSL_CERT_FILE` (`ca-bundle.crt`).
 - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` routed through the emulator's userspace `NetworkPolicyGuard`.
 

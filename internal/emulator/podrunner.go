@@ -23,11 +23,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	computev1alpha1 "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/api/v1alpha1"
 )
 
 // PodRunner (Custom #1) implements Agent Sandbox Mode workload execution for
@@ -45,16 +49,18 @@ type PodRunner struct {
 	AgentVaultURL string
 	WorkspaceSync string
 
-	mu               sync.Mutex
-	procs            map[string]*runningProc
-	logs             map[string]*bytes.Buffer
-	forwards         map[string]*nodePortForward
+	mu                 sync.Mutex
+	procs              map[string]*runningProc
+	restarting         map[string]bool
+	logs               map[string]*podLogSink
+	forwards           map[string]*nodePortForward
 	appTargets       map[string]ImageTarget
 	appPrimaryPorts  map[string]int
 	appLocalPortList map[string][]int
 	appPortEnvMap    map[string]map[string]int
 	svcEndpoints     map[string]map[int32]serviceEndpoint
-	exited           map[string]int
+	exited             map[string]int
+	tokenRenewInterval time.Duration // Optional test override; 0 uses half of the token's remaining TTL.
 }
 
 type serviceEndpoint struct {
@@ -73,6 +79,106 @@ type runningProc struct {
 	isApp      bool
 	labels     map[string]string
 	cancel     context.CancelFunc
+	done       chan struct{}
+	logSink    *podLogSink
+}
+
+const maxInMemLogBytes = 512 * 1024
+
+type podLogSink struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	file   *os.File
+	path   string
+	closed bool
+}
+
+func AppLogFilePath(workRoot, appName string) string {
+	if workRoot == "" || appName == "" {
+		return ""
+	}
+	return filepath.Join(workRoot, "logs", "apps", appName+".log")
+}
+
+func PodLogFilePath(workRoot, ns, podName string) string {
+	if workRoot == "" || ns == "" || podName == "" {
+		return ""
+	}
+	return filepath.Join(workRoot, "logs", "pods", ns, podName+".log")
+}
+
+func newPodLogSink(logPath string) *podLogSink {
+	s := &podLogSink{path: logPath}
+	if logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err == nil {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				s.file = f
+			}
+		}
+	}
+	return s
+}
+
+func (s *podLogSink) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buf.Len()+len(p) > maxInMemLogBytes {
+		cur := s.buf.Bytes()
+		if len(p) >= maxInMemLogBytes {
+			s.buf.Reset()
+			_, _ = s.buf.Write(p[len(p)-maxInMemLogBytes:])
+		} else {
+			keep := maxInMemLogBytes - len(p)
+			start := len(cur) - keep
+			if start < 0 {
+				start = 0
+			}
+			tail := append([]byte(nil), cur[start:]...)
+			s.buf.Reset()
+			_, _ = s.buf.Write(tail)
+			_, _ = s.buf.Write(p)
+		}
+	} else {
+		_, _ = s.buf.Write(p)
+	}
+	if s.file != nil && !s.closed {
+		_, _ = s.file.Write(p)
+	}
+	return len(p), nil
+}
+
+func (s *podLogSink) WriteBanner(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil && !s.closed {
+		if !strings.HasSuffix(line, "\n") {
+			line += "\n"
+		}
+		_, _ = s.file.WriteString(line)
+	}
+}
+
+func (s *podLogSink) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func (s *podLogSink) Path() string {
+	return s.path
+}
+
+func (s *podLogSink) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil && !s.closed {
+		_ = s.file.Close()
+		s.file = nil
+		s.closed = true
+	}
 }
 
 type nodePortForward struct {
@@ -93,7 +199,8 @@ func NewPodRunner(c client.Client, cs kubernetes.Interface, guard *NetworkPolicy
 		AgentVaultURL:    vaultURL,
 		WorkspaceSync:    syncURL,
 		procs:            map[string]*runningProc{},
-		logs:             map[string]*bytes.Buffer{},
+		restarting:       map[string]bool{},
+		logs:             map[string]*podLogSink{},
 		forwards:         map[string]*nodePortForward{},
 		appTargets:       map[string]ImageTarget{},
 		appPrimaryPorts:  map[string]int{},
@@ -118,8 +225,15 @@ func (r *PodRunner) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(reconcile.Func(r.reconcileService)); err != nil {
 		return err
 	}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&computev1alpha1.EphemeralJob{}).
+		Named("emu-ej-gc").
+		Complete(reconcile.Func(r.reconcileEphemeralJobGC)); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
 		Named("emu-pod-runner").
 		Complete(reconcile.Func(r.reconcilePod))
 }
@@ -251,8 +365,8 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		}
 	}
 
-	wsDir := filepath.Join(r.WorkRoot, "pods", pod.Namespace, pod.Name, "workspace")
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+	wsDir, err := r.resolvePodWorkspaceDir(ctx, pod)
+	if err != nil {
 		return err
 	}
 
@@ -262,26 +376,15 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	if saName == "" {
 		saName = "default"
 	}
+	aud, expSec := extractProjectedTokenSpec(pod)
+	var tokenExpiresAt time.Time
 	if r.Clientset != nil {
-		exp := int64(3600)
-		aud := extractProjectedTokenAudience(pod)
-		tr, err := r.Clientset.CoreV1().ServiceAccounts(pod.Namespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
-			Spec: authenticationv1.TokenRequestSpec{
-				Audiences:         []string{aud},
-				ExpirationSeconds: &exp,
-				BoundObjectRef: &authenticationv1.BoundObjectReference{
-					Kind:       "Pod",
-					APIVersion: "v1",
-					Name:       pod.Name,
-					UID:        pod.UID,
-				},
-			},
-		}, metav1.CreateOptions{})
-		if err == nil && tr.Status.Token != "" {
-			idDir := filepath.Join(r.WorkRoot, "pods", pod.Namespace, pod.Name, "identity")
-			_ = os.MkdirAll(idDir, 0o755)
-			tokenFile = filepath.Join(idDir, "token")
-			_ = os.WriteFile(tokenFile, []byte(tr.Status.Token), 0o600)
+		targetFile := filepath.Join(r.WorkRoot, "pods", pod.Namespace, pod.Name, "identity", "token")
+		if expiresAt, tErr := mintAndWritePodToken(ctx, r.Clientset, pod.Namespace, pod.Name, saName, pod.UID, aud, expSec, targetFile); tErr == nil {
+			tokenFile = targetFile
+			tokenExpiresAt = expiresAt
+		} else {
+			r.recordTokenFailure("identity_token_mint_failed", pod.Namespace, pod.Name, pod.Labels["compute.nutgraf.in/ephemeraljob-name"], saName, tErr)
 		}
 	}
 
@@ -365,24 +468,44 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 	}
 	cmd.Env = env
 
-	buf := &bytes.Buffer{}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
+	logPath := PodLogFilePath(r.WorkRoot, pod.Namespace, pod.Name)
+	if isApp {
+		if appName := pod.Labels["app.kubernetes.io/name"]; appName != "" {
+			logPath = AppLogFilePath(r.WorkRoot, appName)
+		}
+	}
+	sink := newPodLogSink(logPath)
+	cmd.Stdout = sink
+	cmd.Stderr = sink
 
 	if err := cmd.Start(); err != nil {
+		sink.Close()
 		pcancel()
 		_ = proxy.Close()
 		return r.failPod(ctx, pod, "StartError", err.Error())
 	}
+	sink.WriteBanner(fmt.Sprintf("--- [%s] starting %s/%s (pid=%d) ---", time.Now().UTC().Format(time.RFC3339), pod.Namespace, pod.Name, cmd.Process.Pid))
 	pgid, _ := syscall.Getpgid(cmd.Process.Pid)
 	ejName := pod.Labels["compute.nutgraf.in/ephemeraljob-name"]
 
 	r.mu.Lock()
 	podLabels := copyMap(pod.Labels)
 	delete(r.exited, key)
-	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, localPorts: proxyLocalPorts, ejName: ejName, isApp: isApp, labels: podLabels, cancel: pcancel}
-	r.logs[key] = buf
+	if prev := r.logs[key]; prev != nil && prev != sink {
+		prev.Close()
+	}
+	procDone := make(chan struct{})
+	r.procs[key] = &runningProc{cmd: cmd, pgid: pgid, proxy: proxy, workspace: wsDir, port: childPort, localPorts: proxyLocalPorts, ejName: ejName, isApp: isApp, labels: podLabels, cancel: pcancel, done: procDone, logSink: sink}
+	r.logs[key] = sink
 	r.mu.Unlock()
+
+	// Reap immediately so StopProcAndWait never blocks on a zombie if the pod is
+	// recycled or deleted while waitChildReady is still polling.
+	go r.waitProcess(key, pod.Namespace, pod.Name, workload.Name, cmd, procDone)
+
+	if tokenFile != "" && r.Clientset != nil {
+		go r.renewPodIdentityToken(pctx, procDone, tokenFile, pod.Namespace, pod.Name, ejName, saName, pod.UID, aud, expSec, tokenExpiresAt)
+	}
 
 	if childPort > 0 {
 		r.syncMatchingServices(ctx, pod.Namespace, podLabels, childPort)
@@ -393,7 +516,17 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		if workload.ReadinessProbe != nil && workload.ReadinessProbe.HTTPGet != nil {
 			probePath = workload.ReadinessProbe.HTTPGet.Path
 		}
-		waitChildReady(ctx, childPort, probePath, 20*time.Second)
+		waitChildReady(ctx, pctx, procDone, childPort, probePath, 20*time.Second)
+	}
+
+	// If the process already exited or was stopped during warm-up, do not mark the Pod Running.
+	select {
+	case <-procDone:
+		return nil
+	default:
+	}
+	if pctx.Err() != nil {
+		return nil
 	}
 
 	// Update Pod status -> Running & Ready
@@ -426,11 +559,134 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		})
 	}
 
-	go r.waitProcess(key, pod.Namespace, pod.Name, workload.Name, cmd)
 	return nil
 }
 
-func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.Cmd) {
+func (r *PodRunner) resolvePodWorkspaceDir(ctx context.Context, pod *corev1.Pod) (string, error) {
+	ejName := pod.Labels["compute.nutgraf.in/ephemeraljob-name"]
+	if ejName != "" && r.Client != nil {
+		var ej computev1alpha1.EphemeralJob
+		if err := r.Client.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: ejName}, &ej); err == nil {
+			if wp := ej.Spec.WorkspacePersistence; wp != nil && strings.TrimSpace(wp.WorkspaceID) != "" && strings.TrimSpace(wp.AppID) != "" {
+				wsDir := filepath.Join(r.WorkRoot, "workspaces", sanitizeWorkspaceSeg(pod.Namespace), sanitizeWorkspaceSeg(wp.AppID), sanitizeWorkspaceSeg(wp.WorkspaceID))
+				if err := os.MkdirAll(wsDir, 0o755); err != nil {
+					return "", err
+				}
+				if sharedID := strings.TrimSpace(wp.SharedWorkspaceID); sharedID != "" {
+					sharedDir := filepath.Join(r.WorkRoot, "workspaces", sanitizeWorkspaceSeg(pod.Namespace), sanitizeWorkspaceSeg(wp.AppID), sanitizeWorkspaceSeg(sharedID))
+					if err := os.MkdirAll(sharedDir, 0o755); err == nil {
+						linkPath := filepath.Join(wsDir, ".global")
+						if target, lErr := os.Readlink(linkPath); lErr != nil || target != sharedDir {
+							_ = os.RemoveAll(linkPath)
+							_ = os.Symlink(sharedDir, linkPath)
+						}
+					}
+				}
+				return wsDir, nil
+			}
+		}
+	}
+	wsDir := filepath.Join(r.WorkRoot, "pods", pod.Namespace, pod.Name, "workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		return "", err
+	}
+	return wsDir, nil
+}
+
+func sanitizeWorkspaceSeg(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "default"
+	}
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '_'
+	}, s)
+}
+
+// reconcileEphemeralJobGC emulates kube-controller-manager owner-reference GC
+// (absent in envtest) so deleting an EphemeralJob cleanly tears down its owned
+// Pods, Services, PreviewAccesses, and companion EphemeralJobs while keeping
+// any persisted workspace directory intact.
+func (r *PodRunner) reconcileEphemeralJobGC(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var ej computev1alpha1.EphemeralJob
+	err := r.Client.Get(ctx, req.NamespacedName, &ej)
+	if err == nil && ej.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if err := r.cleanupEphemeralJobDependents(ctx, req.Namespace, req.Name); err != nil {
+		return ctrl.Result{RequeueAfter: 300 * time.Millisecond}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func isOwnedByEphemeralJob(refs []metav1.OwnerReference, name string) bool {
+	for _, ref := range refs {
+		if ref.Kind == "EphemeralJob" && ref.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *PodRunner) cleanupEphemeralJobDependents(ctx context.Context, ns, ejName string) error {
+	var pods corev1.PodList
+	if err := r.Client.List(ctx, &pods, client.InNamespace(ns)); err == nil {
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.Labels["compute.nutgraf.in/ephemeraljob-name"] == ejName || isOwnedByEphemeralJob(p.OwnerReferences, ejName) {
+				r.StopProcAndWait(ns+"/"+p.Name, 2*time.Second)
+				if dErr := r.Client.Delete(ctx, p); dErr != nil && !apierrors.IsNotFound(dErr) {
+					return dErr
+				}
+			}
+		}
+	}
+	var svcs corev1.ServiceList
+	if err := r.Client.List(ctx, &svcs, client.InNamespace(ns)); err == nil {
+		for i := range svcs.Items {
+			svc := &svcs.Items[i]
+			if svc.Name == ejName+"-svc" || isOwnedByEphemeralJob(svc.OwnerReferences, ejName) {
+				r.stopForward(ns + "/" + svc.Name)
+				if dErr := r.Client.Delete(ctx, svc); dErr != nil && !apierrors.IsNotFound(dErr) {
+					return dErr
+				}
+			}
+		}
+	}
+	var previews computev1alpha1.PreviewAccessList
+	if err := r.Client.List(ctx, &previews, client.InNamespace(ns)); err == nil {
+		for i := range previews.Items {
+			pa := &previews.Items[i]
+			if isOwnedByEphemeralJob(pa.OwnerReferences, ejName) {
+				if dErr := r.Client.Delete(ctx, pa); dErr != nil && !apierrors.IsNotFound(dErr) {
+					return dErr
+				}
+			}
+		}
+	}
+	var peers computev1alpha1.EphemeralJobList
+	if err := r.Client.List(ctx, &peers, client.InNamespace(ns)); err == nil {
+		for i := range peers.Items {
+			peer := &peers.Items[i]
+			if peer.Name != ejName && isOwnedByEphemeralJob(peer.OwnerReferences, ejName) {
+				_ = r.cleanupEphemeralJobDependents(ctx, ns, peer.Name)
+				if dErr := r.Client.Delete(ctx, peer); dErr != nil && !apierrors.IsNotFound(dErr) {
+					return dErr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.Cmd, procDone chan struct{}) {
+	defer close(procDone)
 	waitErr := cmd.Wait()
 	exitCode := 0
 	if waitErr != nil {
@@ -442,12 +698,20 @@ func (r *PodRunner) waitProcess(key, ns, name, containerName string, cmd *exec.C
 	r.mu.Lock()
 	r.exited[key] = exitCode
 	rp := r.procs[key]
-	if rp != nil {
+	if rp != nil && rp.cmd == cmd {
+		if rp.logSink != nil {
+			rp.logSink.WriteBanner(fmt.Sprintf("--- [%s] exited %s/%s (code=%d) ---", time.Now().UTC().Format(time.RFC3339), ns, name, exitCode))
+			rp.logSink.Close()
+		}
 		_ = rp.proxy.Close()
 		rp.cancel()
 		delete(r.procs, key)
 	}
+	restarting := r.restarting[key]
 	r.mu.Unlock()
+	if restarting {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -514,6 +778,13 @@ func (r *PodRunner) failPod(ctx context.Context, pod *corev1.Pod, reason, msg st
 }
 
 func (r *PodRunner) stopProc(key string) {
+	r.StopProcAndWait(key, 0)
+}
+
+// StopProcAndWait stops a workload process group (trying SIGTERM up to grace
+// when grace > 0, then SIGKILL) and waits until the child process has exited
+// and released its sockets.
+func (r *PodRunner) StopProcAndWait(key string, grace time.Duration) {
 	r.mu.Lock()
 	rp := r.procs[key]
 	if rp != nil {
@@ -523,13 +794,80 @@ func (r *PodRunner) stopProc(key string) {
 	if rp == nil {
 		return
 	}
-	if rp.pgid > 0 {
-		_ = syscall.Kill(-rp.pgid, syscall.SIGKILL)
-	} else if rp.cmd != nil && rp.cmd.Process != nil {
-		_ = rp.cmd.Process.Kill()
+	killGroup := func(sig syscall.Signal) {
+		if rp.pgid > 0 {
+			_ = syscall.Kill(-rp.pgid, sig)
+		} else if rp.cmd != nil && rp.cmd.Process != nil {
+			_ = rp.cmd.Process.Signal(sig)
+		}
+	}
+	if grace > 0 {
+		killGroup(syscall.SIGTERM)
+		select {
+		case <-rp.done:
+			_ = rp.proxy.Close()
+			rp.cancel()
+			return
+		case <-time.After(grace):
+		}
+	}
+	killGroup(syscall.SIGKILL)
+	if rp.done != nil {
+		select {
+		case <-rp.done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 	_ = rp.proxy.Close()
 	rp.cancel()
+}
+
+// RestartAppPod cleanly restarts the OS process for a single declared app pod
+// without tearing down other apps, its allocated host ports, or platform state.
+func (r *PodRunner) RestartAppPod(ctx context.Context, ns, podName string, target ImageTarget, primaryPort int, localPorts []int, portEnvs map[string]int) (int, error) {
+	key := ns + "/" + podName
+	r.mu.Lock()
+	r.restarting[key] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.restarting, key)
+		r.mu.Unlock()
+	}()
+
+	r.StopProcAndWait(key, 2*time.Second)
+	r.RegisterAppPod(ns, podName, target, primaryPort, localPorts, portEnvs)
+
+	var pod corev1.Pod
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: podName}, &pod); err != nil {
+		return 0, fmt.Errorf("looking up pod %s: %w", key, err)
+	}
+	if err := r.launchPodProcess(ctx, key, &pod); err != nil {
+		return 0, err
+	}
+	return r.PID(ns, podName), nil
+}
+
+// PID returns the OS process ID of a running pod process, or 0 if not running.
+func (r *PodRunner) PID(ns, podName string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rp := r.procs[ns+"/"+podName]; rp != nil && rp.cmd != nil && rp.cmd.Process != nil {
+		return rp.cmd.Process.Pid
+	}
+	return 0
+}
+
+// SetRestarting toggles restart suppression for key so stopping a process
+// temporarily during app restart or snapshot restore does not mark PodFailed.
+func (r *PodRunner) SetRestarting(key string, on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if on {
+		r.restarting[key] = true
+	} else {
+		delete(r.restarting, key)
+	}
 }
 
 // StopAll terminates every running workload process cleanly.
@@ -617,6 +955,40 @@ func (r *PodRunner) RegisterServiceEndpoint(ns, svcName string, port int32, targ
 	}
 }
 
+// RemoveServiceEndpoint removes all registered endpoint entries for ns/svcName.
+func (r *PodRunner) RemoveServiceEndpoint(ns, svcName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.svcEndpoints, ns+"/"+svcName)
+}
+
+// RemoveAppPod stops a removed app's process and deletes its Kubernetes Pod and Service.
+func (r *PodRunner) RemoveAppPod(ctx context.Context, ns, appName, svcName string) error {
+	podName := "app-" + appName
+	key := ns + "/" + podName
+	r.StopProcAndWait(key, 2*time.Second)
+	r.mu.Lock()
+	delete(r.appTargets, key)
+	delete(r.appPrimaryPorts, key)
+	delete(r.appLocalPortList, key)
+	delete(r.appPortEnvMap, key)
+	delete(r.svcEndpoints, ns+"/"+svcName)
+	r.mu.Unlock()
+	if r.Client != nil {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: ns}}
+		if err := r.Client.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if svcName != "" {
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns}}
+			if err := r.Client.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ExitCode returns (code, true) if ns/pod has exited.
 func (r *PodRunner) ExitCode(ns, podName string) (int, bool) {
 	r.mu.Lock()
@@ -625,14 +997,47 @@ func (r *PodRunner) ExitCode(ns, podName string) (int, bool) {
 	return code, ok
 }
 
-// Logs returns captured stdout+stderr for ns/pod.
+// Logs returns captured stdout+stderr for ns/pod (in-memory ring buffer).
 func (r *PodRunner) Logs(ns, pod string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if b := r.logs[ns+"/"+pod]; b != nil {
-		return b.String()
+	if s := r.logs[ns+"/"+pod]; s != nil {
+		return s.String()
 	}
 	return ""
+}
+
+// LogFile returns the persistent log file path for ns/pod, or "".
+func (r *PodRunner) LogFile(ns, pod string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.logs[ns+"/"+pod]; s != nil {
+		return s.Path()
+	}
+	return ""
+}
+
+// TailLogs returns the last tailLines lines from logPath if present (or the
+// in-memory ring buffer for ns/pod). When tailLines <= 0, the full available
+// log content is returned.
+func (r *PodRunner) TailLogs(ns, pod, logPath string, tailLines int) string {
+	var raw string
+	if logPath != "" {
+		if b, err := os.ReadFile(logPath); err == nil {
+			raw = string(b)
+		}
+	}
+	if raw == "" && ns != "" && pod != "" {
+		raw = r.Logs(ns, pod)
+	}
+	if tailLines <= 0 || raw == "" {
+		return raw
+	}
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	if len(lines) <= tailLines {
+		return raw
+	}
+	return strings.Join(lines[len(lines)-tailLines:], "\n") + "\n"
 }
 
 // AllocatedPort returns the primary host loopback PORT assigned to ns/pod, or 0.
@@ -641,6 +1046,16 @@ func (r *PodRunner) AllocatedPort(ns, pod string) int {
 	defer r.mu.Unlock()
 	if rp := r.procs[ns+"/"+pod]; rp != nil {
 		return rp.port
+	}
+	return 0
+}
+
+// ProcPID returns the OS PID of the currently running process for ns/pod, or 0.
+func (r *PodRunner) ProcPID(ns, pod string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rp := r.procs[ns+"/"+pod]; rp != nil && rp.cmd != nil && rp.cmd.Process != nil {
+		return rp.cmd.Process.Pid
 	}
 	return 0
 }
@@ -913,13 +1328,18 @@ func allocFreePort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func waitChildReady(ctx context.Context, port int, probePath string, timeout time.Duration) {
+func waitChildReady(ctx context.Context, childCtx context.Context, procDone <-chan struct{}, port int, probePath string, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 800 * time.Millisecond}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (childCtx != nil && childCtx.Err() != nil) {
 			return
+		}
+		select {
+		case <-procDone:
+			return
+		default:
 		}
 		if probePath != "" {
 			resp, err := client.Get("http://" + addr + probePath)
@@ -936,22 +1356,166 @@ func waitChildReady(ctx context.Context, port int, probePath string, timeout tim
 				return
 			}
 		}
-		time.Sleep(250 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
+		var childDone <-chan struct{}
+		if childCtx != nil {
+			childDone = childCtx.Done()
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-childDone:
+			timer.Stop()
+			return
+		case <-procDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 
-func extractProjectedTokenAudience(pod *corev1.Pod) string {
+func extractProjectedTokenSpec(pod *corev1.Pod) (aud string, expSeconds int64) {
+	aud = "kakt-gateway"
+	expSeconds = 3600
 	for _, v := range pod.Spec.Volumes {
 		if v.Projected == nil {
 			continue
 		}
 		for _, src := range v.Projected.Sources {
-			if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience != "" {
-				return src.ServiceAccountToken.Audience
+			if src.ServiceAccountToken == nil {
+				continue
 			}
+			if src.ServiceAccountToken.Audience != "" {
+				aud = src.ServiceAccountToken.Audience
+			}
+			if src.ServiceAccountToken.ExpirationSeconds != nil && *src.ServiceAccountToken.ExpirationSeconds > 0 {
+				expSeconds = *src.ServiceAccountToken.ExpirationSeconds
+			}
+			return aud, expSeconds
 		}
 	}
-	return "kakt-gateway"
+	return aud, expSeconds
+}
+
+func mintAndWritePodToken(ctx context.Context, clientset kubernetes.Interface, ns, podName, saName string, podUID types.UID, aud string, expSec int64, tokenFile string) (time.Time, error) {
+	tr, err := clientset.CoreV1().ServiceAccounts(ns).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
+		Spec: authenticationv1.TokenRequestSpec{
+			Audiences:         []string{aud},
+			ExpirationSeconds: &expSec,
+			BoundObjectRef: &authenticationv1.BoundObjectReference{
+				Kind:       "Pod",
+				APIVersion: "v1",
+				Name:       podName,
+				UID:        podUID,
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if tr.Status.Token == "" {
+		return time.Time{}, fmt.Errorf("empty token returned by TokenRequest for %s/%s", ns, saName)
+	}
+	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o755); err != nil {
+		return time.Time{}, err
+	}
+	tmp := tokenFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(tr.Status.Token), 0o600); err != nil {
+		return time.Time{}, err
+	}
+	if err := os.Rename(tmp, tokenFile); err != nil {
+		_ = os.Remove(tmp)
+		return time.Time{}, err
+	}
+	return tr.Status.ExpirationTimestamp.Time, nil
+}
+
+func (r *PodRunner) recordTokenFailure(kind, ns, podName, ejName, saName string, err error) {
+	sandboxLabel := ejName
+	if sandboxLabel == "" {
+		sandboxLabel = podName
+	}
+	msg := fmt.Sprintf("identity token renewal failed for sandbox %s/%s (pod=%s sa=%s): %v", ns, sandboxLabel, podName, saName, err)
+	fmt.Fprintf(os.Stderr, "kakt-emu: %s\n", msg)
+	if r.Events != nil {
+		r.Events.Record(EventRecord{
+			Kind:      kind,
+			Namespace: ns,
+			Pod:       podName,
+			Target:    sandboxLabel,
+			Message:   msg,
+		})
+	}
+}
+
+func (r *PodRunner) renewPodIdentityToken(ctx context.Context, procDone <-chan struct{}, tokenFile, ns, podName, ejName, saName string, podUID types.UID, aud string, expSec int64, expiresAt time.Time) {
+	sandboxLabel := ejName
+	if sandboxLabel == "" {
+		sandboxLabel = podName
+	}
+	nextWait := func(failed bool) time.Duration {
+		if r.tokenRenewInterval > 0 {
+			return r.tokenRenewInterval
+		}
+		ttl := time.Until(expiresAt)
+		if ttl <= 0 {
+			ttl = time.Duration(expSec) * time.Second
+		}
+		if failed {
+			retry := ttl / 8
+			if retry > 15*time.Second {
+				retry = 15 * time.Second
+			}
+			if retry < 2*time.Second {
+				retry = 2 * time.Second
+			}
+			return retry
+		}
+		w := ttl / 2
+		if w < 5*time.Second {
+			w = 5 * time.Second
+		}
+		return w
+	}
+
+	wait := nextWait(false)
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-procDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		newExpAt, err := mintAndWritePodToken(reqCtx, r.Clientset, ns, podName, saName, podUID, aud, expSec, tokenFile)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.recordTokenFailure("identity_token_renewal_failed", ns, podName, ejName, saName, err)
+			wait = nextWait(true)
+			continue
+		}
+		expiresAt = newExpAt
+		if r.Events != nil {
+			r.Events.Record(EventRecord{
+				Kind:      "identity_token_renewed",
+				Namespace: ns,
+				Pod:       podName,
+				Target:    sandboxLabel,
+				Message:   fmt.Sprintf("renewed identity token for sandbox %s/%s (pod=%s sa=%s expiresAt=%s)", ns, sandboxLabel, podName, saName, expiresAt.UTC().Format(time.RFC3339)),
+			})
+		}
+		wait = nextWait(false)
+	}
 }
 
 // ResolveClusterURL resolves an in-cluster Service URL (<svc>, <svc>.<ns>, or

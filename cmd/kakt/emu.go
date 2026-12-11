@@ -43,6 +43,17 @@ func newEmuCmd() *cobra.Command {
 		newEmuInstallSkillCmd(),
 		newEmuFindPortCmd(),
 		newEmuAnalyticsCmd(),
+		newEmuTokenCmd(),
+		newEmuAppCmd(),
+		newEmuModeCmd(),
+		newEmuURLsCmd(),
+		newEmuLogsCmd(),
+		newEmuDBCmd(),
+		newEmuGitHubCmd(),
+		newEmuSandboxCmd(),
+		newEmuApplyCmd(),
+		newEmuSnapshotCmd(),
+		newEmuPurgeCmd(),
 	)
 	return cmd
 }
@@ -100,15 +111,18 @@ func newEmuRunCmd() *cobra.Command {
 func newEmuUpCmd() *cobra.Command {
 	var cfgPath, name, mode string
 	var portSpecs []string
-	var useWorktree bool
+	var useWorktree, fresh, strictFresh bool
 	c := &cobra.Command{
 		Use:   "up",
 		Short: "Start or reuse a persistent warm kakt emu background process",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, reused, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs)
+			desc, reused, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs, fresh)
 			if err != nil {
 				return err
+			}
+			if sErr := warnOrFailStaleApps(os.Stderr, desc, strictFresh); sErr != nil {
+				return sErr
 			}
 			out, _ := json.MarshalIndent(map[string]any{
 				"reused":   reused,
@@ -123,13 +137,15 @@ func newEmuUpCmd() *cobra.Command {
 	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
+	c.Flags().BoolVar(&fresh, "fresh", false, "Discard retained instance state on cold start instead of resuming")
+	c.Flags().BoolVar(&strictFresh, "strict-fresh", false, "Fail if any release-mode app has source files newer than its built artifact")
 	return c
 }
 
 func newEmuEnsureCmd() *cobra.Command {
 	var cfgPath, name, mode string
 	var portSpecs []string
-	var restore, useWorktree bool
+	var restore, useWorktree, fresh, strictFresh bool
 	c := &cobra.Command{
 		Use:   "ensure [-- cmd args...]",
 		Short: "Attach to an existing warm kakt emu process (or start one) and run a command",
@@ -138,9 +154,12 @@ func newEmuEnsureCmd() *cobra.Command {
 				return errors.New("usage: kakt emu ensure [--name dev | --worktree] [--config file] [--mode release|source] -- <command> [args...]")
 			}
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs)
+			desc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs, fresh)
 			if err != nil {
 				return err
+			}
+			if sErr := warnOrFailStaleApps(os.Stderr, desc, strictFresh); sErr != nil {
+				return sErr
 			}
 			if restore {
 				req, _ := http.NewRequestWithContext(cmd.Context(), http.MethodPost, desc.Endpoints.Control+"/__emu/restore", nil)
@@ -159,16 +178,19 @@ func newEmuEnsureCmd() *cobra.Command {
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&restore, "restore", false, "Restore snapshot / reset state before running command")
+	c.Flags().BoolVar(&fresh, "fresh", false, "Discard retained instance state on cold start instead of resuming")
+	c.Flags().BoolVar(&strictFresh, "strict-fresh", false, "Fail if any release-mode app has source files newer than its built artifact")
 	return c
 }
 
 func newEmuDownCmd() *cobra.Command {
 	var name string
-	var all, useWorktree bool
+	var all, useWorktree, purge bool
 	c := &cobra.Command{
 		Use:   "down",
-		Short: "Stop a running background kakt emu process",
+		Short: "Stop a running background kakt emu process (retaining databases, GitHub, analytics, and workspaces by default)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			base, _ := emulator.BaseStateDir()
 			if all {
 				list, err := emulator.ListDescriptors()
 				if err != nil {
@@ -176,10 +198,13 @@ func newEmuDownCmd() *cobra.Command {
 				}
 				for _, d := range list {
 					_ = emulator.StopProcess(d)
-					if d.StateDir != "" {
+					if purge && d.StateDir != "" {
 						_ = os.RemoveAll(d.StateDir)
 					}
-					fmt.Printf("stopped %s (pid=%d)\n", d.Name, d.PID)
+					fmt.Printf("stopped %s (pid=%d, purged=%v)\n", d.Name, d.PID, purge)
+				}
+				if purge && base != "" {
+					_ = os.RemoveAll(filepath.Join(base, "data"))
 				}
 				return nil
 			}
@@ -187,6 +212,18 @@ func newEmuDownCmd() *cobra.Command {
 			desc, err := emulator.LoadDescriptor(resolvedName)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					if !cmd.Flags().Changed("name") && !useWorktree && resolvedName == "default" {
+						if others, lErr := emulator.ListDescriptors(); lErr == nil {
+							if dErr := formatAmbiguousDownError(cmd.Context(), resolvedName, others); dErr != nil {
+								return dErr
+							}
+						}
+					}
+					if purge && base != "" {
+						_ = os.RemoveAll(filepath.Join(base, "data", resolvedName))
+						fmt.Printf("purged stopped instance %q state\n", resolvedName)
+						return nil
+					}
 					fmt.Printf("instance %q is not running\n", resolvedName)
 					return nil
 				}
@@ -195,16 +232,73 @@ func newEmuDownCmd() *cobra.Command {
 			if err := emulator.StopProcess(desc); err != nil {
 				return err
 			}
-			if desc.StateDir != "" {
+			if purge && desc.StateDir != "" {
 				_ = os.RemoveAll(desc.StateDir)
 			}
-			fmt.Printf("stopped %s (pid=%d)\n", desc.Name, desc.PID)
+			fmt.Printf("stopped %s (pid=%d, purged=%v)\n", desc.Name, desc.PID, purge)
 			return nil
 		},
 	}
 	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&all, "all", false, "Stop all running instances")
+	c.Flags().BoolVar(&purge, "purge", false, "Explicitly delete retained instance state directories after stopping")
+	return c
+}
+
+func newEmuPurgeCmd() *cobra.Command {
+	var name string
+	var all, force, useWorktree bool
+	c := &cobra.Command{
+		Use:   "purge",
+		Short: "Explicitly remove retained on-disk state for stopped (or --force stopped) instances",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			base, err := emulator.BaseStateDir()
+			if err != nil {
+				return err
+			}
+			dataRoot := filepath.Join(base, "data")
+			if all {
+				list, lErr := emulator.ListDescriptors()
+				if lErr == nil {
+					for _, d := range list {
+						if emulator.IsAlive(cmd.Context(), d) {
+							if !force {
+								return fmt.Errorf("instance %q (pid=%d) is still running; stop it with `kakt emu down --all --purge` or pass --force", d.Name, d.PID)
+							}
+							_ = emulator.StopProcess(d)
+						}
+						_ = emulator.RemoveDescriptor(d.Name)
+					}
+				}
+				if err := os.RemoveAll(dataRoot); err != nil {
+					return err
+				}
+				fmt.Println("purged all emulator instance state")
+				return nil
+			}
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			if desc, lErr := emulator.LoadDescriptor(resolvedName); lErr == nil {
+				if emulator.IsAlive(cmd.Context(), desc) {
+					if !force {
+						return fmt.Errorf("instance %q (pid=%d) is still running; stop it with `kakt emu down --name %s --purge` or pass --force", resolvedName, desc.PID, resolvedName)
+					}
+					_ = emulator.StopProcess(desc)
+				}
+				_ = emulator.RemoveDescriptor(resolvedName)
+			}
+			stateDir := filepath.Join(dataRoot, resolvedName)
+			if err := os.RemoveAll(stateDir); err != nil {
+				return err
+			}
+			fmt.Printf("purged state for instance %q (%s)\n", resolvedName, stateDir)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
+	c.Flags().BoolVar(&all, "all", false, "Purge state for all instances")
+	c.Flags().BoolVar(&force, "force", false, "Stop running instances before purging state")
 	return c
 }
 
@@ -223,7 +317,14 @@ func newEmuStatusCmd() *cobra.Command {
 			}
 			var out []item
 			for _, d := range list {
-				out = append(out, item{Alive: emulator.IsAlive(cmd.Context(), d), Instance: d})
+				alive := emulator.IsAlive(cmd.Context(), d)
+				if alive {
+					if live, lErr := fetchLiveDescriptor(cmd.Context(), d); lErr == nil {
+						d = live
+					}
+					_ = warnOrFailStaleApps(os.Stderr, d, false)
+				}
+				out = append(out, item{Alive: alive, Instance: d})
 			}
 			b, _ := json.MarshalIndent(out, "", "  ")
 			fmt.Println(string(b))
@@ -294,6 +395,12 @@ func newEmuServeCmd() *cobra.Command {
 				_ = emulator.RemoveDescriptor(emu.Descriptor.Name)
 			}()
 
+			if cfgPath != "" {
+				if abs, aErr := filepath.Abs(cfgPath); aErr == nil {
+					emu.Descriptor.ConfigFile = abs
+				}
+			}
+			emu.SetPersistDescriptor(true)
 			if err := emulator.SaveDescriptor(emu.Descriptor); err != nil {
 				return err
 			}
@@ -581,7 +688,7 @@ func applyRunOverrides(cfg *emulator.Config, mode string, portSpecs []string) er
 	return emulator.ValidateConfig(*cfg)
 }
 
-func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []string) (emulator.InstanceDescriptor, bool, error) {
+func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []string, fresh bool) (emulator.InstanceDescriptor, bool, error) {
 	cfg, err := emulator.LoadConfig(cfgPath)
 	if err != nil {
 		return emulator.InstanceDescriptor{}, false, err
@@ -607,10 +714,20 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 
 	if existing, err := emulator.LoadDescriptor(name); err == nil {
 		if emulator.IsAlive(ctx, existing) {
-			if existing.ConfigHash == wantHash {
+			if fresh {
+				_ = emulator.StopProcess(existing)
+			} else if existing.ConfigHash == wantHash {
+				if live, lErr := fetchLiveDescriptor(ctx, existing); lErr == nil {
+					return live, true, nil
+				}
 				return existing, true, nil
+			} else {
+				applied, aErr := applyLiveConfig(ctx, existing, cfgPath)
+				if aErr != nil {
+					return emulator.InstanceDescriptor{}, false, aErr
+				}
+				return applied, true, nil
 			}
-			_ = emulator.StopProcess(existing)
 		} else {
 			_ = emulator.RemoveDescriptor(name)
 		}
@@ -625,7 +742,9 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 		return emulator.InstanceDescriptor{}, false, err
 	}
 	stateDir := filepath.Join(base, "data", name)
-	_ = os.RemoveAll(stateDir)
+	if fresh {
+		_ = os.RemoveAll(stateDir)
+	}
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -683,6 +802,54 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 	}
 	logTail, _ := os.ReadFile(filepath.Join(logDir, name+".log"))
 	return emulator.InstanceDescriptor{}, false, fmt.Errorf("timed out waiting for kakt emu %q; logs:\n%s", name, strings.TrimSpace(string(logTail)))
+}
+
+func warnOrFailStaleApps(errOut *os.File, desc emulator.InstanceDescriptor, strict bool) error {
+	if len(desc.AppStatuses) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(desc.AppStatuses))
+	for k := range desc.AppStatuses {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var staleMsgs []string
+	for _, appName := range names {
+		st := desc.AppStatuses[appName]
+		if !st.Stale {
+			continue
+		}
+		msg := fmt.Sprintf("WARNING: app %q (instance=%s) is running a STALE release artifact: %s. Rebuild it or switch live with: kakt emu app mode %s source",
+			appName, desc.Name, st.StaleReason, appName)
+		staleMsgs = append(staleMsgs, msg)
+		if errOut != nil {
+			fmt.Fprintln(errOut, msg)
+		}
+	}
+	if strict && len(staleMsgs) > 0 {
+		return fmt.Errorf("strict-fresh check failed: %d stale release app(s) detected (%s)", len(staleMsgs), strings.Join(staleMsgs, "; "))
+	}
+	return nil
+}
+
+func formatAmbiguousDownError(ctx context.Context, resolvedName string, others []emulator.InstanceDescriptor) error {
+	var labels []string
+	for _, d := range others {
+		if d.Name == "" || d.Name == resolvedName {
+			continue
+		}
+		state := "dead/stopped"
+		if emulator.IsAlive(ctx, d) {
+			state = "alive"
+		}
+		labels = append(labels, fmt.Sprintf("%s (%s pid=%d)", d.Name, state, d.PID))
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	sort.Strings(labels)
+	return fmt.Errorf("instance %q is not registered, while other instance(s) exist: %s; specify --name <instance> to target one or --all to stop all",
+		resolvedName, strings.Join(labels, ", "))
 }
 
 func runCommandWithEmuEnv(ctx context.Context, desc emulator.InstanceDescriptor, args []string) error {

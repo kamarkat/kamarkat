@@ -51,6 +51,10 @@ func resolveImageMapVars(m map[string]ImageTarget, vc VarContext) (map[string]Im
 }
 
 func allocateAppPorts(apps []AppSpec, reserved map[int]bool) (AppPortTable, error) {
+	return allocateAppPortsPreserving(apps, reserved, nil)
+}
+
+func allocateAppPortsPreserving(apps []AppSpec, reserved map[int]bool, existing AppPortTable) (AppPortTable, error) {
 	table := make(AppPortTable, len(apps))
 	used := make(map[int]bool, len(reserved))
 	for p, v := range reserved {
@@ -59,10 +63,18 @@ func allocateAppPorts(apps []AppSpec, reserved map[int]bool) (AppPortTable, erro
 		}
 	}
 
+	// Preserve already-allocated ports for unchanged app port specs first so
+	// unrelated apps keep their ports across in-place config applies.
 	for _, app := range apps {
 		pm := make(map[string]int, len(app.Ports))
+		prev := existing[app.Name]
 		for _, p := range app.Ports {
 			if p.Preferred > 0 {
+				if prevPort := prev[p.Name]; prevPort == p.Preferred && !used[prevPort] {
+					used[prevPort] = true
+					pm[p.Name] = prevPort
+					continue
+				}
 				if used[p.Preferred] {
 					return nil, fmt.Errorf("app %q port %q requested busy/duplicate port %d", app.Name, p.Name, p.Preferred)
 				}
@@ -73,6 +85,9 @@ func allocateAppPorts(apps []AppSpec, reserved map[int]bool) (AppPortTable, erro
 				_ = ln.Close()
 				used[p.Preferred] = true
 				pm[p.Name] = p.Preferred
+			} else if prevPort := prev[p.Name]; prevPort > 0 && !used[prevPort] {
+				used[prevPort] = true
+				pm[p.Name] = prevPort
 			}
 		}
 		table[app.Name] = pm
@@ -137,7 +152,44 @@ func buildCompiledRoutes(cfg Config, appPorts AppPortTable) ([]CompiledRoute, er
 	return out, nil
 }
 
-func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable, obs *ObservabilitySupervisor, an *AnalyticsSupervisor) error {
+func registerAppEndpoints(ns string, app AppSpec, pm map[string]int, pr *PodRunner, guard *NetworkPolicyGuard) {
+	svcName := app.EffectiveServiceName()
+	for _, p := range app.Ports {
+		hostPort := pm[p.Name]
+		addr := fmt.Sprintf("127.0.0.1:%d", hostPort)
+		if p.Internal {
+			if guard != nil {
+				guard.DenyPort(hostPort)
+				if p.ContainerPort > 0 {
+					guard.DenyPort(p.ContainerPort)
+				}
+			}
+		} else if guard != nil {
+			guard.AllowAddr(addr)
+		}
+		logicalPort := int32(hostPort)
+		if p.ContainerPort > 0 {
+			logicalPort = int32(p.ContainerPort)
+		} else if p.Preferred > 0 {
+			logicalPort = int32(p.Preferred)
+		}
+		pr.RegisterServiceEndpoint(ns, svcName, logicalPort, addr, p.Internal)
+	}
+}
+
+func effectiveAppMode(cfg Config, app AppSpec, appModes map[string]string) string {
+	if appModes != nil {
+		if m := strings.ToLower(strings.TrimSpace(appModes[app.Name])); m != "" {
+			return m
+		}
+		if m := strings.ToLower(strings.TrimSpace(appModes["*"])); m != "" {
+			return app.EffectiveMode(m)
+		}
+	}
+	return app.EffectiveMode(cfg.EffectiveMode())
+}
+
+func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *PodRunner, guard *NetworkPolicyGuard, vc VarContext, appPorts AppPortTable, endpoints Endpoints, obs *ObservabilitySupervisor, an *AnalyticsSupervisor, appModes map[string]string) error {
 	if len(cfg.Apps) == 0 {
 		return nil
 	}
@@ -145,168 +197,170 @@ func startDeclaredApps(ctx context.Context, c client.Client, cfg Config, pr *Pod
 	if err != nil {
 		return err
 	}
-	mode := cfg.EffectiveMode()
-	aud := cfg.EffectiveAudience()
 
 	// Pre-register every app Service endpoint & guard policy before launching any app
 	// so dependsOn apps or mutual env references resolve immediately.
 	for _, app := range ordered {
-		svcName := app.EffectiveServiceName()
-		pm := appPorts[app.Name]
-		for _, p := range app.Ports {
-			hostPort := pm[p.Name]
-			addr := fmt.Sprintf("127.0.0.1:%d", hostPort)
-			if p.Internal {
-				if guard != nil {
-					guard.DenyPort(hostPort)
-					if p.ContainerPort > 0 {
-						guard.DenyPort(p.ContainerPort)
-					}
-				}
-			} else {
-				if guard != nil {
-					guard.AllowAddr(addr)
-				}
-			}
-			logicalPort := int32(hostPort)
-			if p.ContainerPort > 0 {
-				logicalPort = int32(p.ContainerPort)
-			} else if p.Preferred > 0 {
-				logicalPort = int32(p.Preferred)
-			}
-			pr.RegisterServiceEndpoint(cfg.Namespace, svcName, logicalPort, addr, p.Internal)
-		}
+		registerAppEndpoints(cfg.Namespace, app, appPorts[app.Name], pr, guard)
 	}
 
 	for _, app := range ordered {
-		target, containerPorts, localPorts, primaryPort, portEnvMap, err := resolveAppLaunchSpec(cfg, app, mode, vc, appPorts[app.Name])
-		if err != nil {
-			return fmt.Errorf("preparing app %q: %w", app.Name, err)
-		}
-
-		saName := strings.TrimSpace(app.Identity)
-		if saName == "" {
-			saName = "default"
-		}
-		if err := ensureCreate(ctx, c, &corev1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: cfg.Namespace},
-		}); err != nil {
-			return fmt.Errorf("ensuring ServiceAccount %q for app %q: %w", saName, app.Name, err)
-		}
-
-		podName := "app-" + app.Name
-		if err := applyTelemetry(app, podName, &target, obs); err != nil {
-			return err
-		}
-		if an != nil {
-			if err := an.ApplyToApp(app, podName, &target); err != nil {
-				return err
-			}
-		}
-		pr.RegisterAppPod(cfg.Namespace, podName, target, primaryPort, localPorts, portEnvMap)
-
-		labels := map[string]string{
-			"app.kubernetes.io/name": app.Name,
-			"kakt.io/managed-app":    "true",
-		}
-		if len(app.Ports) > 0 {
-			var svcPorts []corev1.ServicePort
-			for _, p := range app.Ports {
-				alloc := appPorts[app.Name][p.Name]
-				logical := int32(alloc)
-				if p.ContainerPort > 0 {
-					logical = int32(p.ContainerPort)
-				} else if p.Preferred > 0 {
-					logical = int32(p.Preferred)
-				}
-				svcPorts = append(svcPorts, corev1.ServicePort{
-					Name:       p.Name,
-					Port:       logical,
-					TargetPort: intstr.FromInt(alloc),
-					Protocol:   corev1.ProtocolTCP,
-				})
-			}
-			svc := &corev1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      app.EffectiveServiceName(),
-					Namespace: cfg.Namespace,
-					Labels:    labels,
-				},
-				Spec: corev1.ServiceSpec{
-					Type:     corev1.ServiceTypeClusterIP,
-					Selector: map[string]string{"app.kubernetes.io/name": app.Name},
-					Ports:    svcPorts,
-				},
-			}
-			if err := ensureCreate(ctx, c, svc); err != nil {
-				return fmt.Errorf("creating Service for app %q: %w", app.Name, err)
-			}
-		}
-
-		exp := int64(3600)
-		nonRoot := true
-		runUID := int64(1000)
-		privEsc := false
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      podName,
-				Namespace: cfg.Namespace,
-				Labels:    labels,
-			},
-			Spec: corev1.PodSpec{
-				ServiceAccountName: saName,
-				RestartPolicy:      corev1.RestartPolicyNever,
-				SecurityContext: &corev1.PodSecurityContext{
-					RunAsNonRoot: &nonRoot,
-					RunAsUser:    &runUID,
-					SeccompProfile: &corev1.SeccompProfile{
-						Type: corev1.SeccompProfileTypeRuntimeDefault,
-					},
-				},
-				Containers: []corev1.Container{{
-					Name:  "workload",
-					Image: app.Artifact.Release,
-					Ports: containerPorts,
-					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: &privEsc,
-						Capabilities: &corev1.Capabilities{
-							Drop: []corev1.Capability{"ALL"},
-						},
-					},
-					VolumeMounts: []corev1.VolumeMount{{
-						Name:      "kakt-identity",
-						MountPath: "/var/run/secrets/kakt/identity",
-						ReadOnly:  true,
-					}},
-				}},
-				Volumes: []corev1.Volume{{
-					Name: "kakt-identity",
-					VolumeSource: corev1.VolumeSource{
-						Projected: &corev1.ProjectedVolumeSource{
-							Sources: []corev1.VolumeProjection{{
-								ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-									Audience:          aud,
-									ExpirationSeconds: &exp,
-									Path:              "token",
-								},
-							}},
-						},
-					},
-				}},
-			},
-		}
-		if err := ensureCreate(ctx, c, pod); err != nil {
-			return fmt.Errorf("creating Pod for app %q: %w", app.Name, err)
-		}
-
-		if err := waitAppReady(ctx, c, cfg.Namespace, podName, app, appPorts[app.Name], pr); err != nil {
+		mode := effectiveAppMode(cfg, app, appModes)
+		if err := launchSingleDeclaredApp(ctx, c, cfg, app, mode, vc, appPorts[app.Name], endpoints, pr, obs, an); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func resolveAppLaunchSpec(cfg Config, app AppSpec, mode string, vc VarContext, portMap map[string]int) (ImageTarget, []corev1.ContainerPort, []int, int, map[string]int, error) {
+func launchSingleDeclaredApp(ctx context.Context, c client.Client, cfg Config, app AppSpec, mode string, vc VarContext, pm map[string]int, endpoints Endpoints, pr *PodRunner, obs *ObservabilitySupervisor, an *AnalyticsSupervisor) error {
+	if mode == "" {
+		mode = app.EffectiveMode(cfg.EffectiveMode())
+	}
+	aud := cfg.EffectiveAudience()
+	target, containerPorts, localPorts, primaryPort, portEnvMap, err := resolveAppLaunchSpec(cfg, app, mode, vc, pm, endpoints)
+	if err != nil {
+		return fmt.Errorf("preparing app %q: %w", app.Name, err)
+	}
+
+	saName := strings.TrimSpace(app.Identity)
+	if saName == "" {
+		saName = "default"
+	}
+	if err := ensureCreate(ctx, c, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: cfg.Namespace},
+	}); err != nil {
+		return fmt.Errorf("ensuring ServiceAccount %q for app %q: %w", saName, app.Name, err)
+	}
+
+	podName := "app-" + app.Name
+	if err := applyTelemetry(app, podName, &target, obs); err != nil {
+		return err
+	}
+	if an != nil {
+		if err := an.ApplyToApp(app, podName, &target); err != nil {
+			return err
+		}
+	}
+	pr.RegisterAppPod(cfg.Namespace, podName, target, primaryPort, localPorts, portEnvMap)
+
+	labels := map[string]string{
+		"app.kubernetes.io/name": app.Name,
+		"kakt.io/managed-app":    "true",
+	}
+	if len(app.Ports) > 0 {
+		if err := upsertAppService(ctx, c, cfg.Namespace, app, pm, labels); err != nil {
+			return err
+		}
+	}
+
+	exp := int64(3600)
+	nonRoot := true
+	runUID := int64(1000)
+	privEsc := false
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: cfg.Namespace,
+			Labels:    labels,
+		},
+		Spec: corev1.PodSpec{
+			ServiceAccountName: saName,
+			RestartPolicy:      corev1.RestartPolicyNever,
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: &nonRoot,
+				RunAsUser:    &runUID,
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			},
+			Containers: []corev1.Container{{
+				Name:  "workload",
+				Image: app.Artifact.Release,
+				Ports: containerPorts,
+				SecurityContext: &corev1.SecurityContext{
+					AllowPrivilegeEscalation: &privEsc,
+					Capabilities: &corev1.Capabilities{
+						Drop: []corev1.Capability{"ALL"},
+					},
+				},
+				VolumeMounts: []corev1.VolumeMount{{
+					Name:      "kakt-identity",
+					MountPath: "/var/run/secrets/kakt/identity",
+					ReadOnly:  true,
+				}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "kakt-identity",
+				VolumeSource: corev1.VolumeSource{
+					Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{{
+							ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+								Audience:          aud,
+								ExpirationSeconds: &exp,
+								Path:              "token",
+							},
+						}},
+					},
+				},
+			}},
+		},
+	}
+	if err := ensureCreate(ctx, c, pod); err != nil {
+		return fmt.Errorf("creating Pod for app %q: %w", app.Name, err)
+	}
+
+	return waitAppReady(ctx, c, cfg.Namespace, podName, app, pm, pr)
+}
+
+func upsertAppService(ctx context.Context, c client.Client, ns string, app AppSpec, pm map[string]int, labels map[string]string) error {
+	var svcPorts []corev1.ServicePort
+	for _, p := range app.Ports {
+		alloc := pm[p.Name]
+		logical := int32(alloc)
+		if p.ContainerPort > 0 {
+			logical = int32(p.ContainerPort)
+		} else if p.Preferred > 0 {
+			logical = int32(p.Preferred)
+		}
+		svcPorts = append(svcPorts, corev1.ServicePort{
+			Name:       p.Name,
+			Port:       logical,
+			TargetPort: intstr.FromInt(alloc),
+			Protocol:   corev1.ProtocolTCP,
+		})
+	}
+	svcName := app.EffectiveServiceName()
+	var existing corev1.Service
+	err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: svcName}, &existing)
+	if err == nil {
+		existing.Labels = labels
+		existing.Spec.Selector = map[string]string{"app.kubernetes.io/name": app.Name}
+		existing.Spec.Ports = svcPorts
+		if uErr := c.Update(ctx, &existing); uErr != nil {
+			return fmt.Errorf("updating Service for app %q: %w", app.Name, uErr)
+		}
+		return nil
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      svcName,
+			Namespace: ns,
+			Labels:    labels,
+		},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeClusterIP,
+			Selector: map[string]string{"app.kubernetes.io/name": app.Name},
+			Ports:    svcPorts,
+		},
+	}
+	if err := ensureCreate(ctx, c, svc); err != nil {
+		return fmt.Errorf("creating Service for app %q: %w", app.Name, err)
+	}
+	return nil
+}
+
+func resolveAppLaunchSpec(cfg Config, app AppSpec, mode string, vc VarContext, portMap map[string]int, endpoints Endpoints) (ImageTarget, []corev1.ContainerPort, []int, int, map[string]int, error) {
 	var rawTarget ImageTarget
 	switch mode {
 	case ModeRelease:
@@ -359,6 +413,7 @@ func resolveAppLaunchSpec(cfg Config, app AppSpec, mode string, vc VarContext, p
 	for k, v := range appEnv {
 		mergedEnv[k] = v
 	}
+	injectAppIdentityEnv(mergedEnv, vc.CallerGraph, endpoints, app)
 
 	primaryPort := 0
 	var containerPorts []corev1.ContainerPort

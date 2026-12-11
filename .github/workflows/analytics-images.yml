@@ -59,22 +59,29 @@ jobs:
             *.cache-from=type=gha
             *.cache-to=type=gha,mode=max
 
+      # Each digest is read back from the registry by this commit's tag. The
+      # bake metadata is not used: with four images on two platforms its
+      # provenance exceeds the argument limit as an environment variable, and
+      # the step failed to start ("Argument list too long").
       - name: Pin the digests just built, re-deriving from the branch tip
-        env:
-          METADATA: ${{ steps.build.outputs.metadata }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           VALUES=manifests/tenants/charts/platform-analytics/values.yaml
+          REPO="ghcr.io/${{ github.repository }}"
+          declare -A DIGEST
+          for image in analytics-controller analytics-dbt analytics-cube analytics-cubestore; do
+            DIGEST[$image]="$(docker buildx imagetools inspect "${REPO}/${image}:${{ github.sha }}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            [[ "${DIGEST[$image]}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${image}"; exit 1; }
+          done
 
           apply() (
           set -euo pipefail
-          for image in analytics-controller analytics-dbt analytics-cube analytics-cubestore; do
-            digest="$(jq -r --arg t "$image" '.[$t]."containerimage.digest"' <<< "${METADATA}")"
-            test -n "${digest}" && [ "${digest}" != "null" ]
+          for image in "${!DIGEST[@]}"; do
+            digest="${DIGEST[$image]}"
             # Matches the digest form AND the :unbuilt placeholder.
             sed -i -E \
-              "s|ghcr\.io/kamarkat/kamarkat/${image}(@sha256:[a-f0-9]+\|:[A-Za-z0-9._-]+)\$|ghcr.io/${{ github.repository }}/${image}@${digest}|" \
+              "s#ghcr\.io/kamarkat/kamarkat/${image}(@sha256:[a-f0-9]+|:[A-Za-z0-9._-]+)\$#${REPO}/${image}@${digest}#" \
               "${VALUES}"
             grep -q "${image}@${digest}" "${VALUES}" || {
               echo "::error::the ${image} reference did not update; the pattern no longer matches"

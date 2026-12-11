@@ -333,15 +333,28 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 		}
 	}
 	for secName, kv := range cfg.Secrets {
-		sec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: secName, Namespace: cfg.Namespace},
-			StringData: kv,
-		}
-		if err := ensureCreate(ctx, c, sec); err != nil {
+		if err := upsertSecret(ctx, c, cfg.Namespace, secName, kv); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func upsertSecret(ctx context.Context, c client.Client, ns, name string, kv map[string]string) error {
+	var cur corev1.Secret
+	err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &cur)
+	if err == nil {
+		cur.StringData = kv
+		cur.Data = nil
+		return c.Update(ctx, &cur)
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	return ensureCreate(ctx, c, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		StringData: kv,
+	})
 }
 
 func ensureNamespace(ctx context.Context, c client.Client, want *corev1.Namespace) error {

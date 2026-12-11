@@ -25,12 +25,22 @@ All routes live on `$KAKT_EMU_URL`:
 | Endpoint | Purpose |
 |---|---|
 | `GET /__emu/health` | Liveness/readiness check (`200`). |
-| `GET /__emu/status` | Live instance descriptor JSON (ports, namespaces, capabilities). |
+| `GET /__emu/status` | Live instance descriptor JSON (`mode`, `appModes`, `appStatuses` with `pid`, `logFile`, `stale`, `staleReason`, ports, and endpoints). |
+| `GET /__emu/urls` | Current user-facing & platform URLs (`gatewayUrl`, `control`, `githubWebUrl`, `appUrls`, `databases`). |
 | `GET /__emu/events` | Stream/inspect recorded admission, auth, and `NetworkPolicyGuard` denial events. |
-| `GET /__emu/logs/{ns}/{pod}` | Fetch stdout/stderr captured from Process Workload Runner sandbox executions. |
+| `GET /__emu/apps/{name}/logs` (`?tail=200&follow=true`) | Tail or stream persistent stdout/stderr logs for a declared app (`<stateDir>/logs/apps/<app>.log`). |
+| `GET /__emu/logs/{ns}/{pod}` | Fetch stdout/stderr captured from Process Workload Runner sandbox executions (`<stateDir>/logs/pods/<ns>/<pod>.log`). |
 | `GET /__emu/census` | Check for leaked `EphemeralJob` / `PreviewAccess` resources (`"clean": true`). |
 | `POST /__emu/reset` | Delete transient test workloads inside the running instance. |
-| `POST /__emu/snapshot` / `POST /__emu/restore` | Save and restore emulator state within the active runtime. |
+| `POST /__emu/apps/{name}/restart` | Restart one declared `apps[]` workload on its preserved ports/routes without stopping other apps or platform state. |
+| `POST /__emu/apps/{name}/mode` / `POST /__emu/mode` | Switch one declared app (or the entire instance) live between `release` and `source` (`{"mode":"source"}`). |
+| `GET /__emu/github/access` / `POST .../grant\|revoke` | Inspect, grant, or revoke GitHub App installation/repo ACLs (emitting signed `installation` / `installation_repositories` webhooks). |
+| `GET /__emu/github/status` / `POST /__emu/github/repos/{owner}/{repo}/sync` | Check emulated branch `HEAD` vs local checkout (`dirty`, `inSync`) and push a chosen local commit into the stand-in repo. |
+| `POST /__emu/sandboxes/{name}/recycle` | Stop one session sandbox (`?namespace=...&podOnly=true` optional) while preserving its durable workspace directory. |
+| `POST /__emu/apply` | Incrementally apply a changed `kamarkat-emu.yaml` (`409` on immutable changes such as `capabilities.*` toggles or `namespace`). |
+| `POST /__emu/snapshot?name=<snap>` / `GET /__emu/snapshot` | Save or list full on-disk snapshots under `<stateDir>/snapshots/<snap>/`. |
+| `POST /__emu/restore?name=<snap>` | Restore a saved on-disk snapshot across Postgres `PGDATA`, GitHub, Analytics, Gateway, OpenFGA, and workspaces (`404` if unknown). |
+| `identity_token_renewal_failed` (`/api` / `/__emu/events`) | Check `/__emu/events?kind=identity_token_renewal_failed` or daemon logs if `KAKT_IDENTITY_TOKEN_FILE` renewal fails (e.g. deleted `ServiceAccount`). |
 | `POST /__emu/faults` | Inject cluster/autoscaler fault conditions (`"reason": "NotTriggerScaleUp"` or `"TriggeredScaleUp"`) for negative testing. |
 | `POST /__emu/auth/token` | Mint RS256 OIDC JWT for local integration tests (`subject`, `azp`, `tenantId`). |
 | `POST /__emu/webhooks/{name}` | Deliver a deterministic HMAC-signed webhook payload via AgentGateway to a declared `webhooks[]` route. |

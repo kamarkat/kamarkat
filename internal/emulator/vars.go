@@ -27,6 +27,7 @@ var requiredKnownBindings = map[string]bool{
 	"KAKT_KUBECONFIG":                         true,
 	"KAKT_OIDC_ISSUER_URL":                    true,
 	"KAKT_OIDC_JWKS_URL":                      true,
+	"KAKT_OIDC_ORG_ID":                        true,
 	"KAKT_OIDC_CLIENT_ID":                     true,
 	"KAKT_OIDC_CLIENT_SECRET":                 true,
 	"KAKT_ID_TOKEN_AUDIENCE":                  true,
@@ -54,6 +55,9 @@ var requiredKnownBindings = map[string]bool{
 var capabilityBindingNames = map[string]string{
 	"KAKT_CREDITS_URL":                   "credits",
 	"KAKT_BILLING_URL":                   "billing",
+	"KAKT_GITHUB_API_URL":                "github",
+	"KAKT_GITHUB_WEB_URL":                "github",
+	"KAKT_GITHUB_SOURCE_HOST":            "github",
 	"KAKT_OPENFGA_API_URL":               "openfga",
 	"KAKT_OPENFGA_API_TOKEN":             "openfga",
 	"KAKT_OPENFGA_MAX_TUPLES_PER_WRITE":  "openfga",
@@ -112,6 +116,9 @@ func ValidateConfig(cfg Config) error {
 	if err := validateAnalyticsConfig(cfg); err != nil {
 		return err
 	}
+	if err := validateGitHubConfig(cfg); err != nil {
+		return err
+	}
 	mode := cfg.EffectiveMode()
 	if mode != ModeRelease && mode != ModeSource {
 		return fmt.Errorf("invalid mode %q (expected %q or %q)", cfg.Mode, ModeRelease, ModeSource)
@@ -154,15 +161,18 @@ func ValidateConfig(cfg Config) error {
 		}
 
 		// R2: Every declared app must provide both release and source artifacts.
+		if rawAppMode := strings.ToLower(strings.TrimSpace(app.Mode)); rawAppMode != "" && rawAppMode != ModeRelease && rawAppMode != ModeSource {
+			return fmt.Errorf("app %q has invalid mode %q (expected %q or %q)", name, app.Mode, ModeRelease, ModeSource)
+		}
 		if strings.TrimSpace(app.Artifact.Release) == "" {
 			return fmt.Errorf("app %q must declare artifact.release (pinned ref in imageMap)", name)
 		}
 		if app.Artifact.Source == nil || len(app.Artifact.Source.Command) == 0 {
 			return fmt.Errorf("app %q must declare artifact.source.command", name)
 		}
-		if mode == ModeRelease {
+		if app.EffectiveMode(mode) == ModeRelease {
 			if _, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release); !ok {
-				return fmt.Errorf("app %q release artifact %q not found in imageMap (mode=%s)", name, app.Artifact.Release, mode)
+				return fmt.Errorf("app %q release artifact %q not found in imageMap (mode=%s)", name, app.Artifact.Release, app.EffectiveMode(mode))
 			}
 		}
 
@@ -205,6 +215,9 @@ func ValidateConfig(cfg Config) error {
 	}
 
 	if _, err := TopologicalAppOrder(cfg.Apps); err != nil {
+		return err
+	}
+	if err := validateBackendDependencies(cfg, appByName); err != nil {
 		return err
 	}
 
@@ -250,9 +263,10 @@ func ValidateConfig(cfg Config) error {
 		}
 	}
 
+	callerGraph := BuildCallerGraph(cfg)
 	// Validate all ${...} tokens statically across every configurable field.
 	checkString := func(ctxLabel, raw string) error {
-		return validateVarTokens(ctxLabel, raw, cfg, appByName, appPorts)
+		return validateVarTokens(ctxLabel, raw, cfg, appByName, appPorts, callerGraph)
 	}
 	if err := checkString("appOrigin", cfg.AppOrigin); err != nil {
 		return err
@@ -307,6 +321,25 @@ func ValidateConfig(cfg Config) error {
 			return err
 		}
 	}
+	if cfg.Capabilities.GitHub {
+		if err := checkString("github.privateKey", cfg.GitHub.PrivateKey); err != nil {
+			return err
+		}
+		if err := checkString("github.clientSecret", cfg.GitHub.ClientSecret); err != nil {
+			return err
+		}
+		if err := checkString("github.webhookSecret", cfg.GitHub.WebhookSecret); err != nil {
+			return err
+		}
+		if err := checkString("github.callbackUrl", cfg.GitHub.CallbackURL); err != nil {
+			return err
+		}
+		for pkg, target := range cfg.GitHub.PackageOverrides {
+			if err := checkString(fmt.Sprintf("github.packageOverrides[%s]", pkg), target); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -354,7 +387,7 @@ func TopologicalAppOrder(apps []AppSpec) ([]AppSpec, error) {
 	return order, nil
 }
 
-func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec, appPorts map[string]map[string]AppPortSpec) error {
+func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec, appPorts map[string]map[string]AppPortSpec, graph *CallerGraph) error {
 	// Detect unclosed "${" before regex extraction.
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
@@ -422,13 +455,29 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 			}
 		case strings.HasPrefix(expr, "app."):
 			rest := strings.Split(strings.TrimPrefix(expr, "app."), ".")
-			if len(rest) == 2 && rest[1] == "url" {
+			if len(rest) == 2 {
 				a, ok := apps[rest[0]]
 				if !ok {
 					return fmt.Errorf("%s: unresolved app in %s", ctxLabel, token)
 				}
-				if len(a.Ports) == 0 {
-					return fmt.Errorf("%s: unresolved %s (app %q declares no ports)", ctxLabel, token, a.Name)
+				switch rest[1] {
+				case "url":
+					if len(a.Ports) == 0 {
+						return fmt.Errorf("%s: unresolved %s (app %q declares no ports)", ctxLabel, token, a.Name)
+					}
+				case "oidcProjectId", "oidcOrgId", "oidcClientId":
+				case "allowedAzp", "allowedCallers":
+					idSpec := graph.Apps[a.Name]
+					if !idSpec.HasCallers {
+						return fmt.Errorf("%s: unresolved %s (app %q has no callers declaring backendDependencies on it)", ctxLabel, token, a.Name)
+					}
+				case "serviceClientId", "serviceClientSecret", "userClientId", "userClientSecret", "audienceScopes":
+					idSpec := graph.Apps[a.Name]
+					if !idSpec.HasDependencies {
+						return fmt.Errorf("%s: unresolved %s (app %q declares no backendDependencies)", ctxLabel, token, a.Name)
+					}
+				default:
+					return fmt.Errorf("%s: invalid app reference %s", ctxLabel, token)
 				}
 			} else if len(rest) == 3 && (rest[1] == "port" || rest[1] == "url") {
 				pm, ok := appPorts[rest[0]]
@@ -440,6 +489,21 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 				}
 			} else {
 				return fmt.Errorf("%s: invalid app reference %s (expected ${app.<name>.url} or ${app.<name>.port.<port>})", ctxLabel, token)
+			}
+		case strings.HasPrefix(expr, "caller."):
+			rest := strings.Split(strings.TrimPrefix(expr, "caller."), ".")
+			if len(rest) != 2 || rest[0] == "" {
+				return fmt.Errorf("%s: invalid caller reference %s (expected ${caller.<name>.<field>})", ctxLabel, token)
+			}
+			ci, ok := graph.Callers[rest[0]]
+			if !ok {
+				return fmt.Errorf("%s: unresolved caller in %s", ctxLabel, token)
+			}
+			switch rest[1] {
+			case "appId", "serviceClientId", "serviceClientSecret", "userClientId", "userClientSecret", "audienceScopes":
+				_ = ci
+			default:
+				return fmt.Errorf("%s: unknown caller field %q in %s", ctxLabel, rest[1], token)
 			}
 		default:
 			return fmt.Errorf("%s: unknown manifest variable %s", ctxLabel, token)
@@ -458,6 +522,8 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 		return cfg.Capabilities.OpenFGA
 	case "lakehouse":
 		return cfg.Capabilities.Lakehouse
+	case "github":
+		return cfg.Capabilities.GitHub
 	default:
 		return false
 	}
@@ -465,11 +531,12 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 
 // VarContext supplies live runtime values for typed manifest interpolation.
 type VarContext struct {
-	RepoDir  string
-	Bindings map[string]string
-	AppPorts AppPortTable
-	Apps     map[string]AppSpec
-	Secrets  map[string]map[string]string
+	RepoDir     string
+	Bindings    map[string]string
+	AppPorts    AppPortTable
+	Apps        map[string]AppSpec
+	Secrets     map[string]map[string]string
+	CallerGraph *CallerGraph
 }
 
 // ResolveString substitutes typed ${...} references in raw, failing on any
@@ -526,23 +593,85 @@ func (vc VarContext) ResolveString(raw string) (string, error) {
 		case strings.HasPrefix(expr, "app."):
 			rest := strings.Split(strings.TrimPrefix(expr, "app."), ".")
 			appName := rest[0]
+			if len(rest) == 2 {
+				if rest[1] == "url" {
+					ports, ok := vc.AppPorts[appName]
+					if !ok {
+						resolveErr = fmt.Errorf("unresolved app in %s", token)
+						return token
+					}
+					spec, hasSpec := vc.Apps[appName]
+					if !hasSpec || len(spec.Ports) == 0 {
+						resolveErr = fmt.Errorf("unresolved app URL %s (no ports)", token)
+						return token
+					}
+					p := ports[spec.Ports[0].Name]
+					if p <= 0 {
+						resolveErr = fmt.Errorf("unresolved app URL %s (port not allocated)", token)
+						return token
+					}
+					return "http://127.0.0.1:" + strconv.Itoa(p)
+				}
+				if vc.CallerGraph == nil {
+					resolveErr = fmt.Errorf("unresolved app identity in %s", token)
+					return token
+				}
+				idSpec, ok := vc.CallerGraph.Apps[appName]
+				if !ok {
+					resolveErr = fmt.Errorf("unresolved app in %s", token)
+					return token
+				}
+				switch rest[1] {
+				case "oidcProjectId":
+					return idSpec.ProjectID
+				case "oidcOrgId":
+					return idSpec.OrgID
+				case "oidcClientId":
+					return idSpec.ClientID
+				case "allowedAzp", "allowedCallers":
+					if !idSpec.HasCallers {
+						resolveErr = fmt.Errorf("unresolved %s (app %q has no callers)", token, appName)
+						return token
+					}
+					return idSpec.AllowedAzp
+				case "serviceClientId":
+					if !idSpec.HasDependencies {
+						resolveErr = fmt.Errorf("unresolved %s (app %q declares no backendDependencies)", token, appName)
+						return token
+					}
+					return idSpec.ServiceClientID
+				case "serviceClientSecret":
+					if !idSpec.HasDependencies {
+						resolveErr = fmt.Errorf("unresolved %s (app %q declares no backendDependencies)", token, appName)
+						return token
+					}
+					return idSpec.ServiceClientSecret
+				case "userClientId":
+					if !idSpec.HasDependencies {
+						resolveErr = fmt.Errorf("unresolved %s (app %q declares no backendDependencies)", token, appName)
+						return token
+					}
+					return idSpec.UserClientID
+				case "userClientSecret":
+					if !idSpec.HasDependencies {
+						resolveErr = fmt.Errorf("unresolved %s (app %q declares no backendDependencies)", token, appName)
+						return token
+					}
+					return idSpec.UserClientSecret
+				case "audienceScopes":
+					if !idSpec.HasDependencies {
+						resolveErr = fmt.Errorf("unresolved %s (app %q declares no backendDependencies)", token, appName)
+						return token
+					}
+					return idSpec.AudienceScopes
+				}
+				resolveErr = fmt.Errorf("invalid app variable %s", token)
+				return token
+			}
 			ports, ok := vc.AppPorts[appName]
 			if !ok {
 				resolveErr = fmt.Errorf("unresolved app in %s", token)
 				return token
-			}
-			if len(rest) == 2 && rest[1] == "url" {
-				spec, hasSpec := vc.Apps[appName]
-				if !hasSpec || len(spec.Ports) == 0 {
-					resolveErr = fmt.Errorf("unresolved app URL %s (no ports)", token)
-					return token
-				}
-				p := ports[spec.Ports[0].Name]
-				if p <= 0 {
-					resolveErr = fmt.Errorf("unresolved app URL %s (port not allocated)", token)
-					return token
-				}
-				return "http://127.0.0.1:" + strconv.Itoa(p)
 			}
 			if len(rest) == 3 && (rest[1] == "port" || rest[1] == "url") {
 				p := ports[rest[2]]
@@ -557,6 +686,34 @@ func (vc VarContext) ResolveString(raw string) (string, error) {
 			}
 			resolveErr = fmt.Errorf("invalid app variable %s", token)
 			return token
+		case strings.HasPrefix(expr, "caller."):
+			rest := strings.Split(strings.TrimPrefix(expr, "caller."), ".")
+			if len(rest) != 2 || vc.CallerGraph == nil {
+				resolveErr = fmt.Errorf("invalid caller variable %s", token)
+				return token
+			}
+			ci, ok := vc.CallerGraph.Callers[rest[0]]
+			if !ok {
+				resolveErr = fmt.Errorf("unresolved caller in %s", token)
+				return token
+			}
+			switch rest[1] {
+			case "appId":
+				return ci.AppID
+			case "serviceClientId":
+				return ci.ServiceClientID
+			case "serviceClientSecret":
+				return ci.ServiceClientSecret
+			case "userClientId":
+				return ci.UserClientID
+			case "userClientSecret":
+				return ci.UserClientSecret
+			case "audienceScopes":
+				return ci.AudienceScopes
+			default:
+				resolveErr = fmt.Errorf("unknown caller field in %s", token)
+				return token
+			}
 		default:
 			resolveErr = fmt.Errorf("unknown variable %s", token)
 			return token

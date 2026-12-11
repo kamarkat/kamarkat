@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -99,11 +101,15 @@ type AnalyticsSupervisor struct {
 	dbtPassword  string
 	ingestPWFile string
 
-	procs   []*obsProc
-	servers []*http.Server
-	runCtx  context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	procs       []*obsProc
+	servers     []*http.Server
+	cubeMu      sync.RWMutex
+	cubeProxy   http.Handler
+	loopCtx     context.Context
+	parentCtx   context.Context
+	runCtx      context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 
 	recMu   sync.Mutex
 	tokens  map[string]bool
@@ -129,8 +135,10 @@ func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *Postgr
 		return nil, err
 	}
 	dir := filepath.Join(stateDir, "analytics")
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, err
+	// Remove only ephemeral process scratch dirs on boot; retain models, secrets,
+	// registry.json, and memstore.json when resuming from retained stateDir.
+	for _, scratch := range []string{"cubestore", "cube-app"} {
+		_ = os.RemoveAll(filepath.Join(dir, scratch))
 	}
 	for _, d := range []string{"secrets", "models", "tokens", "work", "cubestore", "cube-app"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
@@ -142,16 +150,16 @@ func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *Postgr
 		return nil, err
 	}
 	port, _ := strconv.Atoi(pgu.Port())
+	runCtx, cancel := context.WithCancel(ctx)
 	s := &AnalyticsSupervisor{
 		cfg: cfg, decl: *cfg.Analytics, names: names, dir: dir, rt: rt,
 		pgHost: pgu.Hostname(), pgPort: port, clientset: clientset, dyn: dyn,
 		saOf: map[string]string{}, tokens: map[string]bool{},
+		parentCtx: runCtx, runCtx: runCtx, cancel: cancel,
 	}
 	for _, a := range cfg.Apps {
 		s.saOf[a.Name] = strings.TrimSpace(a.Identity)
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.runCtx, s.cancel = runCtx, cancel
 	if err := s.provision(ctx, pg.AdminURL); err != nil {
 		s.Stop()
 		return nil, err
@@ -160,16 +168,79 @@ func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *Postgr
 		s.Stop()
 		return nil, err
 	}
+	if err := s.startCubeProxy(); err != nil {
+		s.Stop()
+		return nil, err
+	}
 	if err := s.startCube(ctx); err != nil {
 		s.Stop()
 		return nil, err
 	}
+	s.startControlLoop(runCtx)
+	return s, nil
+}
+
+func (s *AnalyticsSupervisor) startControlLoop(ctx context.Context) {
+	lctx, lcancel := context.WithCancel(ctx)
+	s.loopCtx = lctx
+	s.cancel = lcancel
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.controlLoop(runCtx)
+		s.controlLoop(lctx)
 	}()
-	return s, nil
+}
+
+func (s *AnalyticsSupervisor) startCubeProxy() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	s.CubeURL = "http://" + ln.Addr().String() + analytics.CubeAPIPath
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.cubeMu.RLock()
+			h := s.cubeProxy
+			s.cubeMu.RUnlock()
+			if h == nil {
+				http.Error(w, "cube restarting", http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	s.servers = append(s.servers, srv)
+	return nil
+}
+
+func loadOrCreateAnalyticsSecret(dir, name string, byteLen int) (string, error) {
+	p := filepath.Join(dir, "secrets", name)
+	if raw, err := os.ReadFile(p); err == nil {
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+			return trimmed, nil
+		}
+	}
+	return analyticsSecret(byteLen)
+}
+
+func loadOrCreateECDSASigner(path string) (*ecdsa.PrivateKey, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if k, pErr := x509.ParseECPrivateKey(raw); pErr == nil {
+			return k, nil
+		}
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.WriteFile(path, der, 0o600)
+	return key, nil
 }
 
 func analyticsSecret(n int) (string, error) {
@@ -185,16 +256,19 @@ func (s *AnalyticsSupervisor) secretFile(name, value string) (string, error) {
 	return p, os.WriteFile(p, []byte(value), 0o600)
 }
 
-// provision creates the application's analytics database, raw schema, roles
-// and credentials (ADR-123 §2, §3), exactly as on a cluster.
+// provision creates (or resumes) the application's analytics database, raw schema,
+// roles and credentials (ADR-123 §2, §3), preserving existing registry digests/models.
 func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) error {
 	var pw analytics.Passwords
-	for _, p := range []*string{&pw.Ingest, &pw.DBT, &pw.Cube} {
-		v, err := analyticsSecret(24)
-		if err != nil {
-			return err
-		}
-		*p = v
+	var err error
+	if pw.Ingest, err = loadOrCreateAnalyticsSecret(s.dir, "ingest.password", 24); err != nil {
+		return err
+	}
+	if pw.DBT, err = loadOrCreateAnalyticsSecret(s.dir, "dbt.password", 24); err != nil {
+		return err
+	}
+	if pw.Cube, err = loadOrCreateAnalyticsSecret(s.dir, "cube.password", 24); err != nil {
+		return err
 	}
 	if err := analytics.ProvisionDatabase(ctx, adminURL, s.names); err != nil {
 		return fmt.Errorf("analytics database: %w", err)
@@ -218,7 +292,7 @@ func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) er
 		return err
 	}
 	s.dbtPassword = filepath.Join(s.dir, "secrets", "dbt.password")
-	if s.statusToken, err = analyticsSecret(32); err != nil {
+	if s.statusToken, err = loadOrCreateAnalyticsSecret(s.dir, "status.token", 32); err != nil {
 		return err
 	}
 	statusFile, err := s.secretFile("status.token", s.statusToken)
@@ -251,13 +325,28 @@ func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) er
 		callers[s.saOf[w]] = []string{}
 	}
 	s.registryPath = filepath.Join(s.dir, "registry.json")
+	digests := map[string]string{}
+	pending := map[string]string{}
+	if existingRaw, rErr := os.ReadFile(s.registryPath); rErr == nil {
+		var prev analytics.Registry
+		if jErr := json.Unmarshal(existingRaw, &prev); jErr == nil {
+			if prevApp, ok := prev.Apps[s.cfg.AppID]; ok {
+				if prevApp.Digests != nil {
+					digests = prevApp.Digests
+				}
+				if prevApp.Pending != nil {
+					pending = prevApp.Pending
+				}
+			}
+		}
+	}
 	s.registry = analytics.Registry{
 		ModelsRoot: filepath.Join(s.dir, "models"), Audience: analytics.CubeAudience, Issuer: oidc.Issuer,
 		JWKSFile: jwksFile, StatusTokenFile: statusFile,
 		Apps: map[string]analytics.RegistryApp{s.cfg.AppID: {
 			Namespace: s.cfg.Namespace, Workloads: callers,
 			DB:     analytics.RegistryDB{Host: s.pgHost, Port: s.pgPort, Database: s.names.Database(), User: s.names.CubeRole(), PasswordFile: cubePW, SSLMode: analytics.SSLModeDisable},
-			Limits: s.decl.Limits, Digests: map[string]string{}, Pending: map[string]string{},
+			Limits: s.decl.Limits, Digests: digests, Pending: pending,
 		}},
 	}
 	return s.registry.Save(s.registryPath)
@@ -267,7 +356,7 @@ func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) er
 // signing endpoint (ADR-123 §4, §4a, §9): the shared Service on loopback, with
 // an in-memory store and a per-instance key.
 func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := loadOrCreateECDSASigner(filepath.Join(s.dir, "secrets", "signer.key"))
 	if err != nil {
 		return err
 	}
@@ -279,8 +368,21 @@ func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
 	for _, b := range s.decl.Builders {
 		builders[analytics.BuilderWorkloadIDScheme+s.cfg.Namespace+"/"+s.saOf[b.Workload]] = true
 	}
-	s.trust = analytics.TrustPolicy{PublicKey: &key.PublicKey, Builders: builders, Repositories: s.decl.SourceRepositories}
+	repos := append([]analytics.RepositoryRule(nil), s.decl.SourceRepositories...)
+	if s.cfg.Capabilities.GitHub {
+		repos = append(repos, analytics.RepositoryRule{
+			Host:            s.cfg.GitHub.EffectiveSourceHost(),
+			AnyOrganisation: true,
+		})
+	}
+	s.trust = analytics.TrustPolicy{PublicKey: &key.PublicKey, Builders: builders, Repositories: repos}
 	s.store = analytics.NewMemStore()
+	if raw, rErr := os.ReadFile(filepath.Join(s.dir, "memstore.json")); rErr == nil {
+		var memSnap analytics.MemStoreSnapshot
+		if json.Unmarshal(raw, &memSnap) == nil {
+			s.store.Restore(memSnap)
+		}
+	}
 	signer := analytics.LocalSigner{Key: key, ID: keyID}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -355,7 +457,13 @@ func (s *AnalyticsSupervisor) startCube(ctx context.Context) error {
 	if err := s.start(ctx, "cube", s.rt.Node, []string{"server.js"}, cubeEnv, app, base+analytics.CubeAPIPath+analytics.CubeMetaPath, http.StatusUnauthorized); err != nil {
 		return err
 	}
-	s.CubeURL = base + analytics.CubeAPIPath
+	targetURL, _ := url.Parse(base)
+	s.cubeMu.Lock()
+	s.cubeProxy = httputil.NewSingleHostReverseProxy(targetURL)
+	s.cubeMu.Unlock()
+	if s.CubeURL == "" {
+		s.CubeURL = base + analytics.CubeAPIPath
+	}
 	return nil
 }
 
@@ -389,15 +497,19 @@ func (s *AnalyticsSupervisor) start(ctx context.Context, name, bin string, args,
 	return fmt.Errorf("%s not ready at %s within 60s; logs:\n%s", name, readyURL, RedactSecrets(lastChars(logs.String(), 4000)))
 }
 
-// Stop stops the reconciler, the servers and the processes.
-func (s *AnalyticsSupervisor) Stop() {
+// PersistState flushes the in-memory OCI artefact store to memstore.json.
+func (s *AnalyticsSupervisor) PersistState() error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return writeJSONFileAtomic(filepath.Join(s.dir, "memstore.json"), s.store.Snapshot())
+}
+
+func (s *AnalyticsSupervisor) stopProcsAndLoop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.wg.Wait()
-	for _, srv := range s.servers {
-		_ = srv.Close()
-	}
 	for i := len(s.procs) - 1; i >= 0; i-- {
 		p := s.procs[i]
 		if p.pgid > 0 {
@@ -411,6 +523,109 @@ func (s *AnalyticsSupervisor) Stop() {
 			_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
 			<-done
 		}
+	}
+	s.procs = nil
+}
+
+// Snapshot writes Analytics OCI store blobs, models, registry, and secrets into destDir.
+func (s *AnalyticsSupervisor) Snapshot(destDir string) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.PersistState(); err != nil {
+		return err
+	}
+	s.regMu.Lock()
+	_ = s.registry.Save(s.registryPath)
+	s.regMu.Unlock()
+	_ = os.RemoveAll(destDir)
+	return copyDirExcluding(s.dir, destDir, map[string]bool{"cubestore": true, "cube-app": true, "tokens": true, "work": true})
+}
+
+// PauseRuntime stops Cube, Cubestore, and the ModelSet reconciler loop prior to
+// a coordinated PGDATA + analytics snapshot restore.
+func (s *AnalyticsSupervisor) PauseRuntime() {
+	if s == nil {
+		return
+	}
+	s.cubeMu.Lock()
+	s.cubeProxy = nil
+	s.cubeMu.Unlock()
+	s.stopProcsAndLoop()
+}
+
+// RestoreAndResume reloads models, registry.json, and memstore.json from srcDir
+// after PGDATA has been restored and restarts Cubestore, Cube, and the reconciler
+// without changing CubeURL, RegistryHost, or SigningURL.
+func (s *AnalyticsSupervisor) RestoreAndResume(ctx context.Context, srcDir string) error {
+	if s == nil {
+		return nil
+	}
+	for _, d := range []string{"models", "registry.json", "memstore.json", "secrets"} {
+		_ = os.RemoveAll(filepath.Join(s.dir, d))
+	}
+	if _, err := os.Stat(srcDir); err == nil {
+		if err := copyDirExcluding(srcDir, s.dir, map[string]bool{"cubestore": true, "cube-app": true, "tokens": true, "work": true}); err != nil {
+			return err
+		}
+	}
+	for _, scratch := range []string{"cubestore", "cube-app"} {
+		_ = os.RemoveAll(filepath.Join(s.dir, scratch))
+		_ = os.MkdirAll(filepath.Join(s.dir, scratch), 0o700)
+	}
+	if raw, rErr := os.ReadFile(filepath.Join(s.dir, "memstore.json")); rErr == nil {
+		var memSnap analytics.MemStoreSnapshot
+		if json.Unmarshal(raw, &memSnap) == nil && s.store != nil {
+			s.store.Restore(memSnap)
+		}
+	}
+	s.regMu.Lock()
+	curIssuer := s.registry.Issuer
+	curJWKS := s.registry.JWKSFile
+	if raw, rErr := os.ReadFile(s.registryPath); rErr == nil {
+		var reg analytics.Registry
+		if json.Unmarshal(raw, &reg) == nil {
+			reg.ModelsRoot = filepath.Join(s.dir, "models")
+			if curIssuer != "" {
+				reg.Issuer = curIssuer
+			}
+			if curJWKS != "" {
+				reg.JWKSFile = curJWKS
+			} else {
+				reg.JWKSFile = filepath.Join(s.dir, "jwks.json")
+			}
+			reg.StatusTokenFile = filepath.Join(s.dir, "secrets", "status.token")
+			if appCfg, ok := reg.Apps[s.cfg.AppID]; ok {
+				appCfg.DB.Host = s.pgHost
+				appCfg.DB.Port = s.pgPort
+				appCfg.DB.PasswordFile = filepath.Join(s.dir, "secrets", "cube.password")
+				reg.Apps[s.cfg.AppID] = appCfg
+			}
+			s.registry = reg
+			_ = s.registry.Save(s.registryPath)
+		}
+	}
+	s.regMu.Unlock()
+	if err := s.startCube(ctx); err != nil {
+		return err
+	}
+	baseCtx := s.parentCtx
+	if baseCtx == nil {
+		baseCtx = ctx
+	}
+	s.startControlLoop(baseCtx)
+	return nil
+}
+
+// Stop stops the reconciler, the servers and the processes after persisting memstore.json.
+func (s *AnalyticsSupervisor) Stop() {
+	if s == nil {
+		return
+	}
+	_ = s.PersistState()
+	s.stopProcsAndLoop()
+	for _, srv := range s.servers {
+		_ = srv.Close()
 	}
 }
 

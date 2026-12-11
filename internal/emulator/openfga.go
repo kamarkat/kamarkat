@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -42,6 +43,73 @@ type openfgaStoreSnapshot struct {
 	Store  *openfgav1.Store
 	Models []*openfgav1.AuthorizationModel
 	Tuples []*openfgav1.TupleKey
+}
+
+func (s openfgaStoreSnapshot) MarshalJSON() ([]byte, error) {
+	type rawStore struct {
+		Store  json.RawMessage   `json:"store,omitempty"`
+		Models []json.RawMessage `json:"models,omitempty"`
+		Tuples []json.RawMessage `json:"tuples,omitempty"`
+	}
+	var out rawStore
+	if s.Store != nil {
+		b, err := protojson.Marshal(s.Store)
+		if err != nil {
+			return nil, err
+		}
+		out.Store = b
+	}
+	for _, m := range s.Models {
+		b, err := protojson.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		out.Models = append(out.Models, b)
+	}
+	for _, t := range s.Tuples {
+		b, err := protojson.Marshal(t)
+		if err != nil {
+			return nil, err
+		}
+		out.Tuples = append(out.Tuples, b)
+	}
+	return json.Marshal(out)
+}
+
+func (s *openfgaStoreSnapshot) UnmarshalJSON(data []byte) error {
+	type rawStore struct {
+		Store  json.RawMessage   `json:"store,omitempty"`
+		Models []json.RawMessage `json:"models,omitempty"`
+		Tuples []json.RawMessage `json:"tuples,omitempty"`
+	}
+	var raw rawStore
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Store) > 0 {
+		st := &openfgav1.Store{}
+		if err := protojson.Unmarshal(raw.Store, st); err != nil {
+			return err
+		}
+		s.Store = st
+	}
+	s.Models = make([]*openfgav1.AuthorizationModel, 0, len(raw.Models))
+	for _, mb := range raw.Models {
+		m := &openfgav1.AuthorizationModel{}
+		if err := protojson.Unmarshal(mb, m); err != nil {
+			return err
+		}
+		s.Models = append(s.Models, m)
+	}
+	s.Tuples = make([]*openfgav1.TupleKey, 0, len(raw.Tuples))
+	for _, tb := range raw.Tuples {
+		tk := &openfgav1.TupleKey{}
+		if err := protojson.Unmarshal(tb, tk); err != nil {
+			return err
+		}
+		s.Tuples = append(s.Tuples, tk)
+	}
+	return nil
 }
 
 // OpenFGAEngine runs an isolated in-process OpenFGA v1 server backed by

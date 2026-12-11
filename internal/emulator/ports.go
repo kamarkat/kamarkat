@@ -3,6 +3,7 @@ package emulator
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,85 @@ import (
 	"sort"
 	"strings"
 )
+
+type persistedPorts struct {
+	Control       int          `json:"control,omitempty"`
+	OIDC          int          `json:"oidc,omitempty"`
+	Gateway       int          `json:"gateway,omitempty"`
+	PreviewAppAPI int          `json:"previewAppApi,omitempty"`
+	PreviewHost   int          `json:"previewHost,omitempty"`
+	S3            int          `json:"s3,omitempty"`
+	WorkspaceSync int          `json:"workspaceSync,omitempty"`
+	AgentVault    int          `json:"agentVault,omitempty"`
+	OTLP          int          `json:"otlp,omitempty"`
+	Credits       int          `json:"credits,omitempty"`
+	Billing       int          `json:"billing,omitempty"`
+	OpenFGA       int          `json:"openfga,omitempty"`
+	GitHubAPI     int          `json:"githubApi,omitempty"`
+	GitHubWeb     int          `json:"githubWeb,omitempty"`
+	Postgres      int          `json:"postgres,omitempty"`
+	Apps          AppPortTable `json:"apps,omitempty"`
+}
+
+func loadPersistedPorts(stateDir string) persistedPorts {
+	if stateDir == "" {
+		return persistedPorts{}
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "state", "ports.json"))
+	if err != nil {
+		return persistedPorts{}
+	}
+	var out persistedPorts
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func savePersistedPorts(stateDir string, p persistedPorts) error {
+	if stateDir == "" {
+		return nil
+	}
+	return writeJSONFileAtomic(filepath.Join(stateDir, "state", "ports.json"), p)
+}
+
+func (p persistedPorts) servicePortSet() map[int]bool {
+	out := map[int]bool{}
+	for _, port := range []int{
+		p.Control, p.OIDC, p.Gateway, p.PreviewAppAPI, p.PreviewHost,
+		p.S3, p.WorkspaceSync, p.AgentVault, p.OTLP, p.Credits,
+		p.Billing, p.OpenFGA, p.GitHubAPI, p.GitHubWeb, p.Postgres,
+	} {
+		if port > 0 {
+			out[port] = true
+		}
+	}
+	return out
+}
+
+type persistedModes struct {
+	ConfigHash     string            `json:"configHash,omitempty"`
+	BaseConfigHash string            `json:"baseConfigHash,omitempty"`
+	Apps           map[string]string `json:"apps,omitempty"`
+}
+
+func loadPersistedModes(stateDir string) persistedModes {
+	if stateDir == "" {
+		return persistedModes{}
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "state", "modes.json"))
+	if err != nil {
+		return persistedModes{}
+	}
+	var out persistedModes
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func savePersistedModes(stateDir string, m persistedModes) error {
+	if stateDir == "" {
+		return nil
+	}
+	return writeJSONFileAtomic(filepath.Join(stateDir, "state", "modes.json"), m)
+}
 
 var unsafeInstanceChars = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 

@@ -109,6 +109,50 @@ func (m *MemStore) Manifest(_ context.Context, app, repo, reference string) ([]b
 	return b, nil
 }
 
+// MemStoreSnapshot holds deep-copied OCI blobs and manifests for persistence and
+// disk snapshots.
+type MemStoreSnapshot struct {
+	Blobs     map[string][]byte `json:"blobs,omitempty"`
+	Manifests map[string][]byte `json:"manifests,omitempty"`
+}
+
+// Snapshot returns an isolated copy of all stored blobs and manifests.
+func (m *MemStore) Snapshot() MemStoreSnapshot {
+	if m == nil {
+		return MemStoreSnapshot{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := MemStoreSnapshot{
+		Blobs:     make(map[string][]byte, len(m.blobs)),
+		Manifests: make(map[string][]byte, len(m.manifests)),
+	}
+	for k, v := range m.blobs {
+		out.Blobs[k] = append([]byte(nil), v...)
+	}
+	for k, v := range m.manifests {
+		out.Manifests[k] = append([]byte(nil), v...)
+	}
+	return out
+}
+
+// Restore replaces m's contents with a previously captured snapshot.
+func (m *MemStore) Restore(snap MemStoreSnapshot) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.blobs = make(map[string][]byte, len(snap.Blobs))
+	for k, v := range snap.Blobs {
+		m.blobs[k] = append([]byte(nil), v...)
+	}
+	m.manifests = make(map[string][]byte, len(snap.Manifests))
+	for k, v := range snap.Manifests {
+		m.manifests[k] = append([]byte(nil), v...)
+	}
+}
+
 // ArtefactRetention is how long an artefact no model set names is kept before
 // the platform removes it, with its attestation (ADR-123 §4).
 const ArtefactRetention = 7 * 24 * time.Hour

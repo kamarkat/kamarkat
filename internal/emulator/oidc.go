@@ -14,13 +14,28 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// OIDCClientRecord registers a client and its allowed cross-app target project audiences.
+type OIDCClientRecord struct {
+	ClientID       string
+	ClientSecret   string
+	AppID          string
+	Kind           string // "service" | "user" | "browser"
+	ProjectID      string
+	TenantID       string
+	AllowedTargets []string
+}
+
 // OIDCServer provides an in-process RS256 OpenID Connect & JWKS provider
 // matching Kamarkat's Zitadel/zero-ops-auth contract and previewaccess.Verifier.
 type OIDCServer struct {
-	Issuer     string
-	KeyID      string
-	PrivateKey *rsa.PrivateKey
-	Events     *EventLog
+	Issuer          string
+	KeyID           string
+	PrivateKey      *rsa.PrivateKey
+	Events          *EventLog
+	DefaultTenantID string
+	Clients         map[string]OIDCClientRecord
+	Apps            map[string]AppIdentitySpec
+	Callers         map[string]CallerIdentitySpec
 }
 
 // NewOIDCServer generates a fresh per-instance 2048-bit RSA signing keypair.
@@ -30,10 +45,23 @@ func NewOIDCServer(events *EventLog) (*OIDCServer, error) {
 		return nil, fmt.Errorf("generating OIDC RSA key: %w", err)
 	}
 	return &OIDCServer{
-		KeyID:      "kakt-emu-key-1",
+		KeyID:  "kakt-emu-key-1",
 		PrivateKey: key,
-		Events:     events,
+		Events: events,
 	}, nil
+}
+
+// ConfigureCallers registers app identity projects and allowed caller credentials on o.
+func (o *OIDCServer) ConfigureCallers(tenantID string, graph *CallerGraph) {
+	if strings.TrimSpace(tenantID) != "" {
+		o.DefaultTenantID = strings.TrimSpace(tenantID)
+	}
+	if graph == nil {
+		return
+	}
+	o.Clients = graph.OIDCRecord
+	o.Apps = graph.Apps
+	o.Callers = graph.Callers
 }
 
 // TokenRequest specifies claims for a minted RS256 JWT.
@@ -41,10 +69,68 @@ type TokenRequest struct {
 	Subject  string   `json:"sub"`
 	Audience []string `json:"aud,omitempty"`
 	Azp      string   `json:"azp,omitempty"`
+	ClientID string   `json:"client_id,omitempty"`
 	TenantID string   `json:"tenant_id,omitempty"`
 	Email    string   `json:"email,omitempty"`
 	Roles    []string `json:"roles,omitempty"`
+	Scope    string   `json:"scope,omitempty"`
+	Caller   string   `json:"caller,omitempty"`
+	Kind     string   `json:"kind,omitempty"`   // "service" | "user"
+	Target   string   `json:"target,omitempty"` // target app name
 	TTLSec   int64    `json:"ttlSeconds,omitempty"`
+}
+
+// MintCallerToken resolves optional Caller / Kind / Target fields against registered
+// cross-app caller policies before minting an RS256 access token.
+func (o *OIDCServer) MintCallerToken(req TokenRequest) (string, error) {
+	if req.Caller != "" {
+		ci, ok := o.Callers[req.Caller]
+		if !ok {
+			return "", fmt.Errorf("unknown caller %q (declare it in callers[] or apps[].backendDependencies)", req.Caller)
+		}
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind == "" {
+			kind = "service"
+		}
+		switch kind {
+		case "service":
+			req.Azp = ci.ServiceClientID
+			req.ClientID = ci.ServiceClientID
+			if req.Subject == "" {
+				req.Subject = "sa:" + ci.ServiceClientID
+			}
+		case "user":
+			if strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.Email) == "" {
+				return "", fmt.Errorf("caller %q user token requires both sub and email", req.Caller)
+			}
+			req.Azp = ci.UserClientID
+			req.ClientID = ci.UserClientID
+		default:
+			return "", fmt.Errorf("invalid caller kind %q (expected service or user)", req.Kind)
+		}
+		if req.TenantID == "" {
+			req.TenantID = ci.OrgID
+		}
+		if req.Target != "" {
+			proj, allowed := ci.Targets[req.Target]
+			if !allowed {
+				return "", fmt.Errorf("caller %q does not declare backendDependencies on target %q", req.Caller, req.Target)
+			}
+			req.Audience = []string{proj}
+			if req.Scope == "" {
+				req.Scope = audienceScopeForProject(proj)
+			}
+		} else if len(req.Audience) == 0 && len(ci.TargetProjects) > 0 {
+			req.Audience = append([]string(nil), ci.TargetProjects...)
+		}
+	} else if req.Target != "" && len(req.Audience) == 0 {
+		if appSpec, ok := o.Apps[req.Target]; ok {
+			req.Audience = []string{appSpec.ProjectID}
+		} else {
+			return "", fmt.Errorf("unknown target app %q", req.Target)
+		}
+	}
+	return o.MintToken(req)
 }
 
 // MintToken signs a genuine RS256 JWT carrying kid in its header.
@@ -55,8 +141,15 @@ func (o *OIDCServer) MintToken(req TokenRequest) (string, error) {
 	if req.Azp == "" {
 		req.Azp = "kakt-gateway"
 	}
+	if req.ClientID == "" {
+		req.ClientID = req.Azp
+	}
 	if req.TenantID == "" {
-		req.TenantID = "local"
+		if o.DefaultTenantID != "" {
+			req.TenantID = o.DefaultTenantID
+		} else {
+			req.TenantID = "local"
+		}
 	}
 	ttl := time.Hour
 	if req.TTLSec > 0 {
@@ -67,6 +160,7 @@ func (o *OIDCServer) MintToken(req TokenRequest) (string, error) {
 		"iss":       o.Issuer,
 		"sub":       req.Subject,
 		"azp":       req.Azp,
+		"client_id": req.ClientID,
 		"tenant_id": req.TenantID,
 		"iat":       now.Unix(),
 		"nbf":       now.Unix(),
@@ -79,6 +173,9 @@ func (o *OIDCServer) MintToken(req TokenRequest) (string, error) {
 	}
 	if req.Email != "" {
 		claims["email"] = req.Email
+	}
+	if req.Scope != "" {
+		claims["scope"] = req.Scope
 	}
 	if len(req.Roles) > 0 {
 		claims["roles"] = req.Roles
@@ -138,19 +235,68 @@ func (o *OIDCServer) Handler() http.Handler {
 	mux.HandleFunc("POST /oauth/v2/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		clientID := r.FormValue("client_id")
-		if clientID == "" {
-			if u, _, ok := r.BasicAuth(); ok {
+		clientSecret := r.FormValue("client_secret")
+		if u, p, ok := r.BasicAuth(); ok {
+			if clientID == "" {
 				clientID = u
+			}
+			if clientSecret == "" {
+				clientSecret = p
 			}
 		}
 		if clientID == "" {
 			clientID = "emu-service-client"
 		}
-		tok, err := o.MintToken(TokenRequest{
-			Subject: "sa:" + clientID,
-			Azp:     clientID,
-			TTLSec:  3600,
-		})
+		rawScope := strings.TrimSpace(r.FormValue("scope"))
+		var requestedAuds []string
+		for _, tokScope := range strings.Fields(rawScope) {
+			if strings.HasPrefix(tokScope, "urn:zitadel:iam:org:project:id:") && strings.HasSuffix(tokScope, ":aud") {
+				mid := strings.TrimSuffix(strings.TrimPrefix(tokScope, "urn:zitadel:iam:org:project:id:"), ":aud")
+				if mid != "" {
+					requestedAuds = append(requestedAuds, mid)
+				}
+			}
+		}
+
+		req := TokenRequest{
+			Subject:  "sa:" + clientID,
+			Azp:      clientID,
+			ClientID: clientID,
+			Scope:    rawScope,
+			TTLSec:   3600,
+		}
+		if rec, registered := o.Clients[clientID]; registered {
+			if rec.ClientSecret != "" && clientSecret != rec.ClientSecret {
+				writeJSONResp(w, http.StatusUnauthorized, map[string]string{
+					"error":             "invalid_client",
+					"error_description": "invalid client credentials",
+				})
+				return
+			}
+			req.TenantID = rec.TenantID
+			if len(requestedAuds) > 0 {
+				allowed := make(map[string]bool, len(rec.AllowedTargets))
+				for _, t := range rec.AllowedTargets {
+					allowed[t] = true
+				}
+				for _, want := range requestedAuds {
+					if !allowed[want] {
+						writeJSONResp(w, http.StatusForbidden, map[string]string{
+							"error":             "invalid_scope",
+							"error_description": fmt.Sprintf("client %q is not authorised for target project %q", clientID, want),
+						})
+						return
+					}
+				}
+				req.Audience = requestedAuds
+			} else if len(rec.AllowedTargets) > 0 {
+				req.Audience = append([]string(nil), rec.AllowedTargets...)
+			}
+		} else if len(requestedAuds) > 0 {
+			req.Audience = requestedAuds
+		}
+
+		tok, err := o.MintToken(req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -159,6 +305,7 @@ func (o *OIDCServer) Handler() http.Handler {
 			"access_token": tok,
 			"token_type":   "Bearer",
 			"expires_in":   3600,
+			"scope":        rawScope,
 		})
 	})
 	mux.HandleFunc("POST /__emu/auth/token", func(w http.ResponseWriter, r *http.Request) {
@@ -167,16 +314,16 @@ func (o *OIDCServer) Handler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		tok, err := o.MintToken(req)
+		tok, err := o.MintCallerToken(req)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		if o.Events != nil {
 			o.Events.Record(EventRecord{
 				Kind:    "auth",
 				Target:  req.Azp,
-				Message: fmt.Sprintf("minted RS256 token for sub=%q azp=%q", req.Subject, req.Azp),
+				Message: fmt.Sprintf("minted RS256 token for sub=%q azp=%q caller=%q kind=%q", req.Subject, req.Azp, req.Caller, req.Kind),
 			})
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{

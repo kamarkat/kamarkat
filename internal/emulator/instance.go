@@ -39,6 +39,9 @@ type Endpoints struct {
 	AnalyticsCube     string `json:"analyticsCubeUrl,omitempty"`
 	AnalyticsRegistry string `json:"analyticsRegistry,omitempty"`
 	AnalyticsSigning  string `json:"analyticsSigningUrl,omitempty"`
+	GitHubAPI         string `json:"githubApiUrl,omitempty"`
+	GitHubWeb         string `json:"githubWebUrl,omitempty"`
+	GitHubSourceHost  string `json:"githubSourceHost,omitempty"`
 	MCP                  string `json:"mcpUrl,omitempty"`
 	Lakekeeper           string `json:"lakekeeperUrl,omitempty"`
 	LakekeeperCatalog    string `json:"lakekeeperCatalogUrl,omitempty"`
@@ -47,6 +50,21 @@ type Endpoints struct {
 	LakehouseOpenFGA     string `json:"lakehouseOpenfgaUrl,omitempty"`
 	LakehouseS3          string `json:"lakehouseS3Url,omitempty"`
 	QueryEventsCollector string `json:"queryEventsCollectorUrl,omitempty"`
+}
+
+// AppStatusSummary captures live per-app runtime mode, process ID, log path,
+// and release artifact staleness diagnostics surfaced by kakt emu status.
+type AppStatusSummary struct {
+	Mode              string         `json:"mode"`
+	PID               int            `json:"pid,omitempty"`
+	Ports             map[string]int `json:"ports,omitempty"`
+	LogFile           string         `json:"logFile,omitempty"`
+	Stale             bool           `json:"stale,omitempty"`
+	ArtifactPath      string         `json:"artifactPath,omitempty"`
+	ArtifactMtime     string         `json:"artifactMtime,omitempty"`
+	LatestSourceMtime string         `json:"latestSourceMtime,omitempty"`
+	NewerSourceFile   string         `json:"newerSourceFile,omitempty"`
+	StaleReason       string         `json:"staleReason,omitempty"`
 }
 
 // InstanceDescriptor is persisted to instance.json so any AI agent or test
@@ -58,6 +76,7 @@ type InstanceDescriptor struct {
 	PID                     int                       `json:"pid"`
 	PGID                    int                       `json:"pgid"`
 	ConfigHash              string                    `json:"configHash"`
+	ConfigFile              string                    `json:"configFile,omitempty"`
 	Namespace               string                    `json:"namespace"`
 	TenantID                string                    `json:"tenantId"`
 	AppID                   string                    `json:"appId"`
@@ -74,8 +93,12 @@ type InstanceDescriptor struct {
 	ExecutorCredFile        string                    `json:"executorCredFile,omitempty"`
 	TrinoTruststorePath     string                    `json:"trinoTruststorePath,omitempty"`
 	TrinoTruststorePassword string                    `json:"trinoTruststorePassword,omitempty"`
-	Ports                   map[string]int            `json:"ports,omitempty"`
-	Apps                    map[string]map[string]int `json:"apps,omitempty"`
+	Ports                   map[string]int                    `json:"ports,omitempty"`
+	Apps                    map[string]map[string]int         `json:"apps,omitempty"`
+	AppModes                map[string]string                 `json:"appModes,omitempty"`
+	AppStatuses             map[string]AppStatusSummary       `json:"appStatuses,omitempty"`
+	AppIdentities           map[string]AppIdentityDescriptor  `json:"appIdentities,omitempty"`
+	Callers                 map[string]CallerDescriptor       `json:"callers,omitempty"`
 }
 
 // BaseStateDir returns the root directory holding instance descriptors and state.
@@ -267,6 +290,7 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		"KAKT_EMU_MODE":                          mode,
 		"KAKT_OIDC_ISSUER_URL":                   desc.Endpoints.OIDCIssuer,
 		"KAKT_OIDC_JWKS_URL":                     desc.Endpoints.JWKS,
+		"KAKT_OIDC_ORG_ID":                       desc.TenantID,
 		"KAKT_OIDC_CLIENT_ID":                    appPrefix + "-sdk",
 		"KAKT_OIDC_CLIENT_SECRET":                "kakt-emu-service-secret",
 		"KAKT_ID_TOKEN_AUDIENCE":                 aud,
@@ -294,6 +318,11 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	}
 	for k, u := range desc.Endpoints.Databases {
 		env[PostgresBindingName(k)] = u
+	}
+	if desc.Endpoints.GitHubAPI != "" {
+		env["KAKT_GITHUB_API_URL"] = desc.Endpoints.GitHubAPI
+		env["KAKT_GITHUB_WEB_URL"] = desc.Endpoints.GitHubWeb
+		env["KAKT_GITHUB_SOURCE_HOST"] = desc.Endpoints.GitHubSourceHost
 	}
 	if desc.Endpoints.Credits != "" {
 		env["KAKT_CREDITS_URL"] = desc.Endpoints.Credits
