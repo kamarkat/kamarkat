@@ -28,6 +28,8 @@ Never overwrite global shell init files with emulator endpoints. Pick one of:
 | `KAKT_EMU_URL` / `KAKT_EMU_INSTANCE` | HTTP base URL for `/__emu/*` control routes and instance name. |
 | `KAKT_OIDC_ISSUER_URL` / `KAKT_OIDC_JWKS_URL` / `KAKT_OIDC_ORG_ID` / `KAKT_ID_TOKEN_AUDIENCE` | Local RS256 OIDC issuer, JWKS endpoint, tenant org ID, and configured token audience (`KAKT_OIDC_CLIENT_ID=<appId>-sdk`). |
 | `KAKT_GITHUB_API_URL` / `KAKT_GITHUB_WEB_URL` / `KAKT_GITHUB_SOURCE_HOST` | Present when `capabilities.github: true`; REST/GraphQL/Git/Releases base, OAuth/Install web base, and canonical source host trusted by analytics provenance. |
+| `KAKT_GITHUB_TOKEN_<NAME>_FILE` | Present for each entry in `github.tokens[]`; `0600` file holding an installation token proactively renewed before `expires_at` (and synced to `secretName`/`secretKey` when set). |
+| `KAKT_STANDIN_<NAME>_URL` | Present for each entry in `standIns[]`; local HTTP Bearer-checking stand-in URL. Tests inspect the last received `Authorization` header via `GET $KAKT_EMU_URL/__emu/standins/{name}`. |
 | `KAKT_GATEWAY_URL` / `KAKT_CALLBACK_PUBLIC_BASE_URL` | Local AgentGateway endpoint serving declared `routes[]` and enforcing JWT/headers/CEL rules. |
 | `KAKT_PREVIEW_ACCESS_URL` / `KAKT_PREVIEW_HOST_URL` | PreviewAccess API and preview proxy host (`preview.localhost`). |
 | `KAKT_S3_ENDPOINT` / `KAKT_WORKSPACE_SYNC_URL` | In-memory S3 endpoint and `/checkpoint`, `/flush`, `/restore` sync service. |

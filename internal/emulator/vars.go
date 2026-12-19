@@ -57,6 +57,7 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_BILLING_URL":                   "billing",
 	"KAKT_GITHUB_API_URL":                "github",
 	"KAKT_GITHUB_WEB_URL":                "github",
+	"KAKT_GITHUB_PROXY_URL":              "github",
 	"KAKT_GITHUB_SOURCE_HOST":            "github",
 	"KAKT_OPENFGA_API_URL":               "openfga",
 	"KAKT_OPENFGA_API_TOKEN":             "openfga",
@@ -72,6 +73,18 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_RECONCILER_CREDENTIALS_FILE":   "lakehouse",
 	"KAKT_EXECUTOR_CREDENTIALS_FILE":     "lakehouse",
 	"KAKT_LAKEHOUSE_CATALOG":             "lakehouse",
+	"KAKT_S3_REGION":                     "s3",
+	"KAKT_S3_CREDENTIALS_FILE":           "s3",
+	"KAKT_S3_FORCE_PATH_STYLE":           "s3",
+	"KAKT_OCI_REGISTRY":                  "ociRegistry",
+	"KAKT_KAGENT_API_URL":                "kagent",
+	"KAKT_KAGENT_GATEWAY_URL":            "kagent",
+	"KAKT_KAGENT_ATEAPI_URL":             "kagent",
+	"KAKT_KAGENT_ROUTER_URL":             "kagent",
+	"KAKT_KAGENT_AGENT_NAMESPACE":        "kagent",
+	"KAKT_KAGENT_CALLER_TOKEN_FILE":      "kagent",
+	"KAKT_KAGENT_ACTOR_ISSUER":           "kagent",
+	"KAKT_KAGENT_ACTOR_JWKS_URL":         "kagent",
 }
 
 // AppPortTable maps appName -> portName -> allocated loopback port.
@@ -86,10 +99,38 @@ func PostgresBindingName(key string) string {
 	return "KAKT_POSTGRES_" + norm + "_URL"
 }
 
+// GitHubTokenBindingName returns the exported binding environment variable for
+// a declared github.tokens[] entry, e.g. "sdk" -> "KAKT_GITHUB_TOKEN_SDK_FILE".
+func GitHubTokenBindingName(name string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_"))
+	return "KAKT_GITHUB_TOKEN_" + norm + "_FILE"
+}
+
+// StandInBindingName returns the exported binding environment variable for a
+// declared standIns[] entry, e.g. "tavily" -> "KAKT_STANDIN_TAVILY_URL".
+func StandInBindingName(name string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_"))
+	return "KAKT_STANDIN_" + norm + "_URL"
+}
+
 // ValidateConfig performs static validation across execution mode, declared apps,
 // dependency cycles, routes, webhooks, and typed manifest references (${...}).
 // Any invalid declaration or unresolved reference returns an explicit error.
 func ValidateConfig(cfg Config) error {
+	seenStandIns := make(map[string]bool, len(cfg.StandIns))
+	for i, s := range cfg.StandIns {
+		name := strings.TrimSpace(s.Name)
+		if !dbKeyPattern.MatchString(name) {
+			return fmt.Errorf("standIns[%d].name %q must match ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", i, s.Name)
+		}
+		if seenStandIns[name] {
+			return fmt.Errorf("duplicate standIns entry %q", name)
+		}
+		seenStandIns[name] = true
+		if strings.TrimSpace(s.ExpectedKey) == "" {
+			return fmt.Errorf("standIns[%d] (%s).expectedKey is required", i, name)
+		}
+	}
 	if cfg.Capabilities.Postgres != nil {
 		return fmt.Errorf("capabilities.postgres is removed (ADR-120): declare entries in databases[] with key instead (for example: databases: [{key: main}])")
 	}
@@ -111,6 +152,37 @@ func ValidateConfig(cfg Config) error {
 		}
 		if db.Pooler != nil && db.Pooler.MaxConnections != nil && *db.Pooler.MaxConnections < 1 {
 			return fmt.Errorf("databases[%q].pooler.maxConnections must be at least 1 (got %d)", k, *db.Pooler.MaxConnections)
+		}
+	}
+	if cfg.Capabilities.Kagent && strings.TrimSpace(cfg.Kagent.WorkerPoolName) == "" {
+		return fmt.Errorf("KagentConfigIncomplete: capabilities.kagent requires kagent.workerPoolName")
+	}
+	substrate := cfg.EffectiveSubstrate()
+	switch substrate {
+	case SubstrateEnvtest, SubstrateK3s:
+	default:
+		return fmt.Errorf("EmuSubstrateMismatch: unsupported substrate %q (expected %q or %q)", cfg.Substrate, SubstrateEnvtest, SubstrateK3s)
+	}
+	if substrate == SubstrateK3s {
+		if cfg.EphemeralJobs == nil {
+			return fmt.Errorf("ephemeralJobs is required in substrate: k3s mode (declare ephemeralJobs: false or true)")
+		}
+		if *cfg.EphemeralJobs {
+			return fmt.Errorf("EphemeralJobsNotDelivered: ephemeralJobs: true is refused until Cilium and sandboxed runtime are delivered")
+		}
+		if len(cfg.ImageMap) > 0 {
+			return fmt.Errorf("EmuSubstrateMismatch: imageMap is host-mode only and cannot be used with substrate: k3s")
+		}
+		if strings.TrimSpace(cfg.Kagent.OfflineCacheDir) != "" {
+			return fmt.Errorf("EmuSubstrateMismatch: kagent.offlineCacheDir is host-mode only and cannot be used with substrate: k3s")
+		}
+		if cfg.GatewayPort <= 0 || cfg.PreviewHostPort <= 0 || cfg.GatewayPort == cfg.PreviewHostPort {
+			return fmt.Errorf("EmuSubstrateMismatch: substrate: k3s requires distinct fixed gatewayPort and previewHostPort")
+		}
+		if cfg.Capabilities.Kagent {
+			if err := validateK3sKagentSizing(cfg); err != nil {
+				return err
+			}
 		}
 	}
 	if err := validateAnalyticsConfig(cfg); err != nil {
@@ -160,19 +232,24 @@ func ValidateConfig(cfg Config) error {
 			}
 		}
 
-		// R2: Every declared app must provide both release and source artifacts.
+		// R2: Host mode requires release + source artifacts; substrate: k3s accepts packaged artifact.exec without imageMap.
 		if rawAppMode := strings.ToLower(strings.TrimSpace(app.Mode)); rawAppMode != "" && rawAppMode != ModeRelease && rawAppMode != ModeSource {
 			return fmt.Errorf("app %q has invalid mode %q (expected %q or %q)", name, app.Mode, ModeRelease, ModeSource)
 		}
-		if strings.TrimSpace(app.Artifact.Release) == "" {
-			return fmt.Errorf("app %q must declare artifact.release (pinned ref in imageMap)", name)
-		}
-		if app.Artifact.Source == nil || len(app.Artifact.Source.Command) == 0 {
-			return fmt.Errorf("app %q must declare artifact.source.command", name)
-		}
-		if app.EffectiveMode(mode) == ModeRelease {
-			if _, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release); !ok {
-				return fmt.Errorf("app %q release artifact %q not found in imageMap (mode=%s)", name, app.Artifact.Release, app.EffectiveMode(mode))
+		hasExec := app.Artifact.Exec != nil && len(app.Artifact.Exec.Command) > 0
+		if substrate == SubstrateK3s && app.EffectiveMode(mode) == ModeRelease && hasExec {
+			// Packaged release app runs directly in guest without imageMap.
+		} else {
+			if strings.TrimSpace(app.Artifact.Release) == "" {
+				return fmt.Errorf("app %q must declare artifact.release (pinned ref in imageMap)", name)
+			}
+			if app.Artifact.Source == nil || len(app.Artifact.Source.Command) == 0 {
+				return fmt.Errorf("app %q must declare artifact.source.command", name)
+			}
+			if app.EffectiveMode(mode) == ModeRelease {
+				if _, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release); !ok {
+					return fmt.Errorf("app %q release artifact %q not found in imageMap (mode=%s)", name, app.Artifact.Release, app.EffectiveMode(mode))
+				}
 			}
 		}
 
@@ -431,6 +508,33 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 			if strings.HasPrefix(name, "KAKT_POSTGRES_") && strings.HasSuffix(name, "_URL") {
 				return fmt.Errorf("%s: unresolved reference %s (requires matching database key in databases[])", ctxLabel, token)
 			}
+			for _, gt := range cfg.GitHub.Tokens {
+				if name == GitHubTokenBindingName(gt.Name) {
+					if !cfg.Capabilities.GitHub {
+						return fmt.Errorf("%s: unresolved reference %s (requires capabilities.github enabled)", ctxLabel, token)
+					}
+					name = ""
+					break
+				}
+			}
+			if name == "" {
+				continue
+			}
+			if strings.HasPrefix(name, "KAKT_GITHUB_TOKEN_") && strings.HasSuffix(name, "_FILE") {
+				return fmt.Errorf("%s: unresolved reference %s (requires matching token name in github.tokens[])", ctxLabel, token)
+			}
+			for _, st := range cfg.StandIns {
+				if name == StandInBindingName(st.Name) {
+					name = ""
+					break
+				}
+			}
+			if name == "" {
+				continue
+			}
+			if strings.HasPrefix(name, "KAKT_STANDIN_") && strings.HasSuffix(name, "_URL") {
+				return fmt.Errorf("%s: unresolved reference %s (requires matching entry in standIns[])", ctxLabel, token)
+			}
 			if capName, ok := capabilityBindingNames[name]; ok {
 				if !bindingCapabilityEnabled(cfg, capName) {
 					return fmt.Errorf("%s: unresolved reference %s (requires capability %q enabled)", ctxLabel, token, capName)
@@ -524,6 +628,12 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 		return cfg.Capabilities.Lakehouse
 	case "github":
 		return cfg.Capabilities.GitHub
+	case "s3":
+		return cfg.Capabilities.S3 || cfg.Capabilities.Kagent
+	case "ociRegistry":
+		return cfg.Capabilities.OCIRegistry || cfg.Capabilities.Kagent
+	case "kagent":
+		return cfg.Capabilities.Kagent
 	default:
 		return false
 	}

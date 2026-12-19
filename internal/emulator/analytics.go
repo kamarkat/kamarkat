@@ -684,7 +684,7 @@ func (s *AnalyticsSupervisor) refreshToken(pod, sa, audience, path string) {
 		ctx := s.runCtx
 		exp := int64(analyticsTokenSeconds)
 		for {
-			wait := 300 * time.Millisecond
+			nextDeadline := time.Now().Add(300 * time.Millisecond)
 			p, err := s.clientset.CoreV1().Pods(s.cfg.Namespace).Get(ctx, pod, metav1.GetOptions{})
 			if err == nil {
 				tr, terr := s.clientset.CoreV1().ServiceAccounts(s.cfg.Namespace).CreateToken(ctx, sa, &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
@@ -694,16 +694,18 @@ func (s *AnalyticsSupervisor) refreshToken(pod, sa, audience, path string) {
 				if terr == nil {
 					tmp := path + ".tmp"
 					if os.WriteFile(tmp, []byte(tr.Status.Token), 0o600) == nil && os.Rename(tmp, path) == nil {
-						wait = analyticsTokenSeconds / 2 * time.Second
+						expAt := tr.Status.ExpirationTimestamp.Time
+						if expAt.IsZero() {
+							expAt = time.Now().Add(time.Duration(exp) * time.Second)
+						}
+						nextDeadline = expAt.Add(-(analyticsTokenSeconds / 2) * time.Second)
 					}
 				}
 			} else if !apierrors.IsNotFound(err) {
-				wait = 2 * time.Second
+				nextDeadline = time.Now().Add(2 * time.Second)
 			}
-			select {
-			case <-ctx.Done():
+			if !sleepUntilWallClock(ctx, nil, nextDeadline, 15*time.Second) {
 				return
-			case <-time.After(wait):
 			}
 		}
 	}()

@@ -1,0 +1,2771 @@
+package emulator
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	ateapipb "github.com/kamarkat/kamarkat/internal/emulator/ateapipb"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// rawBytesCodec forwards opaque gRPC payloads in atenet-router without protobuf decoding.
+type rawBytesCodec struct{}
+
+func (rawBytesCodec) Marshal(v any) ([]byte, error) {
+	b, ok := v.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("expected []byte, got %T", v)
+	}
+	return b, nil
+}
+
+func (rawBytesCodec) Unmarshal(data []byte, v any) error {
+	ptr, ok := v.(*[]byte)
+	if !ok {
+		return fmt.Errorf("expected *[]byte, got %T", v)
+	}
+	*ptr = append((*ptr)[:0], data...)
+	return nil
+}
+
+func (rawBytesCodec) Name() string { return "raw" }
+
+func init() {
+	encoding.RegisterCodec(rawBytesCodec{})
+}
+
+type ateAtespaceRecord struct {
+	Res *ateapipb.Atespace
+}
+
+type ateTemplateRecord struct {
+	Proto *ateapipb.ActorTemplate
+}
+
+type ateTagRecord struct {
+	Proto      *ateapipb.Tag
+	SnapshotID string
+	DataDir    string
+}
+
+type ateSnapshotRecord struct {
+	ID         string
+	Generation int64
+	URI        string
+	DataDir    string
+	Fidelity   ateapipb.SnapshotFidelity
+	Owner      ateapipb.SnapshotOwner
+	CreateTime time.Time
+}
+
+type actorProcHandle struct {
+	cmd          *exec.Cmd
+	pgid         int
+	grpcPort     int
+	readyzPort   int
+	httpPort     int
+	ctrlProxySrv *http.Server
+	egressSrv    *http.Server
+	logs         *podLogSink
+	done         chan struct{}
+}
+
+func (p *actorProcHandle) running() bool {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+	}
+	if p.cmd.ProcessState != nil && p.cmd.ProcessState.Exited() {
+		return false
+	}
+	return syscall.Kill(p.cmd.Process.Pid, 0) == nil
+}
+
+func (p *actorProcHandle) stop() {
+	if p == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if p.ctrlProxySrv != nil {
+		_ = p.ctrlProxySrv.Shutdown(ctx)
+	}
+	if p.egressSrv != nil {
+		_ = p.egressSrv.Shutdown(ctx)
+	}
+	if p.cmd == nil || p.cmd.Process == nil {
+		return
+	}
+	pid := p.cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	select {
+	case <-p.done:
+	case <-time.After(4 * time.Second):
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		<-p.done
+	}
+}
+
+type ateActorRecord struct {
+	Proto        *ateapipb.Actor
+	EgressPolicy *ateapipb.EgressPolicy
+	RootfsDir    string
+	Snapshots    []ateSnapshotRecord
+	NextSnapGen  int64
+	Proc         *actorProcHandle
+}
+
+type persistedAteActor struct {
+	Proto        string              `json:"proto"`
+	EgressPolicy string              `json:"egressPolicy,omitempty"`
+	RootfsDir    string              `json:"rootfsDir"`
+	NextSnapGen  int64               `json:"nextSnapGen"`
+	Snapshots    []persistedSnapshot `json:"snapshots,omitempty"`
+}
+
+type persistedSnapshot struct {
+	ID         string `json:"id"`
+	Generation int64  `json:"generation"`
+	URI        string `json:"uri"`
+	DataDir    string `json:"dataDir"`
+	CreateUnix int64  `json:"createUnix"`
+}
+
+// ateapiBridge serves substrate.ateapi.v1.Control + atenet-router on loopback for
+// kagent-controller, supervising unmodified Actor processes under actorShimCSource.
+type ateapiBridge struct {
+	ateapipb.UnimplementedControlServer
+
+	sup *KagentSupervisor
+
+	mu         sync.Mutex
+	atespaces  map[string]*ateAtespaceRecord
+	templates  map[string]*ateTemplateRecord
+	actors     map[string]*ateActorRecord
+	actorLogs  map[string]*podLogSink
+	tags       map[string]*ateTagRecord
+	versionSeq int64
+}
+
+func newAteapiBridge(sup *KagentSupervisor) *ateapiBridge {
+	b := &ateapiBridge{
+		sup:       sup,
+		atespaces: map[string]*ateAtespaceRecord{},
+		templates: map[string]*ateTemplateRecord{},
+		actors:    map[string]*ateActorRecord{},
+		actorLogs: map[string]*podLogSink{},
+		tags:      map[string]*ateTagRecord{},
+	}
+	_ = b.loadPersisted()
+	return b
+}
+
+func (b *ateapiBridge) nextVersionLocked() int64 {
+	b.versionSeq++
+	return b.versionSeq
+}
+
+func newUID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+}
+
+func keyNSName(atespace, name string) string { return atespace + "/" + name }
+
+func (b *ateapiBridge) loadPersisted() error {
+	base := filepath.Join(b.sup.dir, "ateapi")
+	for _, sub := range []string{"atespaces", "templates", "actors", "tags", "snapshots", "golden"} {
+		if err := os.MkdirAll(filepath.Join(base, sub), 0o755); err != nil {
+			return err
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(base, "atespaces")); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			if raw, rErr := os.ReadFile(filepath.Join(base, "atespaces", e.Name())); rErr == nil {
+				var msg ateapipb.Atespace
+				if protojson.Unmarshal(raw, &msg) == nil && msg.GetMetadata().GetName() != "" {
+					b.atespaces[msg.GetMetadata().GetName()] = &ateAtespaceRecord{Res: &msg}
+				}
+			}
+		}
+	}
+	_ = filepath.WalkDir(filepath.Join(base, "templates"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return nil
+		}
+		if raw, rErr := os.ReadFile(p); rErr == nil {
+			var msg ateapipb.ActorTemplate
+			if protojson.Unmarshal(raw, &msg) == nil && msg.GetMetadata() != nil {
+				b.templates[keyNSName(msg.GetMetadata().GetAtespace(), msg.GetMetadata().GetName())] = &ateTemplateRecord{Proto: &msg}
+			}
+		}
+		return nil
+	})
+	_ = filepath.WalkDir(filepath.Join(base, "tags"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return nil
+		}
+		if raw, rErr := os.ReadFile(p); rErr == nil {
+			var wrap struct {
+				Proto      string `json:"proto"`
+				SnapshotID string `json:"snapshotId"`
+				DataDir    string `json:"dataDir"`
+			}
+			if json.Unmarshal(raw, &wrap) == nil {
+				var msg ateapipb.Tag
+				if protojson.Unmarshal([]byte(wrap.Proto), &msg) == nil && msg.GetMetadata() != nil {
+					b.tags[keyNSName(msg.GetMetadata().GetAtespace(), msg.GetMetadata().GetName())] = &ateTagRecord{
+						Proto:      &msg,
+						SnapshotID: wrap.SnapshotID,
+						DataDir:    wrap.DataDir,
+					}
+				}
+			}
+		}
+		return nil
+	})
+	_ = filepath.WalkDir(filepath.Join(base, "actors"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Base(p) != "actor.json" {
+			return nil
+		}
+		if raw, rErr := os.ReadFile(p); rErr == nil {
+			var pa persistedAteActor
+			if json.Unmarshal(raw, &pa) != nil {
+				return nil
+			}
+			var msg ateapipb.Actor
+			if protojson.Unmarshal([]byte(pa.Proto), &msg) != nil || msg.GetMetadata() == nil {
+				return nil
+			}
+			var pol *ateapipb.EgressPolicy
+			if pa.EgressPolicy != "" {
+				var pmsg ateapipb.EgressPolicy
+				if protojson.Unmarshal([]byte(pa.EgressPolicy), &pmsg) == nil {
+					pol = &pmsg
+				}
+			}
+			// After an emulator restart, previously running processes are no longer alive.
+			// Actors that were mid-turn (RUNNING) must surface ACTOR_STATE_CRASHED so kagent's
+			// session crash recovery fails the interrupted turn without replaying it; cleanly
+			// suspended Actors remain ACTOR_STATE_SUSPENDED.
+			if msg.Status == nil {
+				msg.Status = &ateapipb.ActorStatus{}
+			}
+			if msg.Status.State == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+				msg.Status.State = ateapipb.ActorState_ACTOR_STATE_CRASHED
+			} else {
+				msg.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
+			}
+			snaps := make([]ateSnapshotRecord, 0, len(pa.Snapshots))
+			for _, ps := range pa.Snapshots {
+				snaps = append(snaps, ateSnapshotRecord{
+					ID:         ps.ID,
+					Generation: ps.Generation,
+					URI:        ps.URI,
+					DataDir:    ps.DataDir,
+					Fidelity:   ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+					Owner:      ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR,
+					CreateTime: time.Unix(ps.CreateUnix, 0),
+				})
+			}
+			rec := &ateActorRecord{
+				Proto:        &msg,
+				EgressPolicy: pol,
+				RootfsDir:    pa.RootfsDir,
+				Snapshots:    snaps,
+				NextSnapGen:  pa.NextSnapGen,
+			}
+			syncActorStatusSnapshots(rec)
+			b.actors[keyNSName(msg.GetMetadata().GetAtespace(), msg.GetMetadata().GetName())] = rec
+		}
+		return nil
+	})
+	return nil
+}
+
+func (b *ateapiBridge) persistAtespace(rec *ateAtespaceRecord) {
+	if raw, err := protojson.Marshal(rec.Res); err == nil {
+		p := filepath.Join(b.sup.dir, "ateapi", "atespaces", rec.Res.GetMetadata().GetName()+".json")
+		_ = os.WriteFile(p, raw, 0o600)
+	}
+}
+
+func (b *ateapiBridge) persistTemplate(rec *ateTemplateRecord) {
+	m := rec.Proto.GetMetadata()
+	dir := filepath.Join(b.sup.dir, "ateapi", "templates", m.GetAtespace())
+	_ = os.MkdirAll(dir, 0o755)
+	if raw, err := protojson.Marshal(rec.Proto); err == nil {
+		_ = os.WriteFile(filepath.Join(dir, m.GetName()+".json"), raw, 0o600)
+	}
+}
+
+func (b *ateapiBridge) persistTag(rec *ateTagRecord) {
+	m := rec.Proto.GetMetadata()
+	dir := filepath.Join(b.sup.dir, "ateapi", "tags", m.GetAtespace())
+	_ = os.MkdirAll(dir, 0o755)
+	if praw, err := protojson.Marshal(rec.Proto); err == nil {
+		wrap, _ := json.Marshal(map[string]string{
+			"proto":      string(praw),
+			"snapshotId": rec.SnapshotID,
+			"dataDir":    rec.DataDir,
+		})
+		_ = os.WriteFile(filepath.Join(dir, m.GetName()+".json"), wrap, 0o600)
+	}
+}
+
+func (b *ateapiBridge) persistActor(rec *ateActorRecord) {
+	m := rec.Proto.GetMetadata()
+	dir := filepath.Join(b.sup.dir, "ateapi", "actors", m.GetAtespace(), m.GetName())
+	_ = os.MkdirAll(dir, 0o755)
+	praw, err := protojson.Marshal(rec.Proto)
+	if err != nil {
+		return
+	}
+	var egJSON string
+	if rec.EgressPolicy != nil {
+		if eraw, err := protojson.Marshal(rec.EgressPolicy); err == nil {
+			egJSON = string(eraw)
+		}
+	}
+	snaps := make([]persistedSnapshot, 0, len(rec.Snapshots))
+	for _, s := range rec.Snapshots {
+		snaps = append(snaps, persistedSnapshot{
+			ID:         s.ID,
+			Generation: s.Generation,
+			URI:        s.URI,
+			DataDir:    s.DataDir,
+			CreateUnix: s.CreateTime.Unix(),
+		})
+	}
+	body, _ := json.Marshal(persistedAteActor{
+		Proto:        string(praw),
+		EgressPolicy: egJSON,
+		RootfsDir:    rec.RootfsDir,
+		NextSnapGen:  rec.NextSnapGen,
+		Snapshots:    snaps,
+	})
+	_ = os.WriteFile(filepath.Join(dir, "actor.json"), body, 0o600)
+}
+
+func syncActorStatusSnapshots(rec *ateActorRecord) {
+	if rec.Proto.Status == nil {
+		rec.Proto.Status = &ateapipb.ActorStatus{}
+	}
+	out := make([]*ateapipb.Snapshot, 0, len(rec.Snapshots))
+	for _, s := range rec.Snapshots {
+		out = append(out, &ateapipb.Snapshot{
+			Uuid:             s.ID,
+			Generation:       int32(s.Generation),
+			Fidelity:         s.Fidelity,
+			Owner:            s.Owner,
+			ActorTemplateUid: rec.Proto.GetActorTemplate().GetName(),
+			DurableSnapshot: &ateapipb.SnapshotStorage{
+				State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+				Object: &ateapipb.ObjectSnapshot{
+					SnapshotUri: s.URI,
+				},
+			},
+		})
+	}
+	rec.Proto.Status.Snapshots = out
+}
+
+// --- Atespace RPCs ---
+
+func (b *ateapiBridge) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest) (*ateapipb.Atespace, error) {
+	in := req.GetAtespace()
+	name := in.GetMetadata().GetName()
+	if name == "" {
+		return nil, status.Error(codes.InvalidArgument, "atespace name is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.atespaces[name]; exists {
+		return nil, status.Errorf(codes.AlreadyExists, "atespace %q already exists", name)
+	}
+	now := timestamppb.Now()
+	out := &ateapipb.Atespace{
+		Metadata: &ateapipb.ResourceMetadata{
+			Name:       name,
+			Uid:        newUID(),
+			Version:    b.nextVersionLocked(),
+			CreateTime: now,
+			UpdateTime: now,
+		},
+	}
+	rec := &ateAtespaceRecord{Res: out}
+	b.atespaces[name] = rec
+	b.persistAtespace(rec)
+	return out, nil
+}
+
+func (b *ateapiBridge) GetAtespace(_ context.Context, req *ateapipb.GetAtespaceRequest) (*ateapipb.Atespace, error) {
+	name := req.GetAtespace().GetName()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.atespaces[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "atespace %q not found", name)
+	}
+	return rec.Res, nil
+}
+
+func (b *ateapiBridge) ListAtespaces(_ context.Context, _ *ateapipb.ListAtespacesRequest) (*ateapipb.ListAtespacesResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*ateapipb.Atespace, 0, len(b.atespaces))
+	for _, r := range b.atespaces {
+		out = append(out, r.Res)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GetMetadata().GetName() < out[j].GetMetadata().GetName() })
+	return &ateapipb.ListAtespacesResponse{Atespaces: out}, nil
+}
+
+func (b *ateapiBridge) DeleteAtespace(_ context.Context, req *ateapipb.DeleteAtespaceRequest) (*ateapipb.Atespace, error) {
+	name := req.GetAtespace().GetName()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.atespaces[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "atespace %q not found", name)
+	}
+	delete(b.atespaces, name)
+	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "atespaces", name+".json"))
+	return rec.Res, nil
+}
+
+// --- ActorTemplate RPCs + Golden Warmup ---
+
+func (b *ateapiBridge) CreateActorTemplate(ctx context.Context, req *ateapipb.CreateActorTemplateRequest) (*ateapipb.ActorTemplate, error) {
+	in := req.GetActorTemplate()
+	if in == nil || in.GetMetadata() == nil {
+		return nil, status.Error(codes.InvalidArgument, "actor_template metadata is required")
+	}
+	ns := in.GetMetadata().GetAtespace()
+	name := in.GetMetadata().GetName()
+	if ns == "" || name == "" {
+		return nil, status.Error(codes.InvalidArgument, "actor_template atespace and name are required")
+	}
+	if len(in.GetContainers()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "actor_template requires at least one container")
+	}
+	if err := validateActorBucketPrefix(ctx, b.sup.k8sClient, b.sup.Namespace, in); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	k := keyNSName(ns, name)
+	b.mu.Lock()
+	if _, exists := b.templates[k]; exists {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.AlreadyExists, "ActorTemplate %s already exists", k)
+	}
+	out := cloneActorTemplate(in)
+	now := timestamppb.Now()
+	out.Metadata.Uid = newUID()
+	out.Metadata.Version = b.nextVersionLocked()
+	out.Metadata.CreateTime = now
+	out.Metadata.UpdateTime = now
+	if out.SnapshotConfig == nil {
+		out.SnapshotConfig = &ateapipb.SnapshotConfig{}
+	}
+	out.Status = &ateapipb.ActorTemplateStatus{
+		GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{},
+	}
+	rec := &ateTemplateRecord{Proto: out}
+	b.templates[k] = rec
+	b.persistTemplate(rec)
+	b.mu.Unlock()
+
+	if out.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+		go b.runGoldenWarmup(ns, name, out.GetMetadata().GetUid())
+	}
+	return cloneActorTemplate(out), nil
+}
+
+func (b *ateapiBridge) GetActorTemplate(_ context.Context, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error) {
+	ref := req.GetActorTemplate()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.templates[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "ActorTemplate %s not found", k)
+	}
+	return cloneActorTemplate(rec.Proto), nil
+}
+
+func (b *ateapiBridge) ListActorTemplates(_ context.Context, req *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*ateapipb.ActorTemplate
+	for _, r := range b.templates {
+		if req.GetAtespace() == "" || r.Proto.GetMetadata().GetAtespace() == req.GetAtespace() {
+			out = append(out, cloneActorTemplate(r.Proto))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GetMetadata().GetName() < out[j].GetMetadata().GetName() })
+	return &ateapipb.ListActorTemplatesResponse{ActorTemplates: out}, nil
+}
+
+func (b *ateapiBridge) DeleteActorTemplate(_ context.Context, req *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error) {
+	ref := req.GetActorTemplate()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.templates[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "ActorTemplate %s not found", k)
+	}
+	out := cloneActorTemplate(rec.Proto)
+	delete(b.templates, k)
+	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "templates", ref.GetAtespace(), ref.GetName()+".json"))
+	return out, nil
+}
+
+func (b *ateapiBridge) runGoldenWarmup(ns, tplName, tplUID string) {
+	ctx, cancel := context.WithTimeout(b.sup.runCtx, 60*time.Second)
+	defer cancel()
+
+	// Brief pause so kagent-controller stores BootstrapBinding via RecordRuntimeRevision
+	// right after CreateActorTemplate returns, avoiding unnecessary initial retries.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	b.mu.Lock()
+	trec, ok := b.templates[keyNSName(ns, tplName)]
+	if !ok || trec.Proto.GetMetadata().GetUid() != tplUID {
+		b.mu.Unlock()
+		return
+	}
+	tpl := cloneActorTemplate(trec.Proto)
+	b.mu.Unlock()
+
+	goldenActorName := tplName + "-golden"
+	if len(goldenActorName) > 63 {
+		goldenActorName = goldenActorName[:56] + "-golden"
+	}
+	goldenUID := newUID()
+	goldenRootfs := filepath.Join(b.sup.dir, "ateapi", "golden", tplUID, "rootfs")
+	if err := prepareActorRootfs(goldenRootfs); err != nil {
+		b.recordGoldenError(ns, tplName, tplUID, "RootfsError", err.Error())
+		return
+	}
+
+	// Register a temporary golden Actor so BootstrapService.Get validates GetActor matches
+	// identity.ActorUID and ActorTemplate ref while the golden process fetches /config.
+	goldenPol := compiledTemplatePolicyToActorPolicy(ns, tpl.GetGoldenEgressPolicy())
+	tmpActorKey := keyNSName(ns, goldenActorName)
+	tmpActor := &ateActorRecord{
+		Proto: &ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace:   ns,
+				Name:       goldenActorName,
+				Uid:        goldenUID,
+				Version:    1,
+				CreateTime: timestamppb.Now(),
+				UpdateTime: timestamppb.Now(),
+			},
+			ActorTemplate: &ateapipb.ObjectRef{Atespace: ns, Name: tplName},
+			Status:        &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING},
+		},
+		EgressPolicy: goldenPol,
+		RootfsDir:    goldenRootfs,
+	}
+	b.mu.Lock()
+	b.actors[tmpActorKey] = tmpActor
+	b.mu.Unlock()
+
+	defer func() {
+		tmpActor.Proc.stop()
+		b.mu.Lock()
+		delete(b.actors, tmpActorKey)
+		b.mu.Unlock()
+	}()
+
+	proc, err := b.startActorProcess(ctx, tmpActor, tpl)
+	if err != nil {
+		logs := ""
+		if curLogs := b.actorLogsString(ns, goldenActorName); curLogs != "" {
+			logs = " | logs: " + tailLines(curLogs, 8)
+		}
+		b.recordGoldenError(ns, tplName, tplUID, "GoldenInitFailed", err.Error()+logs)
+		return
+	}
+	tmpActor.Proc = proc
+
+	// Stop the golden process before capturing /data so SQLite WAL/bootstrap files flush cleanly.
+	proc.stop()
+
+	goldenDataDir := filepath.Join(b.sup.dir, "ateapi", "golden", tplUID, "data-snapshot")
+	_ = os.RemoveAll(goldenDataDir)
+	if err := copyTree(filepath.Join(goldenRootfs, "data"), goldenDataDir); err != nil {
+		b.recordGoldenError(ns, tplName, tplUID, "GoldenSnapshotCopyFailed", err.Error())
+		return
+	}
+
+	tagName := "golden-" + shortDigest(tplName+"-"+tplUID)
+	snapUUID := newUID()
+	tagRec := &ateTagRecord{
+		Proto: &ateapipb.Tag{
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace:   ns,
+				Name:       tagName,
+				Uid:        newUID(),
+				CreateTime: timestamppb.Now(),
+				UpdateTime: timestamppb.Now(),
+			},
+			Scope:       ateapipb.TagScope_TAG_SCOPE_ATESPACE,
+			SourceActor: &ateapipb.ObjectRef{Atespace: ns, Name: goldenActorName},
+			Status: &ateapipb.TagStatus{
+				ActorTemplateUid: tplUID,
+				Snapshot: &ateapipb.Snapshot{
+					Uuid:             snapUUID,
+					Generation:       1,
+					Owner:            ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG,
+					Fidelity:         ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+					ActorTemplateUid: tplUID,
+					DurableSnapshot: &ateapipb.SnapshotStorage{
+						State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+						Object: &ateapipb.ObjectSnapshot{
+							SnapshotUri: fmt.Sprintf("snap://%s/%s/%s", ns, tagName, snapUUID),
+						},
+					},
+				},
+			},
+		},
+		SnapshotID: snapUUID,
+		DataDir:    goldenDataDir,
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tags[keyNSName(ns, tagName)] = tagRec
+	b.persistTag(tagRec)
+	cur, ok := b.templates[keyNSName(ns, tplName)]
+	if !ok || cur.Proto.GetMetadata().GetUid() != tplUID {
+		return
+	}
+	cur.Proto.Metadata.Version = b.nextVersionLocked()
+	cur.Proto.Metadata.UpdateTime = timestamppb.Now()
+	cur.Proto.Status = &ateapipb.ActorTemplateStatus{
+		GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{
+			GoldenTag:    &ateapipb.ObjectRef{Atespace: ns, Name: tagName},
+			SnapshotTime: timestamppb.Now(),
+		},
+	}
+	b.persistTemplate(cur)
+}
+
+func (b *ateapiBridge) recordGoldenError(ns, tplName, tplUID, reason, detail string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, ok := b.templates[keyNSName(ns, tplName)]
+	if !ok || cur.Proto.GetMetadata().GetUid() != tplUID {
+		return
+	}
+	msg := reason + ": " + detail
+	if len(msg) > 4000 {
+		msg = msg[:4000]
+	}
+	cur.Proto.Metadata.Version = b.nextVersionLocked()
+	cur.Proto.Status = &ateapipb.ActorTemplateStatus{
+		GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{ErrorMessage: msg},
+	}
+	b.persistTemplate(cur)
+}
+
+// --- Actor Lifecycle RPCs ---
+
+func (b *ateapiBridge) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {
+	ref := req.GetActor()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	if rec.Proto.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING && !rec.Proc.running() {
+		rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_CRASHED
+		b.persistActor(rec)
+	}
+	return cloneActor(rec.Proto), nil
+}
+
+func (b *ateapiBridge) ListActors(_ context.Context, req *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*ateapipb.Actor
+	for _, r := range b.actors {
+		if req.GetAtespace() == "" || r.Proto.GetMetadata().GetAtespace() == req.GetAtespace() {
+			out = append(out, cloneActor(r.Proto))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GetMetadata().GetName() < out[j].GetMetadata().GetName() })
+	return &ateapipb.ListActorsResponse{Actors: out}, nil
+}
+
+func (b *ateapiBridge) CreateActor(ctx context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error) {
+	in := req.GetActor()
+	if in == nil || in.GetMetadata() == nil {
+		return nil, status.Error(codes.InvalidArgument, "actor metadata is required")
+	}
+	ns := in.GetMetadata().GetAtespace()
+	name := in.GetMetadata().GetName()
+	if ns == "" || name == "" {
+		return nil, status.Error(codes.InvalidArgument, "actor atespace and name are required")
+	}
+	tref := in.GetActorTemplate()
+	tkey := keyNSName(tref.GetAtespace(), tref.GetName())
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	akey := keyNSName(ns, name)
+	if _, exists := b.actors[akey]; exists {
+		return nil, status.Errorf(codes.AlreadyExists, "Actor %s already exists", akey)
+	}
+	trec, ok := b.templates[tkey]
+	if !ok {
+		return nil, status.Errorf(codes.FailedPrecondition, "ActorTemplate %s not found", tkey)
+	}
+	if err := validateActorBucketPrefix(ctx, b.sup.k8sClient, b.sup.Namespace, trec.Proto); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+
+	tagRef := in.GetSourceTag()
+	if tagRef == nil {
+		tagRef = trec.Proto.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag()
+	}
+	var seedDataDir string
+	if tagRef != nil {
+		if tg, ok := b.tags[keyNSName(tagRef.GetAtespace(), tagRef.GetName())]; ok {
+			seedDataDir = tg.DataDir
+		}
+	}
+
+	rootfsDir := filepath.Join(b.sup.dir, "ateapi", "actors", ns, name, "rootfs")
+	if err := prepareActorRootfs(rootfsDir); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if seedDataDir != "" {
+		if err := copyTree(seedDataDir, filepath.Join(rootfsDir, "data")); err != nil {
+			return nil, status.Errorf(codes.Internal, "seeding actor /data from snapshot: %v", err)
+		}
+	}
+
+	now := timestamppb.Now()
+	out := cloneActor(in)
+	out.Metadata.Uid = newUID()
+	out.Metadata.Version = b.nextVersionLocked()
+	out.Metadata.CreateTime = now
+	out.Metadata.UpdateTime = now
+	out.Status = &ateapipb.ActorStatus{
+		State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED,
+	}
+	rec := &ateActorRecord{
+		Proto:     out,
+		RootfsDir: rootfsDir,
+	}
+	b.actors[akey] = rec
+	b.persistActor(rec)
+	return cloneActor(out), nil
+}
+
+func (b *ateapiBridge) UpdateActor(_ context.Context, req *ateapipb.UpdateActorRequest) (*ateapipb.Actor, error) {
+	in := req.GetActor()
+	if in == nil || in.GetMetadata() == nil {
+		return nil, status.Error(codes.InvalidArgument, "actor is required")
+	}
+	k := keyNSName(in.GetMetadata().GetAtespace(), in.GetMetadata().GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	if in.GetActorTemplate() != nil {
+		rec.Proto.ActorTemplate = in.GetActorTemplate()
+	}
+	if in.GetWorkerSelector() != nil {
+		rec.Proto.WorkerSelector = in.GetWorkerSelector()
+	}
+	rec.Proto.Metadata.Version = b.nextVersionLocked()
+	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
+	b.persistActor(rec)
+	return cloneActor(rec.Proto), nil
+}
+
+func (b *ateapiBridge) ResumeActor(ctx context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
+	ref := req.GetActor()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	rec, ok := b.actors[k]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	if rec.Proto.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING && rec.Proc.running() {
+		out := cloneActor(rec.Proto)
+		b.mu.Unlock()
+		return &ateapipb.ResumeActorResponse{Actor: out}, nil
+	}
+	tkey := keyNSName(rec.Proto.GetActorTemplate().GetAtespace(), rec.Proto.GetActorTemplate().GetName())
+	trec, ok := b.templates[tkey]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.FailedPrecondition, "ActorTemplate %s missing", tkey)
+	}
+	tpl := cloneActorTemplate(trec.Proto)
+	recCopy := cloneActorRecordMeta(rec)
+	b.mu.Unlock()
+
+	proc, err := b.startActorProcess(ctx, recCopy, tpl)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "resuming actor %s: %v", k, err)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, ok := b.actors[k]
+	if !ok {
+		proc.stop()
+		return nil, status.Errorf(codes.NotFound, "Actor %s deleted during resume", k)
+	}
+	if cur.Proc != nil && cur.Proc != proc {
+		cur.Proc.stop()
+	}
+	cur.Proc = proc
+	cur.Proto.Metadata.Version = b.nextVersionLocked()
+	cur.Proto.Metadata.UpdateTime = timestamppb.Now()
+	cur.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_RUNNING
+	b.persistActor(cur)
+	return &ateapipb.ResumeActorResponse{Actor: cloneActor(cur.Proto)}, nil
+}
+
+func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+	ref := req.GetActor()
+	ns, actorName := ref.GetAtespace(), ref.GetName()
+	k := keyNSName(ns, actorName)
+	b.mu.Lock()
+	rec, ok := b.actors[k]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	proc := rec.Proc
+	rec.Proc = nil
+	b.mu.Unlock()
+
+	if proc != nil {
+		proc.stop()
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok = b.actors[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	snapID := newUID()
+	gen := rec.NextSnapGen + 1
+	rec.NextSnapGen = gen
+	snapDir := filepath.Join(b.sup.dir, "ateapi", "snapshots", ns, actorName, snapID)
+	_ = os.RemoveAll(snapDir)
+	if err := copyTree(filepath.Join(rec.RootfsDir, "data"), snapDir); err != nil {
+		return nil, status.Errorf(codes.Internal, "capturing actor snapshot: %v", err)
+	}
+	uri := fmt.Sprintf("snap://%s/%s/%s", ns, actorName, snapID)
+	rec.Snapshots = append(rec.Snapshots, ateSnapshotRecord{
+		ID:         snapID,
+		Generation: gen,
+		URI:        uri,
+		DataDir:    snapDir,
+		Fidelity:   ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+		Owner:      ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR,
+		CreateTime: time.Now(),
+	})
+	syncActorStatusSnapshots(rec)
+	rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
+	rec.Proto.Metadata.Version = b.nextVersionLocked()
+	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
+	b.persistActor(rec)
+	return &ateapipb.SuspendActorResponse{Actor: cloneActor(rec.Proto)}, nil
+}
+
+func (b *ateapiBridge) RevertActor(_ context.Context, req *ateapipb.RevertActorRequest) (*ateapipb.RevertActorResponse, error) {
+	ref := req.GetActor()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	rec, ok := b.actors[k]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	proc := rec.Proc
+	rec.Proc = nil
+	b.mu.Unlock()
+
+	if proc != nil {
+		proc.stop()
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(rec.Snapshots) > 0 {
+		latest := rec.Snapshots[len(rec.Snapshots)-1]
+		dataDir := filepath.Join(rec.RootfsDir, "data")
+		_ = os.RemoveAll(dataDir)
+		_ = os.MkdirAll(dataDir, 0o755)
+		if latest.DataDir != "" {
+			_ = copyTree(latest.DataDir, dataDir)
+		}
+	}
+	rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
+	rec.Proto.Metadata.Version = b.nextVersionLocked()
+	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
+	b.persistActor(rec)
+	return &ateapipb.RevertActorResponse{Actor: cloneActor(rec.Proto)}, nil
+}
+
+func (b *ateapiBridge) DeleteActor(_ context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
+	ref := req.GetActor()
+	ns, actorName := ref.GetAtespace(), ref.GetName()
+	k := keyNSName(ns, actorName)
+	b.mu.Lock()
+	rec, ok := b.actors[k]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	proc := rec.Proc
+	out := cloneActor(rec.Proto)
+	delete(b.actors, k)
+	b.mu.Unlock()
+
+	if proc != nil {
+		proc.stop()
+	}
+	_ = os.RemoveAll(filepath.Join(b.sup.dir, "ateapi", "actors", ns, actorName))
+	_ = os.RemoveAll(filepath.Join(b.sup.dir, "ateapi", "snapshots", ns, actorName))
+	return out, nil
+}
+
+// --- EgressPolicy RPCs ---
+
+func (b *ateapiBridge) GetActorEgressPolicy(_ context.Context, req *ateapipb.GetActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	k := keyNSName(req.GetActor().GetAtespace(), req.GetActor().GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	if rec.EgressPolicy == nil {
+		return nil, status.Errorf(codes.NotFound, "EgressPolicy for Actor %s not found", k)
+	}
+	return cloneEgressPolicy(rec.EgressPolicy), nil
+}
+
+func (b *ateapiBridge) CreateActorEgressPolicy(_ context.Context, req *ateapipb.CreateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	return b.upsertActorEgressPolicy(req.GetActor().GetAtespace(), req.GetActor().GetName(), req.GetEgressPolicy(), true)
+}
+
+func (b *ateapiBridge) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	return b.upsertActorEgressPolicy(req.GetActor().GetAtespace(), req.GetActor().GetName(), req.GetEgressPolicy(), false)
+}
+
+func (b *ateapiBridge) upsertActorEgressPolicy(atespace, actorName string, pol *ateapipb.EgressPolicy, createOnly bool) (*ateapipb.EgressPolicy, error) {
+	if pol == nil {
+		return nil, status.Error(codes.InvalidArgument, "egress_policy is required")
+	}
+	k := keyNSName(atespace, actorName)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	if createOnly && rec.EgressPolicy != nil {
+		return nil, status.Errorf(codes.AlreadyExists, "EgressPolicy already exists for Actor %s", k)
+	}
+	out := cloneEgressPolicy(pol)
+	if out.Metadata == nil {
+		out.Metadata = &ateapipb.ResourceMetadata{}
+	}
+	out.Metadata.Atespace = atespace
+	out.Metadata.Name = "default"
+	if out.Metadata.Uid == "" {
+		out.Metadata.Uid = newUID()
+	}
+	out.Metadata.Version = b.nextVersionLocked()
+	out.Metadata.UpdateTime = timestamppb.Now()
+	rec.EgressPolicy = out
+	b.persistActor(rec)
+	return cloneEgressPolicy(out), nil
+}
+
+func (b *ateapiBridge) DeleteActorEgressPolicy(_ context.Context, req *ateapipb.DeleteActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	k := keyNSName(req.GetActor().GetAtespace(), req.GetActor().GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[k]
+	if !ok || rec.EgressPolicy == nil {
+		return nil, status.Errorf(codes.NotFound, "EgressPolicy for Actor %s not found", k)
+	}
+	out := cloneEgressPolicy(rec.EgressPolicy)
+	rec.EgressPolicy = nil
+	b.persistActor(rec)
+	return out, nil
+}
+
+// --- Tag + MintActorJwt RPCs ---
+
+func (b *ateapiBridge) GetTag(_ context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+	ref := req.GetTag()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.tags[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Tag %s not found", k)
+	}
+	return rec.Proto, nil
+}
+
+func (b *ateapiBridge) ListTags(_ context.Context, req *ateapipb.ListTagsRequest) (*ateapipb.ListTagsResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*ateapipb.Tag
+	for _, r := range b.tags {
+		if req.GetAtespace() == "" || r.Proto.GetMetadata().GetAtespace() == req.GetAtespace() {
+			out = append(out, r.Proto)
+		}
+	}
+	return &ateapipb.ListTagsResponse{Tags: out}, nil
+}
+
+func (b *ateapiBridge) CreateTag(_ context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+	in := req.GetTag()
+	ns := in.GetMetadata().GetAtespace()
+	name := in.GetMetadata().GetName()
+	if ns == "" || name == "" {
+		return nil, status.Error(codes.InvalidArgument, "tag atespace and name are required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var (
+		dataDir  string
+		tplUID   string
+		snapUUID = newUID()
+	)
+	if ref := in.GetSourceActor(); ref != nil {
+		if rec, ok := b.actors[keyNSName(ref.GetAtespace(), ref.GetName())]; ok {
+			if len(rec.Snapshots) > 0 {
+				last := rec.Snapshots[len(rec.Snapshots)-1]
+				dataDir = last.DataDir
+				if last.ID != "" {
+					snapUUID = last.ID
+				}
+			} else {
+				dataDir = filepath.Join(rec.RootfsDir, "data")
+			}
+			if tref := rec.Proto.GetActorTemplate(); tref != nil {
+				if trec, ok := b.templates[keyNSName(tref.GetAtespace(), tref.GetName())]; ok {
+					tplUID = trec.Proto.GetMetadata().GetUid()
+				}
+			}
+		}
+	}
+	tag := &ateapipb.Tag{
+		Metadata: &ateapipb.ResourceMetadata{
+			Atespace:   ns,
+			Name:       name,
+			Uid:        newUID(),
+			Version:    b.nextVersionLocked(),
+			CreateTime: timestamppb.Now(),
+			UpdateTime: timestamppb.Now(),
+		},
+		Scope:       in.GetScope(),
+		SourceActor: in.GetSourceActor(),
+		Status: &ateapipb.TagStatus{
+			ActorTemplateUid: tplUID,
+			Snapshot: &ateapipb.Snapshot{
+				Uuid:             snapUUID,
+				Generation:       1,
+				Owner:            ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG,
+				Fidelity:         ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+				ActorTemplateUid: tplUID,
+				DurableSnapshot: &ateapipb.SnapshotStorage{
+					State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+					Object: &ateapipb.ObjectSnapshot{
+						SnapshotUri: fmt.Sprintf("snap://%s/%s/%s", ns, name, snapUUID),
+					},
+				},
+			},
+		},
+	}
+	rec := &ateTagRecord{Proto: tag, SnapshotID: snapUUID, DataDir: dataDir}
+	b.tags[keyNSName(ns, name)] = rec
+	b.persistTag(rec)
+	return tag, nil
+}
+
+func (b *ateapiBridge) DeleteTag(_ context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+	ref := req.GetTag()
+	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.tags[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "Tag %s not found", k)
+	}
+	delete(b.tags, k)
+	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "tags", ref.GetAtespace(), ref.GetName()+".json"))
+	return rec.Proto, nil
+}
+
+func (b *ateapiBridge) MintActorJwt(_ context.Context, req *ateapipb.MintActorJwtRequest) (*ateapipb.MintActorJwtResponse, error) {
+	ref := req.GetActor()
+	ns, actorName := ref.GetAtespace(), ref.GetName()
+	k := keyNSName(ns, actorName)
+	b.mu.Lock()
+	rec, ok := b.actors[k]
+	if !ok {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
+	}
+	uid := rec.Proto.GetMetadata().GetUid()
+	b.mu.Unlock()
+
+	expSec := int64(300)
+	if req.GetExpirationSeconds() > 0 {
+		expSec = req.GetExpirationSeconds()
+	}
+	tok, exp, err := b.sup.MintActorJWT(ns, actorName, uid, req.GetAudiences(), expSec)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "minting actor jwt: %v", err)
+	}
+	return &ateapipb.MintActorJwtResponse{
+		ActorJwt:   tok,
+		ExpireTime: timestamppb.New(exp),
+	}, nil
+}
+
+// --- Process Launch + Per-Actor Proxy / Control Interceptor ---
+
+func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRecord, tpl *ateapipb.ActorTemplate) (*actorProcHandle, error) {
+	if len(tpl.GetContainers()) == 0 {
+		return nil, fmt.Errorf("template %s has no containers", tpl.GetMetadata().GetName())
+	}
+	c := tpl.GetContainers()[0]
+	m := actor.Proto.GetMetadata()
+	rootfs := actor.RootfsDir
+	if err := prepareActorRootfs(rootfs); err != nil {
+		return nil, err
+	}
+
+	// Materialize system info files matching real Substrate volume projections.
+	if err := os.WriteFile(filepath.Join(rootfs, "run", "kagent", "identity", "name"), []byte(m.GetName()), 0o600); err != nil {
+		return nil, err
+	}
+	trustPEM := b.sup.pki.CABundlePEM
+	if len(trustPEM) == 0 {
+		trustPEM = b.sup.pki.CACertPEM
+	}
+	if err := os.WriteFile(filepath.Join(rootfs, "run", "kagent", "egress", "trust-bundle.pem"), trustPEM, 0o644); err != nil {
+		return nil, err
+	}
+
+	// Materialize OCI ImageVolumeSource artifacts under <rootfs><mountPath>.
+	mountByVol := map[string]string{}
+	for _, vm := range c.GetVolumeMounts() {
+		mountByVol[vm.GetName()] = vm.GetMountPath()
+	}
+	for _, vol := range tpl.GetVolumes() {
+		if imgVol := vol.GetImage(); imgVol != nil && imgVol.GetReference() != "" {
+			mp := mountByVol[vol.GetName()]
+			if mp == "" {
+				continue
+			}
+			hostDst := filepath.Join(rootfs, filepath.FromSlash(strings.TrimPrefix(mp, "/")))
+			_ = os.RemoveAll(hostDst)
+			if b.sup.ociRegistry == nil {
+				return nil, fmt.Errorf("cannot materialize image volume %q: local OCI registry unavailable", imgVol.GetReference())
+			}
+			if err := b.sup.ociRegistry.UnpackImageRef(imgVol.GetReference(), hostDst); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	grpcPort, err := allocFreePort()
+	if err != nil {
+		return nil, err
+	}
+	readyzPort, err := allocFreePort()
+	if err != nil {
+		return nil, err
+	}
+	httpPort, err := allocFreePort()
+	if err != nil {
+		return nil, err
+	}
+
+	// Per-actor egress proxy (HTTP + HTTPS MITMCONNECT + direct gRPC ControlProxy).
+	egressAddr, egressSrv, err := b.startActorEgressProxy(m.GetAtespace(), m.GetName(), m.GetUid())
+	if err != nil {
+		return nil, err
+	}
+	ctrlTargetPort, ctrlProxySrv, err := b.startActorControlProxy(m.GetAtespace(), m.GetName(), m.GetUid())
+	if err != nil {
+		_ = egressSrv.Close()
+		return nil, err
+	}
+
+	cmdSlice, workdir, extraEnv, err := resolveActorCommand(c, b.sup.imageMap)
+	if err != nil {
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, err
+	}
+
+	envMap := map[string]string{}
+	for _, e := range os.Environ() {
+		if k, v, ok := strings.Cut(e, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for _, e := range c.GetEnv() {
+		envMap[e.GetName()] = e.GetValue()
+	}
+	for k, v := range extraEnv {
+		envMap[k] = v
+	}
+
+	// Override trust bundle vars to use host path so both shimmed and unshimmed children verify LocalPKI.
+	trustHostPath := filepath.Join(rootfs, "run", "kagent", "egress", "trust-bundle.pem")
+	for _, k := range []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"} {
+		envMap[k] = trustHostPath
+	}
+	envMap["SSL_CERT_DIR"] = filepath.Join(rootfs, "run", "kagent", "egress")
+
+	envMap["HOST"] = "127.0.0.1"
+	envMap["PORT"] = strconv.Itoa(httpPort)
+	envMap["HTTP_PROXY"] = egressAddr
+	envMap["HTTPS_PROXY"] = egressAddr
+	envMap["ALL_PROXY"] = egressAddr
+	envMap["http_proxy"] = egressAddr
+	envMap["https_proxy"] = egressAddr
+	envMap["all_proxy"] = egressAddr
+	delete(envMap, "NO_PROXY")
+	delete(envMap, "no_proxy")
+
+	envMap[actorShimEnvKey()] = b.sup.resolved.ActorShimLib
+	if b.sup.resolved.UnsipRoot != "" {
+		envMap["KAKT_UNSIP_ROOT"] = b.sup.resolved.UnsipRoot
+	}
+	if realRoot, err := filepath.EvalSymlinks(rootfs); err == nil {
+		rootfs = realRoot
+	}
+	envMap["KAKT_ACTOR_ROOT"] = rootfs
+	envMap["KAKT_ACTOR_GRPC_PORT"] = strconv.Itoa(grpcPort)
+	envMap["KAKT_ACTOR_READYZ_PORT"] = strconv.Itoa(readyzPort)
+	envMap["KAKT_ACTOR_HTTP_PORT"] = strconv.Itoa(httpPort)
+	envMap["KAKT_ACTOR_CTRL_VIRTUAL_PORT"] = strconv.Itoa(b.sup.ctrlVirtualPort)
+	envMap["KAKT_ACTOR_CTRL_TARGET_PORT"] = strconv.Itoa(ctrlTargetPort)
+
+	if b.sup.events != nil {
+		_ = b.sup.events // recorded on start below
+	}
+
+	envList := make([]string, 0, len(envMap))
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		envList = append(envList, k+"="+envMap[k])
+	}
+
+	spawnCmd := resolveActorCommandInvocation(cmdSlice, b.sup.resolved.UnsipRoot)
+	logSink := b.ensureActorLogSink(m.GetAtespace(), m.GetName())
+	logSink.WriteBanner(fmt.Sprintf("=== kakt-actor start %s/%s ts=%s cmd=%q ===", m.GetAtespace(), m.GetName(), time.Now().UTC().Format(time.RFC3339), spawnCmd))
+
+	cmd := exec.Command(spawnCmd[0], spawnCmd[1:]...)
+	if workdir != "" {
+		cmd.Dir = workdir
+	} else {
+		cmd.Dir = filepath.Join(rootfs, "data")
+	}
+	cmd.Env = envList
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = logSink
+	cmd.Stderr = logSink
+	if err := cmd.Start(); err != nil {
+		logSink.WriteBanner(fmt.Sprintf("=== kakt-actor start-error %s/%s: %v ===", m.GetAtespace(), m.GetName(), err))
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, fmt.Errorf("starting actor %s/%s: %w", m.GetAtespace(), m.GetName(), err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = cmd.Process.Wait()
+		close(done)
+	}()
+
+	pgid, _ := syscall.Getpgid(cmd.Process.Pid)
+	handle := &actorProcHandle{
+		cmd:          cmd,
+		pgid:         pgid,
+		grpcPort:     grpcPort,
+		readyzPort:   readyzPort,
+		httpPort:     httpPort,
+		ctrlProxySrv: ctrlProxySrv,
+		egressSrv:    egressSrv,
+		logs:         logSink,
+		done:         done,
+	}
+
+	// Wait for WakeupProbe (/readyz -> 200) if configured, then verify gRPC port responds.
+	probePath := "/readyz"
+	if p := c.GetWakeupProbe().GetHttpGet().GetPath(); p != "" {
+		probePath = p
+	}
+	probePort := readyzPort
+	checkGRPC := true
+	switch c.GetWakeupProbe().GetHttpGet().GetPort() {
+	case 8080:
+		probePort = httpPort
+		checkGRPC = false
+	case 80:
+		probePort = grpcPort
+	}
+	timeout := 30 * time.Second
+	if ts := c.GetWakeupProbe().GetTimeoutSeconds(); ts > 0 {
+		timeout = time.Duration(ts) * time.Second
+	}
+	readyURL := fmt.Sprintf("http://127.0.0.1:%d%s", probePort, probePath)
+	if err := waitActorReady(ctx, readyURL, grpcPort, checkGRPC, timeout, handle); err != nil {
+		logSink.WriteBanner(fmt.Sprintf("=== kakt-actor ready-error %s/%s: %v ===", m.GetAtespace(), m.GetName(), err))
+		handle.stop()
+		return nil, fmt.Errorf("%w\nactor logs:\n%s", err, tailLines(logSink.String(), 30))
+	}
+	return handle, nil
+}
+
+func resolveActorCommand(c *ateapipb.Container, imageMap map[string]ImageTarget) ([]string, string, map[string]string, error) {
+	if target, ok := resolveImageTargetMap(imageMap, c.GetImage()); ok {
+		return append([]string(nil), target.Command...), target.Workdir, target.Env, nil
+	}
+	if len(c.GetCommand()) > 0 {
+		cmd := append([]string(nil), c.GetCommand()...)
+		cmd = append(cmd, c.GetArgs()...)
+		return cmd, "", nil, nil
+	}
+	return nil, "", nil, fmt.Errorf("no imageMap entry for %q and no container command set", c.GetImage())
+}
+
+func waitActorReady(ctx context.Context, readyURL string, grpcPort int, checkGRPC bool, timeout time.Duration, h *actorProcHandle) error {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 2 * time.Second}
+	readyOK := false
+	grpcOK := !checkGRPC
+	for time.Now().Before(deadline) {
+		if !h.running() {
+			return fmt.Errorf("actor exited before readiness check passed")
+		}
+		if !readyOK {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, readyURL, nil)
+			if resp, err := client.Do(req); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+					readyOK = true
+				}
+			}
+		}
+		if readyOK && !grpcOK {
+			if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", grpcPort), 500*time.Millisecond); err == nil {
+				_ = conn.Close()
+				grpcOK = true
+			}
+		}
+		if readyOK && grpcOK {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("timed out waiting for actor readiness (%s / gRPC :%d)", readyURL, grpcPort)
+}
+
+func (b *ateapiBridge) currentActorPolicy(atespace, name string) *ateapipb.EgressPolicy {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rec, ok := b.actors[keyNSName(atespace, name)]; ok {
+		return cloneEgressPolicy(rec.EgressPolicy)
+	}
+	return nil
+}
+
+func (b *ateapiBridge) actorControlHTTPHandler(atespace, actorName, actorUID string) http.Handler {
+	h2cTransport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	http1Transport := &http.Transport{}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pol := b.currentActorPolicy(atespace, actorName)
+		ctrlURL := b.sup.ControlVirtualURL
+		u, _ := url.Parse(ctrlURL)
+		matchHost := strings.ToLower(u.Hostname())
+		matchPort := 80
+		if p, pErr := strconv.Atoi(u.Port()); pErr == nil {
+			matchPort = p
+		}
+		rule, allowed := matchEgressRule(pol, u.Scheme, matchHost, matchPort)
+		if !allowed {
+			http.Error(w, "egress blocked by Actor EgressPolicy", http.StatusForbidden)
+			return
+		}
+		cloned := r.Clone(r.Context())
+		cloned.RequestURI = ""
+		targetOrigin, _ := url.Parse(b.sup.ControllerURL)
+		cloned.URL.Scheme = targetOrigin.Scheme
+		cloned.URL.Host = targetOrigin.Host
+		cloned.Host = targetOrigin.Host
+		b.applyEgressHeaderReplacements(r.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+
+		tr := http.RoundTripper(http1Transport)
+		if r.ProtoMajor == 2 {
+			tr = h2cTransport
+		}
+		resp, err := tr.RoundTrip(cloned)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		copyHTTPResponse(w, resp)
+	})
+}
+
+// startActorControlProxy runs a dedicated HTTP+h2c reverse proxy for an Actor's
+// direct grpcio/http calls to runtimeDefaults.controlPlaneUrl, injecting ActorJwt per EgressPolicy.
+func (b *ateapiBridge) startActorControlProxy(atespace, actorName, actorUID string) (int, *http.Server, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, nil, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	handler := b.actorControlHTTPHandler(atespace, actorName, actorUID)
+
+	h2s := &http2.Server{}
+	srv := &http.Server{Handler: h2c.NewHandler(handler, h2s), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	if ln6, err6 := net.Listen("tcp", fmt.Sprintf("[::1]:%d", port)); err6 == nil {
+		go func() { _ = srv.Serve(ln6) }()
+	}
+	return port, srv, nil
+}
+
+// startActorEgressProxy runs an HTTP + HTTPS CONNECT MITM proxy obeying Actor EgressPolicy.
+func (b *ateapiBridge) startActorEgressProxy(atespace, actorName, actorUID string) (string, *http.Server, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	baseTransport := b.sup.upstreamHTTPTransport()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			b.handleActorConnectMITM(w, r, atespace, actorName, actorUID, baseTransport)
+			return
+		}
+		b.handleActorHTTPForward(w, r, atespace, actorName, actorUID, baseTransport)
+	})
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return "http://" + ln.Addr().String(), srv, nil
+}
+
+func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Request, atespace, actorName, actorUID string, baseTransport *http.Transport) {
+	targetURL := r.URL
+	scheme := strings.ToLower(targetURL.Scheme)
+	if scheme == "" {
+		scheme = "http"
+	}
+	host := strings.ToLower(targetURL.Hostname())
+	portNum := defaultPortForScheme(scheme)
+	if ps := targetURL.Port(); ps != "" {
+		if p, err := strconv.Atoi(ps); err == nil {
+			portNum = p
+		}
+	}
+
+	pol := b.currentActorPolicy(atespace, actorName)
+	rule, allowed := matchEgressRule(pol, scheme, host, portNum)
+	if !allowed {
+		http.Error(w, fmt.Sprintf("egress blocked by Actor EgressPolicy for %s://%s:%d", scheme, host, portNum), http.StatusForbidden)
+		return
+	}
+
+	cloned := r.Clone(r.Context())
+	cloned.RequestURI = ""
+	stripHopByHopHeaders(cloned.Header)
+	b.applyEgressHeaderReplacements(r.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+
+	resp, err := baseTransport.RoundTrip(cloned)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	copyHTTPResponse(w, resp)
+}
+
+func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Request, atespace, actorName, actorUID string, baseTransport *http.Transport) {
+	host, portStr, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+		portStr = "443"
+	}
+	portNum, _ := strconv.Atoi(portStr)
+	if portNum <= 0 {
+		portNum = 443
+	}
+
+	pol := b.currentActorPolicy(atespace, actorName)
+	// A CONNECT request arrives for https:// or for gRPC/HTTP clients tunneling cleartext HTTP (h2c) via HTTP_PROXY.
+	rule, allowed := matchEgressRule(pol, "https", strings.ToLower(host), portNum)
+	matchedHTTPCleartext := false
+	if !allowed {
+		rule, allowed = matchEgressRule(pol, "http", strings.ToLower(host), portNum)
+		matchedHTTPCleartext = allowed
+	}
+	if !allowed {
+		http.Error(w, fmt.Sprintf("egress CONNECT blocked by Actor EgressPolicy for %s:%d", host, portNum), http.StatusForbidden)
+		return
+	}
+
+	// If no header replacements are attached (or non-HTTP tunnel), raw tunnel works cleanly.
+	effects := egressRuleEffects(rule)
+	if !matchedHTTPCleartext && (effects == nil || len(effects.GetReplaceHeaders()) == 0) {
+		tunnelConnect(w, net.JoinHostPort(host, strconv.Itoa(portNum)))
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, _, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+
+	if matchedHTTPCleartext {
+		if portNum == b.sup.ctrlVirtualPort {
+			h2s := &http2.Server{}
+			_ = (&http.Server{
+				Handler:           h2c.NewHandler(b.actorControlHTTPHandler(atespace, actorName, actorUID), h2s),
+				ReadHeaderTimeout: 10 * time.Second,
+			}).Serve(singleConnListener(clientConn))
+			return
+		}
+		h2cTransport := &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		}
+		clearHandler := http.HandlerFunc(func(mw http.ResponseWriter, mr *http.Request) {
+			cloned := mr.Clone(mr.Context())
+			cloned.RequestURI = ""
+			cloned.URL.Scheme = "http"
+			cloned.URL.Host = net.JoinHostPort(host, strconv.Itoa(portNum))
+			if cloned.Host == "" {
+				cloned.Host = host
+			}
+			b.applyEgressHeaderReplacements(mr.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+			var tr http.RoundTripper = baseTransport
+			if mr.ProtoMajor == 2 {
+				tr = h2cTransport
+			}
+			resp, rErr := tr.RoundTrip(cloned)
+			if rErr != nil {
+				http.Error(mw, rErr.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			copyHTTPResponse(mw, resp)
+		})
+		_ = (&http.Server{Handler: h2c.NewHandler(clearHandler, &http2.Server{}), ReadHeaderTimeout: 10 * time.Second}).Serve(singleConnListener(clientConn))
+		return
+	}
+
+	leafCert, err := b.sup.pki.IssueHostCert(host)
+	if err != nil {
+		_ = clientConn.Close()
+		return
+	}
+	tlsConn := tls.Server(clientConn, &tls.Config{
+		Certificates: []tls.Certificate{leafCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	mitmHandler := http.HandlerFunc(func(mw http.ResponseWriter, mr *http.Request) {
+		cloned := mr.Clone(mr.Context())
+		cloned.RequestURI = ""
+		cloned.URL.Scheme = "https"
+		cloned.URL.Host = net.JoinHostPort(host, strconv.Itoa(portNum))
+		if cloned.Host == "" {
+			cloned.Host = host
+		}
+		b.applyEgressHeaderReplacements(mr.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+		resp, rErr := baseTransport.RoundTrip(cloned)
+		if rErr != nil {
+			http.Error(mw, rErr.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		copyHTTPResponse(mw, resp)
+	})
+	_ = (&http.Server{Handler: mitmHandler, ReadHeaderTimeout: 10 * time.Second}).Serve(singleConnListener(tlsConn))
+}
+
+func (b *ateapiBridge) applyEgressHeaderReplacements(ctx context.Context, atespace, actorName, actorUID string, rule *ateapipb.EgressRule, hdr http.Header) {
+	if rule == nil || hdr == nil {
+		return
+	}
+	effects := egressRuleEffects(rule)
+	if effects == nil {
+		return
+	}
+	for _, rep := range effects.GetReplaceHeaders() {
+		name := rep.GetHeader()
+		if name == "" || hdr.Get(name) == "" {
+			// Substrate replaces only an existing placeholder header; never injects absent headers.
+			continue
+		}
+		var secretVal string
+		if aj := rep.GetActorJwt(); aj != nil {
+			expSec := int64(300)
+			if aj.GetExpirationSeconds() > 0 {
+				expSec = aj.GetExpirationSeconds()
+			}
+			if tok, _, err := b.sup.MintActorJWT(atespace, actorName, actorUID, aj.GetAudiences(), expSec); err == nil {
+				secretVal = tok
+			}
+		} else if uri := rep.GetCredentialUri(); uri != "" {
+			if val, err := b.sup.ResolveCredentialURI(ctx, uri); err == nil {
+				secretVal = val
+			}
+		}
+		if secretVal != "" {
+			hdr.Set(name, rep.GetPrefix()+secretVal)
+		}
+	}
+}
+
+func matchEgressRule(pol *ateapipb.EgressPolicy, scheme, host string, port int) (*ateapipb.EgressRule, bool) {
+	if pol == nil {
+		return nil, false
+	}
+	var best *ateapipb.EgressRule
+	bestScore := -1
+	for _, r := range pol.GetRules() {
+		var rScheme string
+		var hostnames []string
+		var ports []int32
+		if h := r.GetHttps(); h != nil {
+			rScheme, hostnames, ports = "https", h.GetHostnames(), h.GetPorts().GetNumbers()
+		} else if h := r.GetHttp(); h != nil {
+			rScheme, hostnames, ports = "http", h.GetHostnames(), h.GetPorts().GetNumbers()
+		} else {
+			continue
+		}
+		if scheme != "" && rScheme != scheme {
+			continue
+		}
+		hostMatched, exactHost := matchRuleHostnames(hostnames, host, len(ports) > 0)
+		if !hostMatched {
+			continue
+		}
+		portMatched, exactPort := matchRulePorts(ports, port)
+		if !portMatched {
+			continue
+		}
+		score := 0
+		if exactHost {
+			score += 2
+		}
+		if exactPort {
+			score += 1
+		}
+		if score > bestScore {
+			bestScore = score
+			best = r
+		}
+	}
+	return best, best != nil
+}
+
+func matchRuleHostnames(patterns []string, host string, allowLoopbackAlias bool) (matched, exact bool) {
+	isLoopbackIP := host == "127.0.0.1" || host == "::1" || host == "[::1]"
+	for _, p := range patterns {
+		lp := strings.ToLower(strings.TrimSpace(p))
+		if lp == host {
+			return true, true
+		}
+		if allowLoopbackAlias && lp == "localhost" && isLoopbackIP {
+			return true, true
+		}
+		if strings.HasPrefix(lp, "*.") && strings.HasSuffix(host, lp[1:]) && len(host) > len(lp)-1 {
+			matched = true
+		}
+	}
+	return matched, false
+}
+
+func matchRulePorts(nums []int32, port int) (matched, exact bool) {
+	if len(nums) == 0 {
+		return true, false
+	}
+	for _, n := range nums {
+		if int(n) == port {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// --- atenet-router gRPC proxy ---
+
+func (b *ateapiBridge) serveRouter() grpc.StreamHandler {
+	return func(_ any, serverStream grpc.ServerStream) error {
+		fullMethod, ok := grpc.MethodFromServerStream(serverStream)
+		if !ok {
+			return status.Error(codes.Internal, "missing gRPC method name")
+		}
+		inMD, _ := metadata.FromIncomingContext(serverStream.Context())
+		targets := inMD.Get("ate-target-actor")
+		if len(targets) == 0 || targets[0] == "" {
+			return status.Error(codes.InvalidArgument, "missing ate-target-actor metadata")
+		}
+		atespace, actorName, hasSlash := strings.Cut(targets[0], "/")
+		if !hasSlash || atespace == "" || actorName == "" {
+			return status.Errorf(codes.InvalidArgument, "invalid ate-target-actor %q", targets[0])
+		}
+
+		res, err := b.ResumeActor(serverStream.Context(), &ateapipb.ResumeActorRequest{
+			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		})
+		if err != nil {
+			return err
+		}
+		_ = res
+
+		b.mu.Lock()
+		rec := b.actors[keyNSName(atespace, actorName)]
+		var grpcPort int
+		if rec != nil && rec.Proc != nil {
+			grpcPort = rec.Proc.grpcPort
+		}
+		b.mu.Unlock()
+		if grpcPort <= 0 {
+			return status.Errorf(codes.Unavailable, "actor %s/%s has no active gRPC port", atespace, actorName)
+		}
+
+		cc, err := grpc.NewClient(
+			fmt.Sprintf("127.0.0.1:%d", grpcPort),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDefaultCallOptions(grpc.ForceCodec(rawBytesCodec{})),
+		)
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "dialing actor %s/%s: %v", atespace, actorName, err)
+		}
+		defer cc.Close()
+
+		outMD := metadata.MD{}
+		for k, vs := range inMD {
+			switch strings.ToLower(k) {
+			case "ate-target-actor", ":authority", "content-type":
+			default:
+				outMD[k] = append([]string(nil), vs...)
+			}
+		}
+		outCtx, cancel := context.WithCancel(metadata.NewOutgoingContext(serverStream.Context(), outMD))
+		defer cancel()
+
+		clientStream, err := cc.NewStream(outCtx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, fullMethod, grpc.CallContentSubtype("raw"))
+		if err != nil {
+			return err
+		}
+
+		s2cErr := make(chan error, 1)
+		c2sErr := make(chan error, 1)
+		go func() {
+			var payload []byte
+			for {
+				if err := serverStream.RecvMsg(&payload); err != nil {
+					if err == io.EOF {
+						_ = clientStream.CloseSend()
+						c2sErr <- nil
+						return
+					}
+					c2sErr <- err
+					return
+				}
+				if err := clientStream.SendMsg(payload); err != nil {
+					c2sErr <- err
+					return
+				}
+			}
+		}()
+		go func() {
+			hdrSent := false
+			var payload []byte
+			for {
+				if err := clientStream.RecvMsg(&payload); err != nil {
+					if !hdrSent {
+						if md, mErr := clientStream.Header(); mErr == nil && len(md) > 0 {
+							_ = serverStream.SendHeader(md)
+						}
+					}
+					if err == io.EOF {
+						if tr := clientStream.Trailer(); len(tr) > 0 {
+							serverStream.SetTrailer(tr)
+						}
+						s2cErr <- nil
+						return
+					}
+					if tr := clientStream.Trailer(); len(tr) > 0 {
+						serverStream.SetTrailer(tr)
+					}
+					s2cErr <- err
+					return
+				}
+				if !hdrSent {
+					if md, mErr := clientStream.Header(); mErr == nil && len(md) > 0 {
+						_ = serverStream.SendHeader(md)
+					}
+					hdrSent = true
+				}
+				if err := serverStream.SendMsg(payload); err != nil {
+					s2cErr <- err
+					return
+				}
+			}
+		}()
+
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-s2cErr:
+				if err != nil {
+					return err
+				}
+				cancel()
+			case err := <-c2sErr:
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+}
+
+// ResolveCredentialURI reads a Kubernetes Secret referenced by `ate-secret://k8s.io/default/<ns>/<secret>/<key>`.
+func (s *KagentSupervisor) ResolveCredentialURI(ctx context.Context, uri string) (string, error) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "ate-secret" || u.Host != "k8s.io" {
+		return "", fmt.Errorf("unsupported credential URI %q", uri)
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(parts) != 4 || parts[0] != "default" {
+		return "", fmt.Errorf("invalid k8s credential URI %q", uri)
+	}
+	sec, err := s.clientset.CoreV1().Secrets(parts[1]).Get(ctx, parts[2], metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if b, ok := sec.Data[parts[3]]; ok {
+		return string(b), nil
+	}
+	if v, ok := sec.StringData[parts[3]]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("key %q missing in secret %s/%s", parts[3], parts[1], parts[2])
+}
+
+func egressRuleEffects(rule *ateapipb.EgressRule) *ateapipb.HttpRuleEffects {
+	if rule == nil {
+		return nil
+	}
+	if h := rule.GetHttps(); h != nil {
+		return h.GetEffects()
+	}
+	if h := rule.GetHttp(); h != nil {
+		return h.GetEffects()
+	}
+	return nil
+}
+
+func (s *KagentSupervisor) StartAteServers(ctx context.Context, usedPorts map[int]bool) (ateAddr string, routerURL string, err error) {
+	atePort, err := FindAvailablePort(s.preferredPorts.AteAPI, usedPorts, os.Stderr)
+	if err != nil {
+		return "", "", err
+	}
+	usedPorts[atePort] = true
+	s.allocatedPorts.AteAPI = atePort
+	routerPort, err := FindAvailablePort(s.preferredPorts.Router, usedPorts, os.Stderr)
+	if err != nil {
+		return "", "", err
+	}
+	usedPorts[routerPort] = true
+	s.allocatedPorts.Router = routerPort
+
+	serverCert, err := tls.X509KeyPair(s.pki.ServerCertPEM, s.pki.ServerKeyPEM)
+	if err != nil {
+		return "", "", err
+	}
+	tlsCreds := credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+
+	ateLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", atePort))
+	if err != nil {
+		return "", "", err
+	}
+	ateSrv := grpc.NewServer(grpc.Creds(tlsCreds))
+	ateapipb.RegisterControlServer(ateSrv, s.bridge)
+	go func() { _ = ateSrv.Serve(ateLn) }()
+
+	routerLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", routerPort))
+	if err != nil {
+		ateSrv.Stop()
+		return "", "", err
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(s.pki.CACertPEM)
+	routerTLSConfig := &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	routerSrv := grpc.NewServer(
+		grpc.ForceServerCodec(rawBytesCodec{}),
+		grpc.UnknownServiceHandler(s.bridge.serveRouter()),
+	)
+	routerHTTPSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor == 2 && strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") {
+				routerSrv.ServeHTTP(w, r)
+				return
+			}
+			s.bridge.serveRouterHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() { _ = routerHTTPSrv.Serve(tls.NewListener(routerLn, routerTLSConfig)) }()
+
+	s.grpcServers = append(s.grpcServers, ateSrv, routerSrv)
+	s.httpServers = append(s.httpServers, routerHTTPSrv)
+	_ = ctx
+	return ateLn.Addr().String(), "https://" + routerLn.Addr().String(), nil
+}
+
+func (b *ateapiBridge) serveRouterHTTP(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.Header.Get("ate-target-actor"))
+	if target == "" {
+		http.Error(w, "missing ate-target-actor header", http.StatusBadRequest)
+		return
+	}
+	atespace, actorName, hasSlash := strings.Cut(target, "/")
+	if !hasSlash || atespace == "" || actorName == "" {
+		http.Error(w, fmt.Sprintf("invalid ate-target-actor %q", target), http.StatusBadRequest)
+		return
+	}
+
+	// Enforce ingress allowlist before ResumeActor so unauthorized callers never wake a suspended Actor.
+	if statusCode, authErr := b.authorizeRouterCaller(r); authErr != nil {
+		http.Error(w, authErr.Error(), statusCode)
+		return
+	}
+
+	if _, err := b.ResumeActor(r.Context(), &ateapipb.ResumeActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+	}); err != nil {
+		st := status.Convert(err)
+		switch st.Code() {
+		case codes.NotFound:
+			http.Error(w, st.Message(), http.StatusNotFound)
+		case codes.InvalidArgument:
+			http.Error(w, st.Message(), http.StatusBadRequest)
+		default:
+			http.Error(w, st.Message(), http.StatusBadGateway)
+		}
+		return
+	}
+
+	b.mu.Lock()
+	rec := b.actors[keyNSName(atespace, actorName)]
+	var targetPort int
+	if rec != nil && rec.Proc != nil {
+		switch strings.TrimSpace(r.Header.Get("x-ate-target-port")) {
+		case "8080":
+			targetPort = rec.Proc.httpPort
+		case "8081":
+			targetPort = rec.Proc.readyzPort
+		default:
+			targetPort = rec.Proc.grpcPort
+		}
+	}
+	b.mu.Unlock()
+	if targetPort <= 0 {
+		http.Error(w, fmt.Sprintf("actor %s/%s has no active port", atespace, actorName), http.StatusServiceUnavailable)
+		return
+	}
+
+	if isWebSocketUpgradeRequest(r) {
+		b.proxyRouterWebSocket(w, r, targetPort)
+		return
+	}
+
+	targetURL := &url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("127.0.0.1:%d", targetPort),
+	}
+	proxy := &httputil.ReverseProxy{
+		Director: func(outReq *http.Request) {
+			outReq.URL.Scheme = targetURL.Scheme
+			outReq.URL.Host = targetURL.Host
+			outReq.Header.Del("ate-target-actor")
+			outReq.Header.Del("x-ate-target-port")
+		},
+		FlushInterval: -1,
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, pErr error) {
+			http.Error(rw, fmt.Sprintf("actor upstream error: %v", pErr), http.StatusBadGateway)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+func (b *ateapiBridge) authorizeRouterCaller(r *http.Request) (int, error) {
+	allowed := b.sup.cfg.Kagent.IngressAllowedSPIFFEIDs
+	if len(allowed) == 0 {
+		ns := b.sup.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		allowed = []string{fmt.Sprintf("spiffe://cluster.local/ns/%s/sa/kagent-caller", ns)}
+	}
+	isAllowed := func(spiffeID string) bool {
+		for _, a := range allowed {
+			if strings.TrimSpace(a) == spiffeID {
+				return true
+			}
+		}
+		return false
+	}
+
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 {
+		for _, u := range r.TLS.PeerCertificates[0].URIs {
+			if u != nil && u.Scheme == "spiffe" && isAllowed(u.String()) {
+				return 0, nil
+			}
+		}
+		return http.StatusForbidden, fmt.Errorf("caller certificate SPIFFE ID is not in ingress allowlist")
+	}
+
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authz) < 7 || !strings.EqualFold(authz[:7], "bearer ") {
+		return http.StatusUnauthorized, fmt.Errorf("missing caller credentials")
+	}
+	token := strings.TrimSpace(authz[7:])
+	if token == "" {
+		return http.StatusUnauthorized, fmt.Errorf("empty bearer token")
+	}
+
+	if b.sup.CallerTokenFile != "" {
+		if raw, err := os.ReadFile(b.sup.CallerTokenFile); err == nil {
+			callerTok := strings.TrimSpace(string(raw))
+			if callerTok != "" && subtle.ConstantTimeCompare([]byte(token), []byte(callerTok)) == 1 {
+				ns := b.sup.Namespace
+				if ns == "" {
+					ns = "default"
+				}
+				spiffeID := fmt.Sprintf("spiffe://cluster.local/ns/%s/sa/kagent-caller", ns)
+				if isAllowed(spiffeID) {
+					return 0, nil
+				}
+				return http.StatusForbidden, fmt.Errorf("caller %s is not in ingress allowlist", spiffeID)
+			}
+		}
+	}
+
+	if b.sup.clientset != nil {
+		tr, err := b.sup.clientset.AuthenticationV1().TokenReviews().Create(r.Context(), &authenticationv1.TokenReview{
+			Spec: authenticationv1.TokenReviewSpec{Token: token},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			return http.StatusUnauthorized, fmt.Errorf("token review failed: %v", err)
+		}
+		if !tr.Status.Authenticated {
+			return http.StatusUnauthorized, fmt.Errorf("invalid bearer token")
+		}
+		if strings.HasPrefix(tr.Status.User.Username, "system:serviceaccount:") {
+			rest := strings.TrimPrefix(tr.Status.User.Username, "system:serviceaccount:")
+			saNS, saName, ok := strings.Cut(rest, ":")
+			if ok && saNS != "" && saName != "" {
+				spiffeID := fmt.Sprintf("spiffe://cluster.local/ns/%s/sa/%s", saNS, saName)
+				if isAllowed(spiffeID) {
+					return 0, nil
+				}
+				return http.StatusForbidden, fmt.Errorf("caller %s is not in ingress allowlist", spiffeID)
+			}
+		}
+		return http.StatusForbidden, fmt.Errorf("caller %q is not in ingress allowlist", tr.Status.User.Username)
+	}
+
+	return http.StatusUnauthorized, fmt.Errorf("invalid caller credentials")
+}
+
+func isWebSocketUpgradeRequest(r *http.Request) bool {
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *ateapiBridge) proxyRouterWebSocket(w http.ResponseWriter, r *http.Request, targetPort int) {
+	backendConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", targetPort), 5*time.Second)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("dialing actor websocket port %d: %v", targetPort, err), http.StatusBadGateway)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		_ = backendConn.Close()
+		http.Error(w, "websocket hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufrw, err := hj.Hijack()
+	if err != nil {
+		_ = backendConn.Close()
+		http.Error(w, fmt.Sprintf("hijacking connection: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer clientConn.Close()
+	defer backendConn.Close()
+
+	// Clear any inherited deadlines so long-lived WebSocket sessions remain open while both ends do.
+	_ = clientConn.SetDeadline(time.Time{})
+	_ = backendConn.SetDeadline(time.Time{})
+
+	outReq := r.Clone(context.Background())
+	outReq.Header.Del("ate-target-actor")
+	outReq.Header.Del("x-ate-target-port")
+	outReq.RequestURI = ""
+	if err := outReq.Write(backendConn); err != nil {
+		return
+	}
+	if bufrw != nil && bufrw.Reader.Buffered() > 0 {
+		if _, err := io.CopyN(backendConn, bufrw.Reader, int64(bufrw.Reader.Buffered())); err != nil {
+			return
+		}
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, cpErr := io.Copy(backendConn, clientConn)
+		if tc, ok := backendConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		errCh <- cpErr
+	}()
+	go func() {
+		_, cpErr := io.Copy(clientConn, backendConn)
+		errCh <- cpErr
+	}()
+	<-errCh
+}
+
+// Helper conversions & utilities
+
+func compiledTemplatePolicyToActorPolicy(atespace string, tpl *ateapipb.EgressPolicyTemplate) *ateapipb.EgressPolicy {
+	if tpl == nil {
+		return nil
+	}
+	return &ateapipb.EgressPolicy{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: "default"},
+		Rules:    cloneEgressRules(tpl.GetRules()),
+	}
+}
+
+func cloneActorTemplate(t *ateapipb.ActorTemplate) *ateapipb.ActorTemplate {
+	if t == nil {
+		return nil
+	}
+	raw, _ := protojson.Marshal(t)
+	var out ateapipb.ActorTemplate
+	_ = protojson.Unmarshal(raw, &out)
+	return &out
+}
+
+func cloneActor(a *ateapipb.Actor) *ateapipb.Actor {
+	if a == nil {
+		return nil
+	}
+	raw, _ := protojson.Marshal(a)
+	var out ateapipb.Actor
+	_ = protojson.Unmarshal(raw, &out)
+	return &out
+}
+
+func cloneActorRecordMeta(r *ateActorRecord) *ateActorRecord {
+	return &ateActorRecord{
+		Proto:        cloneActor(r.Proto),
+		EgressPolicy: cloneEgressPolicy(r.EgressPolicy),
+		RootfsDir:    r.RootfsDir,
+	}
+}
+
+func cloneEgressPolicy(p *ateapipb.EgressPolicy) *ateapipb.EgressPolicy {
+	if p == nil {
+		return nil
+	}
+	raw, _ := protojson.Marshal(p)
+	var out ateapipb.EgressPolicy
+	_ = protojson.Unmarshal(raw, &out)
+	return &out
+}
+
+func cloneEgressRules(rules []*ateapipb.EgressRule) []*ateapipb.EgressRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	p := &ateapipb.EgressPolicy{Rules: rules}
+	return cloneEgressPolicy(p).GetRules()
+}
+
+func shortDigest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func defaultPortForScheme(scheme string) int {
+	if scheme == "https" {
+		return 443
+	}
+	return 80
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	for _, k := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailers", "Transfer-Encoding", "Upgrade"} {
+		h.Del(k)
+	}
+}
+
+func copyHTTPResponse(w http.ResponseWriter, resp *http.Response) {
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	for k, vs := range resp.Trailer {
+		w.Header().Add("Trailer", k)
+		_ = vs
+	}
+	w.WriteHeader(resp.StatusCode)
+	fl, canFlush := w.(http.Flusher)
+	if canFlush {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				fl.Flush()
+			}
+			if err != nil {
+				break
+			}
+		}
+	} else {
+		_, _ = io.Copy(w, resp.Body)
+	}
+	for k, vs := range resp.Trailer {
+		for _, v := range vs {
+			w.Header().Add(http.TrailerPrefix+k, v)
+		}
+	}
+}
+
+type oneConnListener struct {
+	net.Conn
+	ch chan net.Conn
+}
+
+func singleConnListener(c net.Conn) net.Listener {
+	ch := make(chan net.Conn, 1)
+	ch <- c
+	close(ch)
+	return &oneConnListener{Conn: c, ch: ch}
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+func (l *oneConnListener) Close() error   { return nil }
+func (l *oneConnListener) Addr() net.Addr { return l.Conn.LocalAddr() }
+
+func tailLines(s string, maxLines int) string {
+	var lines []string
+	sc := bufio.NewScanner(strings.NewReader(s))
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if len(lines) <= maxLines {
+		return strings.Join(lines, "\n")
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+func resolveActorCommandPath(bin, unsipRoot string) string {
+	if bin == "" {
+		return bin
+	}
+	cand := bin
+	if !strings.Contains(cand, "/") {
+		if resolved, err := exec.LookPath(cand); err == nil {
+			cand = resolved
+		}
+	}
+	if unsipRoot == "" || !strings.HasPrefix(cand, "/") {
+		return cand
+	}
+	const cltMarker = "/CommandLineTools/usr/"
+	if idx := strings.Index(cand, cltMarker); idx >= 0 {
+		sub := cand[idx+len(cltMarker):]
+		if sub == "bin/git" || strings.HasPrefix(sub, "libexec/git-core/") {
+			mapped := filepath.Join(unsipRoot, "usr", filepath.FromSlash(sub))
+			if st, err := os.Stat(mapped); err == nil && !st.IsDir() {
+				return mapped
+			}
+		}
+	}
+	mapped := filepath.Join(unsipRoot, filepath.FromSlash(strings.TrimPrefix(cand, "/")))
+	if st, err := os.Stat(mapped); err == nil && !st.IsDir() {
+		return mapped
+	}
+	return cand
+}
+
+func resolveActorCommandInvocation(cmdSlice []string, unsipRoot string) []string {
+	if len(cmdSlice) == 0 {
+		return cmdSlice
+	}
+	bin := resolveActorCommandPath(cmdSlice[0], unsipRoot)
+	if unsipRoot == "" {
+		out := append([]string(nil), cmdSlice...)
+		out[0] = bin
+		return out
+	}
+	if f, err := os.Open(bin); err == nil {
+		var hdr [256]byte
+		n, _ := f.Read(hdr[:])
+		_ = f.Close()
+		if n >= 3 && hdr[0] == '#' && hdr[1] == '!' {
+			line := string(hdr[2:n])
+			if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+				line = line[:idx]
+			}
+			line = strings.TrimSpace(line)
+			if line != "" {
+				var interp, optArg string
+				if sp := strings.IndexAny(line, " \t"); sp >= 0 {
+					interp = line[:sp]
+					optArg = strings.TrimSpace(line[sp:])
+				} else {
+					interp = line
+				}
+				ri := resolveActorCommandPath(interp, unsipRoot)
+				out := []string{ri}
+				if optArg != "" {
+					out = append(out, optArg)
+				}
+				out = append(out, bin)
+				out = append(out, cmdSlice[1:]...)
+				return out
+			}
+		}
+	}
+	out := append([]string(nil), cmdSlice...)
+	out[0] = bin
+	return out
+}
+
+func (b *ateapiBridge) ensureActorLogSink(atespace, actorName string) *podLogSink {
+	k := keyNSName(atespace, actorName)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s := b.actorLogs[k]; s != nil {
+		return s
+	}
+	logPath := ActorLogFilePath(b.sup.stateDir, atespace, actorName)
+	s := newPodLogSink(logPath)
+	b.actorLogs[k] = s
+	return s
+}
+
+func (b *ateapiBridge) actorLogFile(atespace, actorName string) string {
+	k := keyNSName(atespace, actorName)
+	b.mu.Lock()
+	s := b.actorLogs[k]
+	b.mu.Unlock()
+	if s != nil && s.Path() != "" {
+		return s.Path()
+	}
+	cand := ActorLogFilePath(b.sup.stateDir, atespace, actorName)
+	if cand != "" {
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (b *ateapiBridge) actorLogsString(atespace, actorName string) string {
+	k := keyNSName(atespace, actorName)
+	b.mu.Lock()
+	s := b.actorLogs[k]
+	b.mu.Unlock()
+	if s != nil {
+		if str := s.String(); str != "" {
+			return str
+		}
+	}
+	if p := ActorLogFilePath(b.sup.stateDir, atespace, actorName); p != "" {
+		if raw, err := os.ReadFile(p); err == nil {
+			return string(raw)
+		}
+	}
+	return ""
+}
+
+// ActorSummary describes an Actor tracked by kagent emulator runtime or present in persistent logs.
+type ActorSummary struct {
+	Atespace string `json:"atespace"`
+	Name     string `json:"name"`
+	Template string `json:"template,omitempty"`
+	State    string `json:"state"`
+	PID      int    `json:"pid,omitempty"`
+	LogFile  string `json:"logFile,omitempty"`
+}
+
+func (s *KagentSupervisor) ActorLogFile(atespace, name string) string {
+	if s == nil || s.bridge == nil {
+		return ""
+	}
+	return s.bridge.actorLogFile(atespace, name)
+}
+
+func (s *KagentSupervisor) ActorLogs(atespace, name string) string {
+	if s == nil || s.bridge == nil {
+		return ""
+	}
+	return s.bridge.actorLogsString(atespace, name)
+}
+
+func (s *KagentSupervisor) TailActorLogs(atespace, name string, tailLines int) string {
+	if s == nil || s.bridge == nil {
+		return ""
+	}
+	logPath := s.bridge.actorLogFile(atespace, name)
+	s.bridge.mu.Lock()
+	var fallback string
+	if sink := s.bridge.actorLogs[keyNSName(atespace, name)]; sink != nil {
+		fallback = sink.String()
+	}
+	s.bridge.mu.Unlock()
+	return readTailLogs(logPath, fallback, tailLines)
+}
+
+func (s *KagentSupervisor) ListActorSummaries() []ActorSummary {
+	if s == nil || s.bridge == nil {
+		return nil
+	}
+	b := s.bridge
+	b.mu.Lock()
+	byKey := map[string]ActorSummary{}
+	for k, rec := range b.actors {
+		ns := rec.Proto.GetMetadata().GetAtespace()
+		name := rec.Proto.GetMetadata().GetName()
+		state := rec.Proto.GetStatus().GetState().String()
+		pid := 0
+		if rec.Proc != nil && rec.Proc.cmd != nil && rec.Proc.cmd.Process != nil && rec.Proc.running() {
+			pid = rec.Proc.cmd.Process.Pid
+		}
+		logFile := ActorLogFilePath(s.stateDir, ns, name)
+		if sink := b.actorLogs[k]; sink != nil && sink.Path() != "" {
+			logFile = sink.Path()
+		}
+		byKey[k] = ActorSummary{
+			Atespace: ns,
+			Name:     name,
+			Template: rec.Proto.GetActorTemplate().GetName(),
+			State:    state,
+			PID:      pid,
+			LogFile:  logFile,
+		}
+	}
+	for k, sink := range b.actorLogs {
+		if _, exists := byKey[k]; exists {
+			continue
+		}
+		ns, name, ok := strings.Cut(k, "/")
+		if !ok {
+			continue
+		}
+		byKey[k] = ActorSummary{
+			Atespace: ns,
+			Name:     name,
+			State:    "EXITED",
+			LogFile:  sink.Path(),
+		}
+	}
+	b.mu.Unlock()
+
+	if s.stateDir != "" {
+		actorsLogRoot := filepath.Join(s.stateDir, "logs", "actors")
+		if nsDirs, err := os.ReadDir(actorsLogRoot); err == nil {
+			for _, nsDir := range nsDirs {
+				if !nsDir.IsDir() {
+					continue
+				}
+				ns := nsDir.Name()
+				if files, fErr := os.ReadDir(filepath.Join(actorsLogRoot, ns)); fErr == nil {
+					for _, f := range files {
+						if f.IsDir() || !strings.HasSuffix(f.Name(), ".log") {
+							continue
+						}
+						name := strings.TrimSuffix(f.Name(), ".log")
+						k := keyNSName(ns, name)
+						if _, exists := byKey[k]; exists {
+							continue
+						}
+						byKey[k] = ActorSummary{
+							Atespace: ns,
+							Name:     name,
+							State:    "EXITED",
+							LogFile:  filepath.Join(actorsLogRoot, ns, f.Name()),
+						}
+					}
+				}
+			}
+		}
+	}
+
+	out := make([]ActorSummary, 0, len(byKey))
+	for _, v := range byKey {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Atespace != out[j].Atespace {
+			return out[i].Atespace < out[j].Atespace
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// Keep kubernetes client unused warning suppressed cleanly when build tags differ.
+var _ kubernetes.Interface
+
+func validateActorBucketPrefix(ctx context.Context, k8sClient client.Client, ns string, tplProto *ateapipb.ActorTemplate) error {
+	if k8sClient == nil || ns == "" || tplProto == nil {
+		return nil
+	}
+	actorTemplateName := tplProto.GetMetadata().GetName()
+	agentHint := extractAgentNameFromActorTemplate(tplProto)
+
+	agents := &unstructured.UnstructuredList{}
+	agents.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentList"})
+	if err := k8sClient.List(ctx, agents, client.InNamespace(ns)); err != nil {
+		return fmt.Errorf("listing agents for bucket prefix check: %w", err)
+	}
+	for i := range agents.Items {
+		ag := &agents.Items[i]
+		appID := extractAppIDLabel(ag.GetLabels())
+		if appID == "" {
+			continue
+		}
+		if agentHint != "" && ag.GetName() != agentHint {
+			continue
+		}
+		tplName, _, _ := unstructured.NestedString(ag.Object, "spec", "template", "ref", "name")
+		if tplName == "" {
+			continue
+		}
+		if agentHint == "" && actorTemplateName != tplName &&
+			!strings.HasPrefix(actorTemplateName, tplName+"-") &&
+			!strings.HasPrefix(actorTemplateName, ag.GetName()+"-") &&
+			isAgentReadyConditionTrue(ag) {
+			continue
+		}
+
+		tpl := &unstructured.Unstructured{}
+		tpl.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentTemplate"})
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: tplName}, tpl); err != nil {
+			continue
+		}
+		for _, field := range []string{"plugins", "skills"} {
+			items, found, _ := unstructured.NestedSlice(tpl.Object, "spec", field)
+			if !found {
+				continue
+			}
+			for _, raw := range items {
+				m, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				key, found, _ := unstructured.NestedString(m, "source", "bucket", "s3", "key")
+				if !found || key == "" {
+					continue
+				}
+				if !strings.HasPrefix(key, appID+"/") {
+					return fmt.Errorf("bucket source key %q is outside project prefix %q", key, appID+"/")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isAgentReadyConditionTrue(ag *unstructured.Unstructured) bool {
+	conds, found, _ := unstructured.NestedSlice(ag.Object, "status", "conditions")
+	if !found {
+		return false
+	}
+	for _, raw := range conds {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["type"] == "Ready" && m["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAgentNameFromActorTemplate(tpl *ateapipb.ActorTemplate) string {
+	for _, c := range tpl.GetContainers() {
+		for _, ev := range c.GetEnv() {
+			switch ev.GetName() {
+			case "KAGENT_AGENT_NAME", "OTEL_SERVICE_NAME":
+				if v := strings.TrimSpace(ev.GetValue()); v != "" {
+					return v
+				}
+			case "OTEL_RESOURCE_ATTRIBUTES":
+				for _, part := range strings.Split(ev.GetValue(), ",") {
+					if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok && k == "service.name" && strings.TrimSpace(v) != "" {
+						return strings.TrimSpace(v)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractAppIDLabel(lbls map[string]string) string {
+	if v := strings.TrimSpace(lbls["app-id"]); v != "" {
+		return v
+	}
+	for k, v := range lbls {
+		if strings.HasSuffix(k, "/app-id") && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

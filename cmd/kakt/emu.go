@@ -32,6 +32,7 @@ func newEmuCmd() *cobra.Command {
 	cmd.AddCommand(
 		newEmuRunCmd(),
 		newEmuUpCmd(),
+		newEmuRestartCmd(),
 		newEmuEnsureCmd(),
 		newEmuDownCmd(),
 		newEmuStatusCmd(),
@@ -138,6 +139,63 @@ func newEmuUpCmd() *cobra.Command {
 	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
 	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&fresh, "fresh", false, "Discard retained instance state on cold start instead of resuming")
+	c.Flags().BoolVar(&strictFresh, "strict-fresh", false, "Fail if any release-mode app has source files newer than its built artifact")
+	return c
+}
+
+func newEmuRestartCmd() *cobra.Command {
+	var cfgPath, name, mode string
+	var portSpecs []string
+	var useWorktree, strictFresh bool
+	c := &cobra.Command{
+		Use:   "restart",
+		Short: "Stop a running kakt emu process (retaining state) and start it again",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, err := emulator.LoadDescriptor(resolvedName)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if !cmd.Flags().Changed("name") && !useWorktree && resolvedName == "default" {
+						if others, lErr := emulator.ListDescriptors(); lErr == nil {
+							if dErr := formatAmbiguousDownError(cmd.Context(), resolvedName, others); dErr != nil {
+								return dErr
+							}
+						}
+					}
+				} else {
+					return err
+				}
+			} else {
+				if cfgPath == "" {
+					cfgPath = desc.ConfigFile
+				}
+				if mode == "" {
+					mode = desc.Mode
+				}
+				if sErr := emulator.StopProcess(desc); sErr != nil {
+					return sErr
+				}
+			}
+			newDesc, _, err := ensureDaemon(cmd.Context(), resolvedName, cfgPath, mode, portSpecs, false)
+			if err != nil {
+				return err
+			}
+			if sErr := warnOrFailStaleApps(os.Stderr, newDesc, strictFresh); sErr != nil {
+				return sErr
+			}
+			out, _ := json.MarshalIndent(map[string]any{
+				"restarted": true,
+				"instance":  newDesc,
+			}, "", "  ")
+			fmt.Println(string(out))
+			return nil
+		},
+	}
+	c.Flags().StringVar(&cfgPath, "config", "", "Path to kamarkat-emu.yaml (defaults to running instance's config)")
+	c.Flags().StringVar(&mode, "mode", "", "App artifact mode (release | source; defaults to running instance's mode)")
+	c.Flags().StringVar(&name, "name", "default", "Instance name (auto-scoped in linked git worktrees unless set)")
+	c.Flags().StringArrayVar(&portSpecs, "port", nil, "Reserve an available port exported as NAME (format NAME=PORT, repeatable)")
+	c.Flags().BoolVar(&useWorktree, "worktree", false, "Scope instance name deterministically to the current directory/git worktree")
 	c.Flags().BoolVar(&strictFresh, "strict-fresh", false, "Fail if any release-mode app has source files newer than its built artifact")
 	return c
 }
@@ -424,7 +482,7 @@ func newEmuFetchCmd() *cobra.Command {
 	var skipSystemJDK bool
 	c := &cobra.Command{
 		Use:   "fetch <capability>",
-		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres | observability | analytics)",
+		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres | observability | analytics | s3 | kagent)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			capName := strings.ToLower(strings.TrimSpace(args[0]))
@@ -481,8 +539,30 @@ func newEmuFetchCmd() *cobra.Command {
 				}, "", "  ")
 				fmt.Println(string(b))
 				return nil
+			case "s3":
+				bin, err := emulator.FetchS3Artifacts(cmd.Context(), cfg.S3)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(map[string]any{
+					"capability": "s3",
+					"versitygw":  bin,
+				}, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			case "kagent":
+				if offlineDir != "" {
+					cfg.Kagent.OfflineCacheDir = offlineDir
+				}
+				res, err := emulator.FetchKagentArtifacts(cmd.Context(), cfg.Kagent, cfg.S3)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(res, "", "  ")
+				fmt.Println(string(b))
+				return nil
 			default:
-				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics)", args[0])
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics, s3, kagent)", args[0])
 			}
 		},
 	}

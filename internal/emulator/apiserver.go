@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
+	platformv1alpha1 "github.com/kamarkat/kamarkat/internal/platform/api/v1alpha1"
 	ejoembedded "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/pkg/embedded"
 )
 
@@ -57,6 +58,7 @@ func NewScheme() *runtime.Scheme {
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(apiextensionsv1.AddToScheme(s))
 	utilruntime.Must(ejoembedded.AddToScheme(s))
+	utilruntime.Must(platformv1alpha1.AddToScheme(s))
 	return s
 }
 
@@ -70,6 +72,17 @@ func buildCRDs() ([]*apiextensionsv1.CustomResourceDefinition, error) {
 		var c apiextensionsv1.CustomResourceDefinition
 		if err := yaml.Unmarshal(data, &c); err != nil {
 			return nil, fmt.Errorf("parsing CRD %s: %w", name, err)
+		}
+		out = append(out, &c)
+	}
+	platformMap, err := platformv1alpha1.CRDManifests()
+	if err != nil {
+		return nil, fmt.Errorf("loading platform CRDs: %w", err)
+	}
+	for name, data := range platformMap {
+		var c apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(data, &c); err != nil {
+			return nil, fmt.Errorf("parsing platform CRD %s: %w", name, err)
 		}
 		out = append(out, &c)
 	}
@@ -122,10 +135,18 @@ func previewValidatingWebhook() *admissionv1.ValidatingWebhookConfiguration {
 // StartEnvtest boots an isolated kube-apiserver + etcd instance on 127.0.0.1:0,
 // installs Kamarkat CRDs and PreviewAccess validating webhook, and writes a kubeconfig.
 func StartEnvtest(assetsDir, kubeconfigPath string) (*envtest.Environment, *rest.Config, error) {
+	return StartEnvtestWithExtraCRDs(assetsDir, kubeconfigPath, "", nil)
+}
+
+// StartEnvtestWithExtraCRDs behaves like StartEnvtest while also registering additional
+// verified upstream CRDs (such as kagent + substrate CRDs when capabilities.kagent is enabled).
+// When etcdDataDir is non-empty, etcd stores its state there so Kubernetes resources survive restarts.
+func StartEnvtestWithExtraCRDs(assetsDir, kubeconfigPath, etcdDataDir string, extraCRDs []*apiextensionsv1.CustomResourceDefinition) (*envtest.Environment, *rest.Config, error) {
 	crds, err := buildCRDs()
 	if err != nil {
 		return nil, nil, err
 	}
+	crds = append(crds, extraCRDs...)
 	env := &envtest.Environment{
 		BinaryAssetsDirectory:    assetsDir,
 		CRDs:                     crds,
@@ -134,6 +155,15 @@ func StartEnvtest(assetsDir, kubeconfigPath string) (*envtest.Environment, *rest
 		WebhookInstallOptions: envtest.WebhookInstallOptions{
 			ValidatingWebhooks: []*admissionv1.ValidatingWebhookConfiguration{previewValidatingWebhook()},
 		},
+	}
+	if etcdDataDir != "" {
+		if err := os.MkdirAll(etcdDataDir, 0o700); err != nil {
+			return nil, nil, fmt.Errorf("creating etcd data dir: %w", err)
+		}
+		if env.ControlPlane.Etcd == nil {
+			env.ControlPlane.Etcd = &envtest.Etcd{}
+		}
+		env.ControlPlane.Etcd.DataDir = etcdDataDir
 	}
 	env.ControlPlane.GetAPIServer().Configure().Set("service-node-port-range", "31000-32767")
 	env.ControlPlane.GetAPIServer().Configure().Disable("disable-admission-plugins")
@@ -225,31 +255,33 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 		return fmt.Errorf("seeding default ServiceAccount: %w", err)
 	}
 
-	// 4b. Seed virtual worker Nodes matching Kamarkat placement.go selectors (home & burst)
-	for _, n := range []struct {
-		name string
-		loc  string
-	}{
-		{"kakt-emu-home", "on-prem"},
-		{"kakt-emu-burst", "hetzner"},
-	} {
-		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: n.name,
-				Labels: map[string]string{
-					"node-role.kubernetes.io/worker": "",
-					"workload-location":              n.loc,
+	// 4b. Seed virtual worker Nodes matching Kamarkat placement.go selectors (home & burst) when the provider requires virtual nodes.
+	if prov, pErr := NewSubstrateProvider(cfg); pErr == nil && prov.SeedVirtualNodes() {
+		for _, n := range []struct {
+			name string
+			loc  string
+		}{
+			{"kakt-emu-home", "on-prem"},
+			{"kakt-emu-burst", "hetzner"},
+		} {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: n.name,
+					Labels: map[string]string{
+						"node-role.kubernetes.io/worker": "",
+						"workload-location":              n.loc,
+					},
 				},
-			},
-			Status: corev1.NodeStatus{
-				Conditions: []corev1.NodeCondition{{
-					Type:   corev1.NodeReady,
-					Status: corev1.ConditionTrue,
-				}},
-			},
-		}
-		if err := ensureCreate(ctx, c, node); err != nil {
-			return fmt.Errorf("seeding virtual node %s: %w", n.name, err)
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{
+						Type:   corev1.NodeReady,
+						Status: corev1.ConditionTrue,
+					}},
+				},
+			}
+			if err := ensureCreate(ctx, c, node); err != nil {
+				return fmt.Errorf("seeding virtual node %s: %w", n.name, err)
+			}
 		}
 	}
 
@@ -304,10 +336,33 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 		return err
 	}
 	if fleetID := strings.ToLower(strings.TrimSpace(cfg.AppID)); fleetID != "" {
+		s3AccessKey := "emu-s3-access"
+		s3SecretKey := "emu-s3-secret"
+		if ep.S3CredentialsFile != "" {
+			if raw, rErr := os.ReadFile(ep.S3CredentialsFile); rErr == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					if k, v, ok := strings.Cut(line, "="); ok {
+						switch strings.TrimSpace(k) {
+						case "aws_access_key_id":
+							s3AccessKey = strings.TrimSpace(v)
+						case "aws_secret_access_key":
+							s3SecretKey = strings.TrimSpace(v)
+						}
+					}
+				}
+			}
+		}
+		bucketName := fleetID + "-s3-dev"
+		if len(cfg.S3.Buckets) > 0 && strings.TrimSpace(cfg.S3.Buckets[0]) != "" {
+			bucketName = strings.TrimSpace(cfg.S3.Buckets[0])
+		}
 		cfgData := map[string]string{
 			"S3_ENDPOINT_URL":     ep.S3,
-			"S3_BUCKET_NAME":      fleetID + "-s3-dev",
+			"S3_BUCKET_NAME":      bucketName,
 			"S3_FORCE_PATH_STYLE": "true",
+		}
+		if ep.S3Region != "" {
+			cfgData["S3_REGION"] = ep.S3Region
 		}
 		if ep.OpenFGA != "" {
 			cfgData["OPENFGA_API_URL"] = ep.OpenFGA
@@ -321,8 +376,8 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 			return err
 		}
 		secData := map[string]string{
-			"S3_ACCESS_KEY_ID":     "emu-s3-access",
-			"S3_SECRET_ACCESS_KEY": "emu-s3-secret",
+			"S3_ACCESS_KEY_ID":     s3AccessKey,
+			"S3_SECRET_ACCESS_KEY": s3SecretKey,
 		}
 		s3Sec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-sdk-secrets", Namespace: cfg.Namespace},

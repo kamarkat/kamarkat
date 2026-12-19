@@ -149,7 +149,24 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 				if vErr := validateGitHubConfig(cfg); vErr != nil {
 					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "unsupported", Note: vErr.Error(), File: resolvedCfgPath}
 				} else {
-					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "supported", Note: "Local GitHub stand-in (App, REST, GraphQL, Git Data, Actions runner, OCI release store, signed webhooks, and analytics provenance host trust)", File: resolvedCfgPath}
+					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "supported", Note: "Local GitHub stand-in (App, REST, GraphQL, Smart Git HTTP + branch protection hooks, Git Data, Actions runner, OCI release store, signed webhooks, and analytics provenance host trust)", File: resolvedCfgPath}
+				}
+			}
+			if cfg.Capabilities.S3 && !cfg.Capabilities.Kagent {
+				if _, ok := ResolveCachedVersityGW(cfg.S3); !ok {
+					findings["s3/artifacts"] = CompatibilityFinding{Feature: "s3/artifacts", Status: "unsupported", Note: "versitygw v1.11.0 not cached (run `kakt emu fetch s3`)", File: resolvedCfgPath}
+				} else {
+					findings["s3/artifacts"] = CompatibilityFinding{Feature: "s3/artifacts", Status: "supported", Note: "Supervised versitygw v1.11.0 (POSIX + presigned URLs)", File: resolvedCfgPath}
+				}
+			}
+			if cfg.Capabilities.Kagent {
+				if _, kErr := ResolveCachedKagentPaths(cfg.Kagent, cfg.S3); kErr != nil {
+					findings["kagent/artifacts"] = CompatibilityFinding{Feature: "kagent/artifacts", Status: "unsupported", Note: kErr.Error(), File: resolvedCfgPath}
+				} else {
+					findings["kagent/artifacts"] = CompatibilityFinding{Feature: "kagent/artifacts", Status: "supported", Note: "Pinned kagent-controller, ate-idp-server, kagent-crds, WorkerPool CRD, versitygw v1.11.0, and Actor cluster-contract shim verified", File: resolvedCfgPath}
+				}
+				if _, pErr := ResolveCachedPostgresDir(cfg); pErr != nil {
+					findings["kagent/postgres"] = CompatibilityFinding{Feature: "kagent/postgres", Status: "unsupported", Note: pErr.Error(), File: resolvedCfgPath}
 				}
 			}
 		}

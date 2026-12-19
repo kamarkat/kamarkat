@@ -59,6 +59,7 @@ Analytics PostgreSQL 18 (`lakehouse.analyticsPostgresUrl`)
 | **OPA & Policy** | `internal/emulator/lakehouse_opa.go` + `lakehouse/{platform.rego,opa-bridge/**}` | Combines Lakekeeper `0.15.1` OPA bridge with ADR-118 §6 platform policy (`_raw` write block, `_staging` vs curated executor rules, no `SECURITY DEFINER`, no procedures/functions/session overrides) |
 | **PKI & JVM Truststore** | `internal/emulator/tools.go` + `lakehouse_truststore.go` | Builds per-instance ECDSA Root CA + leaf cert + `ca-bundle.crt` + PKCS12 JVM truststores using pinned JDK `keytool` |
 | **CNPG Emulation** | `internal/emulator/lakehouse_cnpg.go` | Reconciles CNPG `Publication`/`Subscription` CRs onto PG 18 (`status.applied`, `status.observedGeneration`), enforces column allowlists and `TRUNCATE` exclusion, owns `Recreate` & `Teardown` of all 4 `lh_<id>_*` DBs |
+| **Desktop Linux VM & `k3s` Substrate** | `cmd/kakt/vm.go`, `internal/vm/`, `internal/emulator/k3s_substrate.go`, `scripts/build-vm-payload.sh` | Runs `kakt emu` inside a `3 GiB` Lima `vz` Ubuntu VM (`substrate: k3s`, `ephemeralJobs: false` -> Cilium/`sandboxed` omitted, `ValidatingAdmissionPolicy` refusal, SHA-256 stamp skip, `guest-gate`). **No OpenBao in `emu` / `k3s`:** Secrets come from `cfg.Secrets` (`upsertSecret`/`upsertK3sSecret`), `agent-vault`, `reconcileK3sKagentSecretsAndHelm`, and consumer stdin `kubectl apply -f -` (e.g. `waypoint-v2-llm`). Desktop disables `observability`, `analytics`, and `lakehouse` to fit `3 GiB`. |
 
 ---
 

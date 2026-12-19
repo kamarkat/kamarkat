@@ -148,10 +148,14 @@ github:
   webhookName: github
   callbackUrl: "${app.api.url}/settings/connections/github/callback"
   sourceHost: github.local   # https://github.local/<org>/<repo> trusted by capabilities.analytics
+  tokenTtlSeconds: 3600    # Optional default installation token TTL (seconds); expired tokens fail auth
+  apps:                    # Optional secondary GitHub Apps (distinct App IDs for per-branch allowedApps)
+    - appId: "4243"
+      slug: local-session-app
   orgs:
     - login: local-org
       installationId: 1001
-      allowedApps: ["4242"]
+      allowedApps: ["4242", "4243"]
   repositories:              # Seeded bare repos on startup/apply with optional local checkout + App ACL
     - owner: local-org
       repo: example-repo
@@ -159,9 +163,34 @@ github:
       defaultBranch: main
       sourceRepo: "${repo}"  # Optional local git checkout seeded at ref (default HEAD)
       ref: HEAD
-      allowedApps: ["4242"]
+      allowedApps: ["4242", "4243"]
+      protectedBranches:
+        - pattern: main
+          allowForcePush: false
+          pushPermissions: write
+          allowedApps: ["4242"] # Restricts direct/branch writes to listed App IDs
+  tokens:                  # Managed renewable tokens (0600 KAKT_GITHUB_TOKEN_<NAME>_FILE + optional K8s Secret)
+    - name: writer
+      appId: "4242"
+      installationId: 1001
+      permissions: { contents: write, pull_requests: write }
+      secretName: git-writer
+      secretKey: token
+    - name: session
+      appId: "4243"
+      installationId: 1001
+      permissions: { contents: write }
+      secretName: git-session
+      secretKey: token
   packageOverrides:          # Maps npm/npx package specs inside .github/workflows to local scripts
     "@example/cli": "${repo}/packages/cli/bin/cli.cjs"
+
+# Optional generic HTTP Bearer-checking stand-ins (exposed as KAKT_STANDIN_<NAME>_URL)
+standIns:
+  - name: tavily
+    expectedKey: "${secret.app-secrets.TAVILY_API_KEY}"
+  - name: runpod
+    expectedKey: "${secret.app-secrets.RUNPOD_API_KEY}"
 
 # Optional ADR-118 lakehouse configuration when capabilities.lakehouse: true
 lakehouse:

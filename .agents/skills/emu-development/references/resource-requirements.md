@@ -12,6 +12,9 @@ Platform-engineering sizing reference for running `kakt emu`, building `kakt`, a
   - **Minimum:** `4 GiB` free RAM, `4 vCPUs`, `10 GiB` free disk (plus two PostgreSQL >= 18 instances with `wal_level=logical`).
   - **Recommended:** `6–8 GiB` free RAM, `6–8 vCPUs`, `12–15 GiB` disk.
   - **JVM caps & measured disk cache:** Trino 484 defaults to `-Xmx512m` (Java 25); OLake writer defaults to `-Xmx256m` (Java 17). Shared cache on disk is **`~6.6 GiB`** (`archives` `1.3 GiB`, `unpacked` `2.0 GiB`, `built` `294 MiB`, `gomodcache` `1.6 GiB`, `gocache` `918 MiB`, `m2-repository` `501 MiB`).
+- **Desktop Linux VM Mode (`substrate: k3s`, `ephemeralJobs: false`, `observability/analytics/lakehouse: false`):**
+  - **VM ceiling:** `3 GiB` (`2889 MiB` usable kernel RAM), `48 GiB` sparse data disk (`/var/lib/kamarkat`), `8 GiB` minimum host RAM.
+  - **Measured baseline (Apple silicon `vz`, `2026-12-15`):** `1960 MiB` used / `928 MiB` available at `0` workers; `PlatformBaselineBytes = 2472 << 20` yields `4 × 150Mi` `ateworker-gvisor` workers (`2010 MiB` used / `878 MiB` available idle; `960 MiB` session ceiling).
 
 ## 2. Contributor Build & Test Headroom
 

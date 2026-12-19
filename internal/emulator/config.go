@@ -40,6 +40,13 @@ type Config struct {
 	PreviewDomain      string                       `yaml:"previewDomain" json:"previewDomain"`
 	NetworkPolicy      string                       `yaml:"networkPolicy" json:"networkPolicy"`
 	Mode               string                       `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Substrate          string                       `yaml:"substrate,omitempty" json:"substrate,omitempty"`
+	EphemeralJobs      *bool                        `yaml:"ephemeralJobs,omitempty" json:"ephemeralJobs,omitempty"`
+	Kubeconfig         string                       `yaml:"kubeconfig,omitempty" json:"kubeconfig,omitempty"`
+	NodeIP             string                       `yaml:"nodeIp,omitempty" json:"nodeIp,omitempty"`
+	VM                 VMConfig                     `yaml:"vm,omitempty" json:"vm,omitempty"`
+	GatewayPort        int                          `yaml:"gatewayPort,omitempty" json:"gatewayPort,omitempty"`
+	PreviewHostPort    int                          `yaml:"previewHostPort,omitempty" json:"previewHostPort,omitempty"`
 	IDTokenAudience    string                       `yaml:"idTokenAudience,omitempty" json:"idTokenAudience,omitempty"`
 	PostgresURL        string                       `yaml:"postgresUrl,omitempty" json:"postgresUrl,omitempty"`
 	AllowedEgressHosts []string                     `yaml:"allowedEgressHosts,omitempty" json:"allowedEgressHosts,omitempty"`
@@ -47,7 +54,10 @@ type Config struct {
 	Capabilities       CapabilitiesConfig           `yaml:"capabilities" json:"capabilities"`
 	Databases          []DatabaseDecl               `yaml:"databases,omitempty" json:"databases,omitempty"`
 	Lakehouse          LakehouseConfig              `yaml:"lakehouse,omitempty" json:"lakehouse,omitempty"`
+	S3                 S3Config                     `yaml:"s3,omitempty" json:"s3,omitempty"`
+	Kagent             KagentConfig                 `yaml:"kagent,omitempty" json:"kagent,omitempty"`
 	GitHub             GitHubConfig                 `yaml:"github,omitempty" json:"github,omitempty"`
+	StandIns           []HTTPStandInConfig          `yaml:"standIns,omitempty" json:"standIns,omitempty"`
 	Analytics          *analytics.Declaration       `yaml:"analytics,omitempty" json:"analytics,omitempty"` // ADR-123 §1; workloads are app names
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
@@ -56,6 +66,12 @@ type Config struct {
 	Routes             []RouteSpec                  `yaml:"routes,omitempty" json:"routes,omitempty"`
 	Webhooks           []WebhookSourceSpec          `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
 	RepoDir            string                       `yaml:"-" json:"repoDir,omitempty"`
+}
+
+// HTTPStandInConfig declares a local HTTP Bearer-checking stand-in origin.
+type HTTPStandInConfig struct {
+	Name        string `yaml:"name" json:"name"`
+	ExpectedKey string `yaml:"expectedKey" json:"expectedKey"`
 }
 
 // CallerSpec declares a cross-application caller that obtains platform tokens
@@ -146,9 +162,15 @@ func (a AppSpec) EffectiveMode(defaultMode string) string {
 // built artifact paths for stale-release build detection.
 type AppArtifactSpec struct {
 	Release       string         `yaml:"release,omitempty" json:"release,omitempty"`
+	Exec          *AppSourceSpec `yaml:"exec,omitempty" json:"exec,omitempty"`
 	Source        *AppSourceSpec `yaml:"source,omitempty" json:"source,omitempty"`
 	SourcePaths   []string       `yaml:"sourcePaths,omitempty" json:"sourcePaths,omitempty"`
 	ArtifactPaths []string       `yaml:"artifactPaths,omitempty" json:"artifactPaths,omitempty"`
+}
+
+// VMConfig holds VM sizing configuration read by `kakt emu` in `substrate: k3s` mode.
+type VMConfig struct {
+	Memory string `yaml:"memory,omitempty" json:"memory,omitempty"`
 }
 
 // AppSourceSpec runs an app from the consumer's working tree in source mode.
@@ -234,7 +256,10 @@ type CapabilitiesConfig struct {
 	PlatformMCP   bool  `yaml:"platformMcp" json:"platformMcp"`
 	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
 	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
-	GitHub        bool  `yaml:"github" json:"github"`
+	GitHub      bool `yaml:"github" json:"github"`
+	S3          bool `yaml:"s3" json:"s3"`
+	OCIRegistry bool `yaml:"ociRegistry" json:"ociRegistry"`
+	Kagent      bool `yaml:"kagent" json:"kagent"`
 	// Analytics runs ADR-123's analytics capability; it needs the analytics:
 	// declaration.
 	Analytics bool `yaml:"analytics" json:"analytics"`
@@ -244,18 +269,43 @@ type CapabilitiesConfig struct {
 // stand-in enabled by capabilities.github. Zero consumer-specific defaults
 // exist here; consumers supply their own App identity, orgs, and package overrides.
 type GitHubConfig struct {
-	AppID            string            `yaml:"appId,omitempty" json:"appId,omitempty"`
-	Slug             string            `yaml:"slug,omitempty" json:"slug,omitempty"`
-	ClientID         string            `yaml:"clientId,omitempty" json:"clientId,omitempty"`
-	ClientSecret     string            `yaml:"clientSecret,omitempty" json:"clientSecret,omitempty"`
-	PrivateKey       string            `yaml:"privateKey,omitempty" json:"privateKey,omitempty"`
-	WebhookSecret    string            `yaml:"webhookSecret,omitempty" json:"webhookSecret,omitempty"`
-	WebhookName      string            `yaml:"webhookName,omitempty" json:"webhookName,omitempty"`
-	CallbackURL      string            `yaml:"callbackUrl,omitempty" json:"callbackUrl,omitempty"`
-	SourceHost       string             `yaml:"sourceHost,omitempty" json:"sourceHost,omitempty"`
-	Orgs             []GitHubOrgConfig  `yaml:"orgs,omitempty" json:"orgs,omitempty"`
-	Repositories     []GitHubRepoConfig `yaml:"repositories,omitempty" json:"repositories,omitempty"`
-	PackageOverrides map[string]string  `yaml:"packageOverrides,omitempty" json:"packageOverrides,omitempty"`
+	AppID            string                     `yaml:"appId,omitempty" json:"appId,omitempty"`
+	Slug             string                     `yaml:"slug,omitempty" json:"slug,omitempty"`
+	ClientID         string                     `yaml:"clientId,omitempty" json:"clientId,omitempty"`
+	ClientSecret     string                     `yaml:"clientSecret,omitempty" json:"clientSecret,omitempty"`
+	PrivateKey       string                     `yaml:"privateKey,omitempty" json:"privateKey,omitempty"`
+	WebhookSecret    string                     `yaml:"webhookSecret,omitempty" json:"webhookSecret,omitempty"`
+	WebhookName      string                     `yaml:"webhookName,omitempty" json:"webhookName,omitempty"`
+	CallbackURL      string                     `yaml:"callbackUrl,omitempty" json:"callbackUrl,omitempty"`
+	SourceHost       string                     `yaml:"sourceHost,omitempty" json:"sourceHost,omitempty"`
+	TokenTTLSeconds  int64                      `yaml:"tokenTtlSeconds,omitempty" json:"tokenTtlSeconds,omitempty"`
+	Apps             []GitHubAppConfig          `yaml:"apps,omitempty" json:"apps,omitempty"`
+	Orgs             []GitHubOrgConfig          `yaml:"orgs,omitempty" json:"orgs,omitempty"`
+	Repositories     []GitHubRepoConfig         `yaml:"repositories,omitempty" json:"repositories,omitempty"`
+	Tokens           []GitHubTokenBindingConfig `yaml:"tokens,omitempty" json:"tokens,omitempty"`
+	PackageOverrides map[string]string          `yaml:"packageOverrides,omitempty" json:"packageOverrides,omitempty"`
+}
+
+// GitHubAppConfig declares an additional GitHub App identity recognized by the
+// local GitHub stand-in (for multi-app / actor-scoped branch protection rules).
+type GitHubAppConfig struct {
+	AppID      string `yaml:"appId" json:"appId"`
+	Slug       string `yaml:"slug,omitempty" json:"slug,omitempty"`
+	PrivateKey string `yaml:"privateKey,omitempty" json:"privateKey,omitempty"`
+}
+
+// GitHubTokenBindingConfig declares an auto-minted and proactively renewed
+// installation token materialized as a 0600 file (KAKT_GITHUB_TOKEN_<NAME>_FILE)
+// and/or a Kubernetes Secret in the instance namespace before expires_at.
+type GitHubTokenBindingConfig struct {
+	Name           string            `yaml:"name" json:"name"`
+	AppID          string            `yaml:"appId,omitempty" json:"appId,omitempty"`
+	InstallationID int64             `yaml:"installationId,omitempty" json:"installationId,omitempty"`
+	Repositories   []string          `yaml:"repositories,omitempty" json:"repositories,omitempty"`
+	Permissions    map[string]string `yaml:"permissions,omitempty" json:"permissions,omitempty"`
+	SecretName     string            `yaml:"secretName,omitempty" json:"secretName,omitempty"`
+	SecretKey      string            `yaml:"secretKey,omitempty" json:"secretKey,omitempty"`
+	TTLSeconds     int64             `yaml:"ttlSeconds,omitempty" json:"ttlSeconds,omitempty"`
 }
 
 // EffectiveSourceHost returns the canonical HTTPS hostname used in repo html_url
@@ -277,18 +327,28 @@ type GitHubOrgConfig struct {
 	AllowedApps    []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
 }
 
+// GitHubBranchProtectionRule enforces git receive-pack hook rules on matching branches.
+type GitHubBranchProtectionRule struct {
+	Pattern         string   `yaml:"pattern" json:"pattern"`
+	AllowForcePush  bool     `yaml:"allowForcePush,omitempty" json:"allowForcePush,omitempty"`
+	AllowDeletion   bool     `yaml:"allowDeletion,omitempty" json:"allowDeletion,omitempty"`
+	PushPermissions string   `yaml:"pushPermissions,omitempty" json:"pushPermissions,omitempty"` // ""|"write"
+	AllowedApps     []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
+}
+
 // GitHubRepoConfig pre-declares a repository hosted by the local GitHub stand-in,
 // optionally seeded from a local git repository on disk and scoped to specific app IDs.
 type GitHubRepoConfig struct {
-	Owner          string   `yaml:"owner" json:"owner"`
-	Repo           string   `yaml:"repo" json:"repo"`
-	InstallationID int64    `yaml:"installationId,omitempty" json:"installationId,omitempty"`
-	Private        bool     `yaml:"private,omitempty" json:"private,omitempty"`
-	DefaultBranch  string   `yaml:"defaultBranch,omitempty" json:"defaultBranch,omitempty"`
-	Description    string   `yaml:"description,omitempty" json:"description,omitempty"`
-	SourceRepo     string   `yaml:"sourceRepo,omitempty" json:"sourceRepo,omitempty"`
-	Ref            string   `yaml:"ref,omitempty" json:"ref,omitempty"`
-	AllowedApps    []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
+	Owner             string                       `yaml:"owner" json:"owner"`
+	Repo              string                       `yaml:"repo" json:"repo"`
+	InstallationID    int64                        `yaml:"installationId,omitempty" json:"installationId,omitempty"`
+	Private           bool                         `yaml:"private,omitempty" json:"private,omitempty"`
+	DefaultBranch     string                       `yaml:"defaultBranch,omitempty" json:"defaultBranch,omitempty"`
+	Description       string                       `yaml:"description,omitempty" json:"description,omitempty"`
+	SourceRepo        string                       `yaml:"sourceRepo,omitempty" json:"sourceRepo,omitempty"`
+	Ref               string                       `yaml:"ref,omitempty" json:"ref,omitempty"`
+	AllowedApps       []string                     `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
+	ProtectedBranches []GitHubBranchProtectionRule `yaml:"protectedBranches,omitempty" json:"protectedBranches,omitempty"`
 }
 
 // LakehouseConfig configures the optional ADR-118 Iceberg lakehouse capability.
@@ -438,6 +498,18 @@ func LoadConfig(path string) (Config, error) {
 	for i := range cfg.GitHub.Repositories {
 		cfg.GitHub.Repositories[i].SourceRepo = resolveRel(cfg.GitHub.Repositories[i].SourceRepo)
 	}
+	cfg.S3.OfflineCacheDir = resolveRel(cfg.S3.OfflineCacheDir)
+	for k, mirror := range cfg.S3.ArtifactMirrors {
+		if mirror != "" && !strings.Contains(mirror, "://") {
+			cfg.S3.ArtifactMirrors[k] = resolveRel(mirror)
+		}
+	}
+	cfg.Kagent.OfflineCacheDir = resolveRel(cfg.Kagent.OfflineCacheDir)
+	for k, mirror := range cfg.Kagent.ArtifactMirrors {
+		if mirror != "" && !strings.Contains(mirror, "://") {
+			cfg.Kagent.ArtifactMirrors[k] = resolveRel(mirror)
+		}
+	}
 	cfg.Lakehouse.OfflineCacheDir = resolveRel(cfg.Lakehouse.OfflineCacheDir)
 	cfg.Lakehouse.JavaHome25 = resolveRel(cfg.Lakehouse.JavaHome25)
 	cfg.Lakehouse.JavaHome17 = resolveRel(cfg.Lakehouse.JavaHome17)
@@ -459,6 +531,20 @@ func (c Config) EffectiveMode() string {
 		return ModeRelease
 	}
 	return m
+}
+
+const (
+	SubstrateEnvtest = "envtest"
+	SubstrateK3s     = "k3s"
+)
+
+// EffectiveSubstrate returns normalized substrate ("envtest" or "k3s").
+func (c Config) EffectiveSubstrate() string {
+	s := strings.ToLower(strings.TrimSpace(c.Substrate))
+	if s == "" {
+		return SubstrateEnvtest
+	}
+	return s
 }
 
 // EffectiveAudience returns the OIDC token audience configured for gateway/consumer tokens.

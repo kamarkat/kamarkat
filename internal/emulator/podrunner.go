@@ -60,7 +60,8 @@ type PodRunner struct {
 	appPortEnvMap    map[string]map[string]int
 	svcEndpoints     map[string]map[int32]serviceEndpoint
 	exited             map[string]int
-	tokenRenewInterval time.Duration // Optional test override; 0 uses half of the token's remaining TTL.
+	tokenRenewInterval time.Duration // Optional test override; 0 uses wall-clock half-life.
+	tokenWakeCheckStep time.Duration // Optional test override for wall-clock wake check cap (default 15s).
 }
 
 type serviceEndpoint struct {
@@ -105,6 +106,13 @@ func PodLogFilePath(workRoot, ns, podName string) string {
 		return ""
 	}
 	return filepath.Join(workRoot, "logs", "pods", ns, podName+".log")
+}
+
+func ActorLogFilePath(workRoot, ns, actorName string) string {
+	if workRoot == "" || ns == "" || actorName == "" {
+		return ""
+	}
+	return filepath.Join(workRoot, "logs", "actors", ns, actorName+".log")
 }
 
 func newPodLogSink(logPath string) *podLogSink {
@@ -1017,18 +1025,15 @@ func (r *PodRunner) LogFile(ns, pod string) string {
 	return ""
 }
 
-// TailLogs returns the last tailLines lines from logPath if present (or the
-// in-memory ring buffer for ns/pod). When tailLines <= 0, the full available
-// log content is returned.
-func (r *PodRunner) TailLogs(ns, pod, logPath string, tailLines int) string {
+func readTailLogs(logPath, fallback string, tailLines int) string {
 	var raw string
 	if logPath != "" {
 		if b, err := os.ReadFile(logPath); err == nil {
 			raw = string(b)
 		}
 	}
-	if raw == "" && ns != "" && pod != "" {
-		raw = r.Logs(ns, pod)
+	if raw == "" {
+		raw = fallback
 	}
 	if tailLines <= 0 || raw == "" {
 		return raw
@@ -1038,6 +1043,17 @@ func (r *PodRunner) TailLogs(ns, pod, logPath string, tailLines int) string {
 		return raw
 	}
 	return strings.Join(lines[len(lines)-tailLines:], "\n") + "\n"
+}
+
+// TailLogs returns the last tailLines lines from logPath if present (or the
+// in-memory ring buffer for ns/pod). When tailLines <= 0, the full available
+// log content is returned.
+func (r *PodRunner) TailLogs(ns, pod, logPath string, tailLines int) string {
+	var fallback string
+	if ns != "" && pod != "" {
+		fallback = r.Logs(ns, pod)
+	}
+	return readTailLogs(logPath, fallback, tailLines)
 }
 
 // AllocatedPort returns the primary host loopback PORT assigned to ns/pod, or 0.
@@ -1450,20 +1466,71 @@ func (r *PodRunner) recordTokenFailure(kind, ns, podName, ejName, saName string,
 	}
 }
 
+// sleepUntilWallClock waits until wall-clock deadline, capping each monotonic timer
+// sleep to maxStep so OS sleep/App Nap (where Go monotonic timers pause while JWT exp
+// continues advancing in wall time) cannot postpone token renewal past expiry.
+func sleepUntilWallClock(ctx context.Context, done <-chan struct{}, deadline time.Time, maxStep time.Duration) bool {
+	if maxStep <= 0 {
+		maxStep = 15 * time.Second
+	}
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return true
+		}
+		step := rem
+		if step > maxStep {
+			step = maxStep
+		}
+		timer := time.NewTimer(step)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-done:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 func (r *PodRunner) renewPodIdentityToken(ctx context.Context, procDone <-chan struct{}, tokenFile, ns, podName, ejName, saName string, podUID types.UID, aud string, expSec int64, expiresAt time.Time) {
 	sandboxLabel := ejName
 	if sandboxLabel == "" {
 		sandboxLabel = podName
 	}
-	nextWait := func(failed bool) time.Duration {
+	if expiresAt.IsZero() && expSec > 0 {
+		expiresAt = time.Now().Add(time.Duration(expSec) * time.Second)
+	}
+	halfLife := time.Duration(expSec) * time.Second / 2
+	if halfLife < 5*time.Second {
+		halfLife = 5 * time.Second
+	}
+	checkStep := r.tokenWakeCheckStep
+	if checkStep <= 0 {
+		checkStep = 15 * time.Second
+	}
+
+	waitBeforeAttempt := func(failed bool) bool {
 		if r.tokenRenewInterval > 0 {
-			return r.tokenRenewInterval
-		}
-		ttl := time.Until(expiresAt)
-		if ttl <= 0 {
-			ttl = time.Duration(expSec) * time.Second
+			timer := time.NewTimer(r.tokenRenewInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			case <-procDone:
+				timer.Stop()
+				return false
+			case <-timer.C:
+				return true
+			}
 		}
 		if failed {
+			ttl := time.Until(expiresAt)
+			if ttl <= 0 {
+				ttl = time.Duration(expSec) * time.Second
+			}
 			retry := ttl / 8
 			if retry > 15*time.Second {
 				retry = 15 * time.Second
@@ -1471,26 +1538,15 @@ func (r *PodRunner) renewPodIdentityToken(ctx context.Context, procDone <-chan s
 			if retry < 2*time.Second {
 				retry = 2 * time.Second
 			}
-			return retry
+			return sleepUntilWallClock(ctx, procDone, time.Now().Add(retry), checkStep)
 		}
-		w := ttl / 2
-		if w < 5*time.Second {
-			w = 5 * time.Second
-		}
-		return w
+		return sleepUntilWallClock(ctx, procDone, expiresAt.Add(-halfLife), checkStep)
 	}
 
-	wait := nextWait(false)
+	failed := false
 	for {
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !waitBeforeAttempt(failed) {
 			return
-		case <-procDone:
-			timer.Stop()
-			return
-		case <-timer.C:
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1501,8 +1557,12 @@ func (r *PodRunner) renewPodIdentityToken(ctx context.Context, procDone <-chan s
 				return
 			}
 			r.recordTokenFailure("identity_token_renewal_failed", ns, podName, ejName, saName, err)
-			wait = nextWait(true)
+			failed = true
 			continue
+		}
+		failed = false
+		if newExpAt.IsZero() && expSec > 0 {
+			newExpAt = time.Now().Add(time.Duration(expSec) * time.Second)
 		}
 		expiresAt = newExpAt
 		if r.Events != nil {
@@ -1514,7 +1574,6 @@ func (r *PodRunner) renewPodIdentityToken(ctx context.Context, procDone <-chan s
 				Message:   fmt.Sprintf("renewed identity token for sandbox %s/%s (pod=%s sa=%s expiresAt=%s)", ns, sandboxLabel, podName, saName, expiresAt.UTC().Format(time.RFC3339)),
 			})
 		}
-		wait = nextWait(false)
 	}
 }
 

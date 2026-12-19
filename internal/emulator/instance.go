@@ -39,10 +39,24 @@ type Endpoints struct {
 	AnalyticsCube     string `json:"analyticsCubeUrl,omitempty"`
 	AnalyticsRegistry string `json:"analyticsRegistry,omitempty"`
 	AnalyticsSigning  string `json:"analyticsSigningUrl,omitempty"`
-	GitHubAPI         string `json:"githubApiUrl,omitempty"`
-	GitHubWeb         string `json:"githubWebUrl,omitempty"`
-	GitHubSourceHost  string `json:"githubSourceHost,omitempty"`
-	MCP                  string `json:"mcpUrl,omitempty"`
+	GitHubAPI         string            `json:"githubApiUrl,omitempty"`
+	GitHubWeb         string            `json:"githubWebUrl,omitempty"`
+	GitHubProxy       string            `json:"githubProxyUrl,omitempty"`
+	GitHubSourceHost  string            `json:"githubSourceHost,omitempty"`
+	GitHubTokenFiles  map[string]string `json:"githubTokenFiles,omitempty"`
+	StandIns          map[string]string `json:"standIns,omitempty"`
+	OCIRegistry       string            `json:"ociRegistry,omitempty"`
+	S3Region          string `json:"s3Region,omitempty"`
+	S3CredentialsFile string `json:"s3CredentialsFile,omitempty"`
+	KagentAPI         string `json:"kagentApiUrl,omitempty"`
+	KagentGateway     string `json:"kagentGatewayUrl,omitempty"`
+	KagentAteapi      string `json:"kagentAteapiUrl,omitempty"`
+	KagentRouter      string `json:"kagentRouterUrl,omitempty"`
+	KagentNamespace   string `json:"kagentNamespace,omitempty"`
+	KagentCallerToken string `json:"kagentCallerTokenFile,omitempty"`
+	KagentActorIssuer string `json:"kagentActorIssuer,omitempty"`
+	KagentActorJWKS   string `json:"kagentActorJwksUrl,omitempty"`
+	MCP               string `json:"mcpUrl,omitempty"`
 	Lakekeeper           string `json:"lakekeeperUrl,omitempty"`
 	LakekeeperCatalog    string `json:"lakekeeperCatalogUrl,omitempty"`
 	Trino                string `json:"trinoUrl,omitempty"`
@@ -235,7 +249,7 @@ func StopProcess(desc InstanceDescriptor) error {
 	// down child services and drop per-instance databases in clean order.
 	_ = syscall.Kill(desc.PID, syscall.SIGTERM)
 	waitTimeout := 10 * time.Second
-	if desc.Endpoints.Trino != "" || desc.Endpoints.Lakekeeper != "" {
+	if desc.Endpoints.Trino != "" || desc.Endpoints.Lakekeeper != "" || desc.Endpoints.KagentAPI != "" {
 		waitTimeout = 30 * time.Second
 	}
 	deadline := time.Now().Add(waitTimeout)
@@ -323,6 +337,50 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		env["KAKT_GITHUB_API_URL"] = desc.Endpoints.GitHubAPI
 		env["KAKT_GITHUB_WEB_URL"] = desc.Endpoints.GitHubWeb
 		env["KAKT_GITHUB_SOURCE_HOST"] = desc.Endpoints.GitHubSourceHost
+	}
+	if desc.Endpoints.GitHubProxy != "" {
+		env["KAKT_GITHUB_PROXY_URL"] = desc.Endpoints.GitHubProxy
+		env["GITHUB_PROXY_URL"] = desc.Endpoints.GitHubProxy
+	}
+	for k, p := range desc.Endpoints.GitHubTokenFiles {
+		env[GitHubTokenBindingName(k)] = p
+	}
+	for k, u := range desc.Endpoints.StandIns {
+		env[StandInBindingName(k)] = u
+	}
+	if desc.Endpoints.OCIRegistry != "" {
+		env["KAKT_OCI_REGISTRY"] = desc.Endpoints.OCIRegistry
+	}
+	if desc.Endpoints.S3CredentialsFile != "" {
+		env["KAKT_S3_CREDENTIALS_FILE"] = desc.Endpoints.S3CredentialsFile
+		env["AWS_SHARED_CREDENTIALS_FILE"] = desc.Endpoints.S3CredentialsFile
+		env["KAKT_S3_FORCE_PATH_STYLE"] = "true"
+		if desc.Endpoints.S3Region != "" {
+			env["KAKT_S3_REGION"] = desc.Endpoints.S3Region
+			env["AWS_DEFAULT_REGION"] = desc.Endpoints.S3Region
+		}
+	}
+	if desc.Endpoints.KagentAPI != "" {
+		env["KAKT_KAGENT_API_URL"] = desc.Endpoints.KagentAPI
+		env["KAKT_KAGENT_GATEWAY_URL"] = desc.Endpoints.KagentGateway
+		env["KAKT_KAGENT_AGENT_NAMESPACE"] = desc.Endpoints.KagentNamespace
+		env["KAKT_KAGENT_CALLER_TOKEN_FILE"] = desc.Endpoints.KagentCallerToken
+		env["KAKT_KAGENT_ACTOR_ISSUER"] = desc.Endpoints.KagentActorIssuer
+		env["KAKT_KAGENT_ACTOR_JWKS_URL"] = desc.Endpoints.KagentActorJWKS
+		env["KAGENT_API_URL"] = desc.Endpoints.KagentAPI
+		env["KAGENT_GATEWAY_URL"] = desc.Endpoints.KagentGateway
+		env["KAGENT_AGENT_NAMESPACE"] = desc.Endpoints.KagentNamespace
+		env["KAGENT_CALLER_TOKEN_FILE"] = desc.Endpoints.KagentCallerToken
+		env["KAGENT_ACTOR_ISSUER"] = desc.Endpoints.KagentActorIssuer
+		env["KAGENT_ACTOR_JWKS_URL"] = desc.Endpoints.KagentActorJWKS
+	}
+	if desc.Endpoints.KagentAteapi != "" {
+		env["KAKT_KAGENT_ATEAPI_URL"] = desc.Endpoints.KagentAteapi
+		env["KAGENT_ATEAPI_URL"] = desc.Endpoints.KagentAteapi
+	}
+	if desc.Endpoints.KagentRouter != "" {
+		env["KAKT_KAGENT_ROUTER_URL"] = desc.Endpoints.KagentRouter
+		env["KAGENT_ROUTER_URL"] = desc.Endpoints.KagentRouter
 	}
 	if desc.Endpoints.Credits != "" {
 		env["KAKT_CREDITS_URL"] = desc.Endpoints.Credits

@@ -1,6 +1,7 @@
 package emulator
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
@@ -18,6 +19,12 @@ import (
 	"time"
 
 	"github.com/google/cel-go/cel"
+	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
 )
 
 // CompiledRoute binds a declared gateway path prefix to a consumer app endpoint.
@@ -49,6 +56,8 @@ type GatewayServer struct {
 	Billing         *BillingEngine
 	OTLP            *OTLPReceiver
 	Vault           *AgentVaultStore
+	InstanceID      string
+	InstanceName    string
 	celForce        cel.Program
 	routesMu        sync.RWMutex
 }
@@ -154,6 +163,12 @@ func shouldSkipAuth(reqPath string, skip, allow []string) bool {
 //                                    unmatched /api/* and /v1/webhooks/* fail closed (404)
 func (g *GatewayServer) GatewayHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /__emu/instance", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"instanceId": g.InstanceID,
+			"name":       g.InstanceName,
+		})
+	})
 	mux.HandleFunc("/internal/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "internal routes are unreachable through public tenant gateway", http.StatusForbidden)
 	})
@@ -467,12 +482,53 @@ func (g *GatewayServer) BillingHandler() http.Handler {
 }
 
 // OTLPHandler captures OTLP HTTP trace/metric/log payloads in memory.
+type otlpGRPCReceiver struct {
+	coltracepb.UnimplementedTraceServiceServer
+	store *OTLPReceiver
+}
+
+func (o *otlpGRPCReceiver) Export(_ context.Context, req *coltracepb.ExportTraceServiceRequest) (*coltracepb.ExportTraceServiceResponse, error) {
+	o.store.Record("/opentelemetry.proto.collector.trace.v1.TraceService/Export", len(req.GetResourceSpans()))
+	return &coltracepb.ExportTraceServiceResponse{}, nil
+}
+
+type otlpMetricsGRPC struct {
+	colmetricspb.UnimplementedMetricsServiceServer
+	store *OTLPReceiver
+}
+
+func (o *otlpMetricsGRPC) Export(_ context.Context, req *colmetricspb.ExportMetricsServiceRequest) (*colmetricspb.ExportMetricsServiceResponse, error) {
+	o.store.Record("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", len(req.GetResourceMetrics()))
+	return &colmetricspb.ExportMetricsServiceResponse{}, nil
+}
+
+type otlpLogsGRPC struct {
+	collogspb.UnimplementedLogsServiceServer
+	store *OTLPReceiver
+}
+
+func (o *otlpLogsGRPC) Export(_ context.Context, req *collogspb.ExportLogsServiceRequest) (*collogspb.ExportLogsServiceResponse, error) {
+	o.store.Record("/opentelemetry.proto.collector.logs.v1.LogsService/Export", len(req.GetResourceLogs()))
+	return &collogspb.ExportLogsServiceResponse{}, nil
+}
+
+// OTLPHandler accepts both OTLP/gRPC over h2c (used by Substrate/Envoy) and OTLP/HTTP (used by kagent/Node).
 func (g *GatewayServer) OTLPHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	grpcSrv := grpc.NewServer()
+	coltracepb.RegisterTraceServiceServer(grpcSrv, &otlpGRPCReceiver{store: g.OTLP})
+	colmetricspb.RegisterMetricsServiceServer(grpcSrv, &otlpMetricsGRPC{store: g.OTLP})
+	collogspb.RegisterLogsServiceServer(grpcSrv, &otlpLogsGRPC{store: g.OTLP})
+
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			grpcSrv.ServeHTTP(w, r)
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
 		g.OTLP.Record(r.URL.Path, len(data))
 		writeJSONResp(w, http.StatusOK, map[string]any{})
 	})
+	return h2c.NewHandler(httpHandler, &http2.Server{})
 }
 
 // MemoryS3 is a thread-safe in-memory object store.

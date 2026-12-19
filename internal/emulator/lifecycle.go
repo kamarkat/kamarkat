@@ -101,6 +101,9 @@ func (e *Emulator) refreshAppStatusesLocked() {
 		if e.PodRunner != nil {
 			pid = e.PodRunner.ProcPID(e.Config.Namespace, podName)
 			logFile = e.PodRunner.LogFile(e.Config.Namespace, podName)
+		} else if e.Apps != nil {
+			pid = e.Apps.ProcPID(e.Config.Namespace, podName)
+			logFile = e.Apps.LogFile(e.Config.Namespace, podName)
 		}
 		if logFile == "" && e.stateDir != "" {
 			cand := AppLogFilePath(e.stateDir, app.Name)
@@ -211,6 +214,9 @@ func (e *Emulator) restartAppWithModeLocked(ctx context.Context, app AppSpec, mo
 	if baseCtx == nil {
 		baseCtx = e.runCtx
 	}
+	if e.PodRunner == nil {
+		return RestartAppResult{}, fmt.Errorf("app hot-restart is not supported in substrate: k3s mode without VM restart")
+	}
 	pid, err := e.PodRunner.RestartAppPod(baseCtx, e.Config.Namespace, podName, target, primaryPort, localPorts, portEnvMap)
 	if err != nil {
 		return RestartAppResult{}, fmt.Errorf("restarting app %q: %w", app.Name, err)
@@ -288,7 +294,9 @@ func (e *Emulator) RecycleSandbox(ctx context.Context, ns, name string, podOnly 
 		for i := range pods.Items {
 			p := &pods.Items[i]
 			if p.Labels["compute.nutgraf.in/ephemeraljob-name"] == resolvedName || isOwnedByEphemeralJob(p.OwnerReferences, resolvedName) {
-				e.PodRunner.StopProcAndWait(ns+"/"+p.Name, 2*time.Second)
+				if e.PodRunner != nil {
+					e.PodRunner.StopProcAndWait(ns+"/"+p.Name, 2*time.Second)
+				}
 				if dErr := e.Client.Delete(ctx, p); dErr != nil && !apierrors.IsNotFound(dErr) {
 					return RecycleSandboxResult{}, dErr
 				}
@@ -300,8 +308,10 @@ func (e *Emulator) RecycleSandbox(ctx context.Context, ns, name string, podOnly 
 		if err := e.Client.Delete(ctx, &ej, &client.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			return RecycleSandboxResult{}, err
 		}
-		if err := e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName); err != nil {
-			return RecycleSandboxResult{}, err
+		if e.PodRunner != nil {
+			if err := e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName); err != nil {
+				return RecycleSandboxResult{}, err
+			}
 		}
 		// Wait briefly for the EphemeralJob and all dependent pods to disappear
 		// from envtest so an immediate subsequent recreate does not race AlreadyExists
@@ -318,7 +328,9 @@ func (e *Emulator) RecycleSandbox(ctx context.Context, ns, name string, podOnly 
 					p := &pods.Items[i]
 					if p.Labels["compute.nutgraf.in/ephemeraljob-name"] == resolvedName || isOwnedByEphemeralJob(p.OwnerReferences, resolvedName) {
 						hasLeftoverPod = true
-						_ = e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName)
+						if e.PodRunner != nil {
+							_ = e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName)
+						}
 						break
 					}
 				}
@@ -326,7 +338,9 @@ func (e *Emulator) RecycleSandbox(ctx context.Context, ns, name string, podOnly 
 					break
 				}
 			} else if gErr == nil && !cur.DeletionTimestamp.IsZero() {
-				_ = e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName)
+				if e.PodRunner != nil {
+					_ = e.PodRunner.cleanupEphemeralJobDependents(ctx, ns, resolvedName)
+				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -525,6 +539,14 @@ func (e *Emulator) ApplyConfig(ctx context.Context, newCfg Config) (ApplyConfigR
 	if e.Postgres != nil && len(e.Postgres.DatabaseURLs) > 0 {
 		newEndpoints.Databases = e.Postgres.DatabaseURLs
 	}
+	if e.GitHub != nil {
+		newEndpoints.GitHubTokenFiles = e.GitHub.DeclaredTokenFiles(newCfg)
+	} else {
+		newEndpoints.GitHubTokenFiles = nil
+	}
+	if e.StandIns != nil {
+		newEndpoints.StandIns = e.StandIns.URLs()
+	}
 
 	appIdentityDescs, callerDescs := newCallerGraph.Descriptors(newCfg)
 	newDesc := e.Descriptor
@@ -629,6 +651,21 @@ func (e *Emulator) ApplyConfig(ctx context.Context, newCfg Config) (ApplyConfigR
 		if err := e.GitHub.ApplyConfig(newCfg, newVC, newEndpoints.Gateway, resolvedHooks); err != nil {
 			return ApplyConfigResult{}, err
 		}
+		if err := e.GitHub.StartTokenRenewers(e.runCtx, e.Clientset, newCfg); err != nil {
+			return ApplyConfigResult{}, err
+		}
+		newEndpoints.GitHubTokenFiles = e.GitHub.TokenFiles()
+		newDesc.Endpoints.GitHubTokenFiles = newEndpoints.GitHubTokenFiles
+	}
+	if e.StandIns != nil {
+		if err := e.StandIns.ApplyConfig(newCfg, newVC); err != nil {
+			return ApplyConfigResult{}, err
+		}
+		newEndpoints.StandIns = e.StandIns.URLs()
+		newDesc.Endpoints.StandIns = newEndpoints.StandIns
+		for _, u := range newEndpoints.StandIns {
+			allowedAddrs = append(allowedAddrs, hostPortFromURL(u))
+		}
 	}
 	for secName, kv := range newCfg.Secrets {
 		if err := upsertSecret(ctx, e.Client, newCfg.Namespace, secName, kv); err != nil {
@@ -636,6 +673,9 @@ func (e *Emulator) ApplyConfig(ctx context.Context, newCfg Config) (ApplyConfigR
 		}
 	}
 	e.PodRunner.SetImageMap(resolvedImageMap)
+	if e.Kagent != nil {
+		e.Kagent.SetImageMap(resolvedImageMap)
+	}
 	if e.NetGuard != nil {
 		e.NetGuard.SetDynamicRules(allowedAddrs, deniedPorts, extraFQDNs)
 	}
@@ -981,6 +1021,85 @@ func (e *Emulator) handleURLs(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func parseTailQuery(r *http.Request) int {
+	tailLines := 200
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
+		if strings.EqualFold(rawTail, "all") {
+			return 0
+		}
+		if n, err := strconv.Atoi(rawTail); err == nil {
+			return n
+		}
+	}
+	return tailLines
+}
+
+func (e *Emulator) handlePodOrActorLogs(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.PathValue("ns"))
+	pod := strings.TrimSpace(r.PathValue("pod"))
+	if e.PodRunner != nil {
+		if out := e.PodRunner.Logs(ns, pod); out != "" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if lp := e.PodRunner.LogFile(ns, pod); lp != "" {
+				w.Header().Set("X-Kakt-Log-File", lp)
+			}
+			_, _ = w.Write([]byte(out))
+			return
+		}
+	} else if e.Apps != nil {
+		if out := e.Apps.Logs(ns, pod); out != "" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if lp := e.Apps.LogFile(ns, pod); lp != "" {
+				w.Header().Set("X-Kakt-Log-File", lp)
+			}
+			_, _ = w.Write([]byte(out))
+			return
+		}
+	}
+	if e.Kagent != nil {
+		if lp := e.Kagent.ActorLogFile(ns, pod); lp != "" || e.Kagent.ActorLogs(ns, pod) != "" {
+			serveLogStream(w, r, lp, parseTailQuery(r),
+				func() string { return e.Kagent.ActorLogs(ns, pod) },
+				func(tail int) string { return e.Kagent.TailActorLogs(ns, pod, tail) },
+			)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if e.PodRunner != nil {
+		if lp := e.PodRunner.LogFile(ns, pod); lp != "" {
+			w.Header().Set("X-Kakt-Log-File", lp)
+		}
+		_, _ = w.Write([]byte(e.PodRunner.Logs(ns, pod)))
+	}
+}
+
+func (e *Emulator) handleActorLogs(w http.ResponseWriter, r *http.Request) {
+	if e.Kagent == nil {
+		http.Error(w, "capabilities.kagent is not enabled", http.StatusNotFound)
+		return
+	}
+	ns := strings.TrimSpace(r.PathValue("ns"))
+	name := strings.TrimSpace(r.PathValue("name"))
+	logPath := e.Kagent.ActorLogFile(ns, name)
+	if logPath == "" && e.Kagent.ActorLogs(ns, name) == "" {
+		http.Error(w, fmt.Sprintf("no logs found for actor %s/%s", ns, name), http.StatusNotFound)
+		return
+	}
+	serveLogStream(w, r, logPath, parseTailQuery(r),
+		func() string { return e.Kagent.ActorLogs(ns, name) },
+		func(tail int) string { return e.Kagent.TailActorLogs(ns, name, tail) },
+	)
+}
+
+func (e *Emulator) handleListActors(w http.ResponseWriter, _ *http.Request) {
+	if e.Kagent == nil {
+		writeJSONResp(w, http.StatusOK, map[string]any{"actors": []ActorSummary{}})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{"actors": e.Kagent.ListActorSummaries()})
+}
+
 func (e *Emulator) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
 	e.lifecycleMu.Lock()
@@ -997,26 +1116,52 @@ func (e *Emulator) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	logPath := ""
 	if e.PodRunner != nil {
 		logPath = e.PodRunner.LogFile(ns, podName)
+	} else if e.Apps != nil {
+		logPath = e.Apps.LogFile(ns, podName)
 	}
 	if logPath == "" && stateDir != "" {
 		logPath = AppLogFilePath(stateDir, name)
 	}
 
-	tailLines := 200
-	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
-		if strings.EqualFold(rawTail, "all") {
-			tailLines = 0
-		} else if n, err := strconv.Atoi(rawTail); err == nil {
-			tailLines = n
-		}
-	}
+	serveLogStream(w, r, logPath, parseTailQuery(r),
+		func() string {
+			if e.PodRunner != nil {
+				return e.PodRunner.Logs(ns, podName)
+			}
+			return e.Apps.Logs(ns, podName)
+		},
+		func(tail int) string {
+			if e.PodRunner != nil {
+				return e.PodRunner.TailLogs(ns, podName, logPath, tail)
+			}
+			b, err := os.ReadFile(logPath)
+			if err != nil {
+				return ""
+			}
+			lines := strings.Split(string(b), "\n")
+			if tail > 0 && len(lines) > tail {
+				lines = lines[len(lines)-tail:]
+			}
+			return strings.Join(lines, "\n")
+		},
+	)
+}
+
+func serveLogStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	logPath string,
+	tailLines int,
+	readInMem func() string,
+	readTail func(int) string,
+) {
 	follow := strings.EqualFold(r.URL.Query().Get("follow"), "true") || r.URL.Query().Get("follow") == "1"
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if logPath != "" {
 		w.Header().Set("X-Kakt-Log-File", logPath)
 	}
-	initial := e.PodRunner.TailLogs(ns, podName, logPath, tailLines)
+	initial := readTail(tailLines)
 	_, _ = w.Write([]byte(initial))
 	if !follow {
 		return
@@ -1032,7 +1177,7 @@ func (e *Emulator) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 			fileOffset = st.Size()
 		}
 	}
-	inMemOffset := len(e.PodRunner.Logs(ns, podName))
+	inMemOffset := len(readInMem())
 
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
@@ -1054,7 +1199,7 @@ func (e *Emulator) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if len(chunk) == 0 && logPath == "" {
-				cur := e.PodRunner.Logs(ns, podName)
+				cur := readInMem()
 				if len(cur) > inMemOffset {
 					chunk = []byte(cur[inMemOffset:])
 					inMemOffset = len(cur)

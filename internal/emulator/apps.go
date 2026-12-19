@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -306,6 +307,19 @@ func launchSingleDeclaredApp(ctx context.Context, c client.Client, cfg Config, a
 			}},
 		},
 	}
+	// Delete any stale Pod left in retained etcd from a prior emulator run so PodRunner
+	// launches a fresh process for this run.
+	var stale corev1.Pod
+	if err := c.Get(ctx, client.ObjectKey{Namespace: cfg.Namespace, Name: podName}, &stale); err == nil {
+		zero := int64(0)
+		_ = c.Delete(ctx, &stale, &client.DeleteOptions{GracePeriodSeconds: &zero})
+		for i := 0; i < 40; i++ {
+			if gErr := c.Get(ctx, client.ObjectKey{Namespace: cfg.Namespace, Name: podName}, &stale); apierrors.IsNotFound(gErr) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
 	if err := ensureCreate(ctx, c, pod); err != nil {
 		return fmt.Errorf("creating Pod for app %q: %w", app.Name, err)
 	}
@@ -364,11 +378,19 @@ func resolveAppLaunchSpec(cfg Config, app AppSpec, mode string, vc VarContext, p
 	var rawTarget ImageTarget
 	switch mode {
 	case ModeRelease:
-		t, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release)
-		if !ok {
-			return ImageTarget{}, nil, nil, 0, nil, fmt.Errorf("release artifact %q not found in imageMap", app.Artifact.Release)
+		if cfg.EffectiveSubstrate() == SubstrateK3s && app.Artifact.Exec != nil && len(app.Artifact.Exec.Command) > 0 {
+			rawTarget = ImageTarget{
+				Command: append([]string(nil), app.Artifact.Exec.Command...),
+				Workdir: app.Artifact.Exec.Workdir,
+				Env:     app.Artifact.Exec.Env,
+			}
+		} else {
+			t, ok := resolveImageTargetMap(cfg.ImageMap, app.Artifact.Release)
+			if !ok {
+				return ImageTarget{}, nil, nil, 0, nil, fmt.Errorf("release artifact %q not found in imageMap", app.Artifact.Release)
+			}
+			rawTarget = t
 		}
-		rawTarget = t
 	case ModeSource:
 		if app.Artifact.Source == nil || len(app.Artifact.Source.Command) == 0 {
 			return ImageTarget{}, nil, nil, 0, nil, fmt.Errorf("source command missing")

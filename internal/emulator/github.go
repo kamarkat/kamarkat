@@ -36,21 +36,22 @@ type ghInstallation struct {
 }
 
 type ghRepository struct {
-	ID               int64    `json:"id"`
-	NodeID           string   `json:"node_id"`
-	Name             string   `json:"name"`
-	FullName         string   `json:"full_name"`
-	HTMLURL          string   `json:"html_url"`
-	DefaultBranch    string   `json:"default_branch"`
-	Private          bool     `json:"private"`
-	Description      string   `json:"description,omitempty"`
-	InstallationID   int64    `json:"installation_id"`
-	ImmutableRelease bool     `json:"immutable_releases"`
-	SourceRepo       string   `json:"source_repo,omitempty"`
-	SourceRef        string   `json:"source_ref,omitempty"`
-	AllowedApps      []string `json:"allowed_apps,omitempty"`
-	BareDir          string   `json:"-"`
-	RunCounter       int      `json:"-"`
+	ID               int64                        `json:"id"`
+	NodeID           string                       `json:"node_id"`
+	Name             string                       `json:"name"`
+	FullName         string                       `json:"full_name"`
+	HTMLURL          string                       `json:"html_url"`
+	DefaultBranch    string                       `json:"default_branch"`
+	Private          bool                         `json:"private"`
+	Description      string                       `json:"description,omitempty"`
+	InstallationID   int64                        `json:"installation_id"`
+	ImmutableRelease bool                         `json:"immutable_releases"`
+	SourceRepo       string                       `json:"source_repo,omitempty"`
+	SourceRef        string                       `json:"source_ref,omitempty"`
+	AllowedApps      []string                     `json:"allowed_apps,omitempty"`
+	BranchRules      []GitHubBranchProtectionRule `json:"branch_rules,omitempty"`
+	BareDir          string                       `json:"-"`
+	RunCounter       int                          `json:"-"`
 }
 
 type ghPullRequest struct {
@@ -144,12 +145,20 @@ type ghRelease struct {
 }
 
 type ghTokenRecord struct {
-	InstallationID int64
-	UserLogin      string
-	AppID          string
-	Scoped         bool
-	IsActions      bool
-	RepoIDs        []int64
+	InstallationID int64             `json:"installationId"`
+	UserLogin      string            `json:"userLogin,omitempty"`
+	AppID          string            `json:"appId,omitempty"`
+	Scoped         bool              `json:"scoped,omitempty"`
+	IsActions      bool              `json:"isActions,omitempty"`
+	RepoIDs        []int64           `json:"repoIds,omitempty"`
+	Permissions    map[string]string `json:"permissions,omitempty"`
+	ExpiresAt      time.Time         `json:"expiresAt,omitempty"`
+}
+
+type ghExtraApp struct {
+	AppID  string
+	Slug   string
+	PubKey *rsa.PublicKey
 }
 
 type ghAppAccessRecord struct {
@@ -179,11 +188,27 @@ type GitHubServer struct {
 	clientID      string
 	clientSecret  string
 	appPubKey     *rsa.PublicKey
+	extraApps     map[string]*ghExtraApp
 	webhookSecret string
 	webhookName   string
 	webhookSource ResolvedWebhook
 	callbackURL   string
 	appOrigin     string
+
+	defaultTokenTTL    time.Duration
+	tokenWakeCheckStep time.Duration
+
+	tokenMu          sync.Mutex
+	secretMu         sync.Mutex
+	tokenCancel      context.CancelFunc
+	tokenWG          sync.WaitGroup
+	repoTokenCancel  context.CancelFunc
+	repoTokenWG      sync.WaitGroup
+	tokenSpecs       []ghDeclaredTokenSpec
+	activeTokens     map[string]*ghActiveToken
+	activeRepoTokens map[string]*ghActiveRepoToken
+	tokenFiles       map[string]string
+	repoTokenPoll    time.Duration
 
 	APIURL     string
 	WebURL     string
@@ -250,6 +275,24 @@ func validateGitHubConfig(cfg Config) error {
 			seenInst[o.InstallationID] = true
 		}
 	}
+	if cfg.GitHub.TokenTTLSeconds < 0 {
+		return fmt.Errorf("github.tokenTtlSeconds (%d) must be >= 0", cfg.GitHub.TokenTTLSeconds)
+	}
+	primaryAppID := strings.TrimSpace(cfg.GitHub.AppID)
+	if primaryAppID == "" {
+		primaryAppID = "1"
+	}
+	knownApps := map[string]bool{primaryAppID: true}
+	for i, a := range cfg.GitHub.Apps {
+		aid := strings.TrimSpace(a.AppID)
+		if aid == "" || strings.ContainsAny(aid, "|, \t\r\n") {
+			return fmt.Errorf("github.apps[%d].appId %q must be non-empty without whitespace, '|', or ','", i, a.AppID)
+		}
+		if knownApps[aid] {
+			return fmt.Errorf("duplicate github appId %q in github.apps[%d]", aid, i)
+		}
+		knownApps[aid] = true
+	}
 	seenRepos := map[string]bool{}
 	for i, r := range cfg.GitHub.Repositories {
 		owner := strings.TrimSpace(r.Owner)
@@ -265,6 +308,41 @@ func validateGitHubConfig(cfg Config) error {
 			return fmt.Errorf("duplicate github.repositories entry %q", owner+"/"+repo)
 		}
 		seenRepos[key] = true
+		for j, pb := range r.ProtectedBranches {
+			for k, aid := range pb.AllowedApps {
+				clean := strings.TrimSpace(aid)
+				if clean == "" || strings.ContainsAny(clean, "|, \t\r\n") {
+					return fmt.Errorf("github.repositories[%d].protectedBranches[%d].allowedApps[%d] %q must be non-empty without whitespace, '|', or ','", i, j, k, aid)
+				}
+			}
+		}
+	}
+	seenTokens := map[string]bool{}
+	for i, t := range cfg.GitHub.Tokens {
+		tName := strings.TrimSpace(t.Name)
+		if !dbKeyPattern.MatchString(tName) {
+			return fmt.Errorf("github.tokens[%d].name %q must match [a-zA-Z0-9_-]{1,32}", i, t.Name)
+		}
+		if seenTokens[tName] {
+			return fmt.Errorf("duplicate github.tokens entry %q", tName)
+		}
+		seenTokens[tName] = true
+		if t.TTLSeconds < 0 {
+			return fmt.Errorf("github.tokens[%d].ttlSeconds (%d) must be >= 0", i, t.TTLSeconds)
+		}
+		if aid := strings.TrimSpace(t.AppID); aid != "" && !knownApps[aid] {
+			return fmt.Errorf("github.tokens[%d].appId %q must match github.appId or an entry in github.apps", i, t.AppID)
+		}
+		if (strings.TrimSpace(t.SecretName) == "") != (strings.TrimSpace(t.SecretKey) == "") {
+			return fmt.Errorf("github.tokens[%d] must specify both secretName and secretKey, or neither", i)
+		}
+		for permKey, permVal := range t.Permissions {
+			switch strings.ToLower(strings.TrimSpace(permVal)) {
+			case "read", "write", "none":
+			default:
+				return fmt.Errorf("github.tokens[%d].permissions[%s] %q must be read, write, or none", i, permKey, permVal)
+			}
+		}
 	}
 	return nil
 }
@@ -298,6 +376,14 @@ func StartGitHubServer(ctx context.Context, cfg Config, stateDir string, vc VarC
 		if err != nil {
 			return nil, fmt.Errorf("parsing github.privateKey: %w", err)
 		}
+	}
+	extraApps, err := resolveExtraGitHubApps(cfg.GitHub.Apps, resolve)
+	if err != nil {
+		return nil, err
+	}
+	defaultTTL := time.Hour
+	if cfg.GitHub.TokenTTLSeconds > 0 {
+		defaultTTL = time.Duration(cfg.GitHub.TokenTTLSeconds) * time.Second
 	}
 	baseDir := filepath.Join(stateDir, "github")
 	if err := os.MkdirAll(filepath.Join(baseDir, "repos"), 0o755); err != nil {
@@ -343,13 +429,17 @@ func StartGitHubServer(ctx context.Context, cfg Config, stateDir string, vc VarC
 		appID:         appID,
 		slug:          slug,
 		clientID:      clientID,
-		clientSecret:  clientSecret,
-		appPubKey:     pubKey,
-		webhookSecret: whSecret,
-		webhookName:   whName,
-		callbackURL:   "",
-		appOrigin:     strings.TrimSpace(cfg.AppOrigin),
-		events:        events,
+		clientSecret:    clientSecret,
+		appPubKey:       pubKey,
+		extraApps:       extraApps,
+		webhookSecret:   whSecret,
+		webhookName:     whName,
+		callbackURL:     "",
+		appOrigin:       strings.TrimSpace(cfg.AppOrigin),
+		defaultTokenTTL: defaultTTL,
+		events:          events,
+		activeTokens:    map[string]*ghActiveToken{},
+		tokenFiles:      map[string]string{},
 		nextSeq:       2000,
 		installations: map[int64]*ghInstallation{},
 		orgToInstall:  map[string]int64{},
@@ -377,6 +467,11 @@ func StartGitHubServer(ctx context.Context, cfg Config, stateDir string, vc VarC
 
 	srv.mu.Lock()
 	if err := srv.reconcileConfigLocked(cfg, vc); err != nil {
+		srv.mu.Unlock()
+		scancel()
+		return nil, err
+	}
+	if err := srv.initDeclaredTokensLocked(cfg); err != nil {
 		srv.mu.Unlock()
 		scancel()
 		return nil, err
@@ -464,6 +559,10 @@ func (g *GitHubServer) ApplyConfig(cfg Config, vc VarContext, gwURL string, hook
 			return fmt.Errorf("parsing github.privateKey: %w", err)
 		}
 	}
+	extraApps, err := resolveExtraGitHubApps(cfg.GitHub.Apps, resolve)
+	if err != nil {
+		return err
+	}
 	cbURL, err := resolve(cfg.GitHub.CallbackURL)
 	if err != nil {
 		return fmt.Errorf("github.callbackUrl: %w", err)
@@ -500,6 +599,12 @@ func (g *GitHubServer) ApplyConfig(cfg Config, vc VarContext, gwURL string, hook
 	if pubKey != nil {
 		g.appPubKey = pubKey
 	}
+	g.extraApps = extraApps
+	if cfg.GitHub.TokenTTLSeconds > 0 {
+		g.defaultTokenTTL = time.Duration(cfg.GitHub.TokenTTLSeconds) * time.Second
+	} else {
+		g.defaultTokenTTL = time.Hour
+	}
 	if gwURL != "" {
 		g.gatewayURL = gwURL
 	}
@@ -529,6 +634,9 @@ func (g *GitHubServer) ApplyConfig(cfg Config, vc VarContext, gwURL string, hook
 	if err := g.reconcileConfigLocked(cfg, vc); err != nil {
 		return err
 	}
+	if err := g.initDeclaredTokensLocked(cfg); err != nil {
+		return err
+	}
 	return g.saveStateLocked()
 }
 
@@ -536,6 +644,11 @@ func (g *GitHubServer) Close() {
 	if g == nil {
 		return
 	}
+	g.StopTokenRenewers()
+	if g.repoTokenCancel != nil {
+		g.repoTokenCancel()
+	}
+	g.repoTokenWG.Wait()
 	if g.cancel != nil {
 		g.cancel()
 	}
@@ -791,7 +904,11 @@ func (g *GitHubServer) Restore(srcDir string) error {
 	if err := copyDirExcluding(srcDir, g.baseDir, map[string]bool{"shims": true, "work": true}); err != nil {
 		return err
 	}
-	return g.loadStateLocked()
+	if err := g.loadStateLocked(); err != nil {
+		return err
+	}
+	g.reapplyActiveTokensLocked()
+	return nil
 }
 
 func parseRSAPublicFromPrivatePEM(pemText string) (*rsa.PublicKey, error) {
@@ -828,12 +945,15 @@ func (g *GitHubServer) nextID() int64 {
 	return g.nextIDLocked()
 }
 
-// WebHandler serves GITHUB_WEB_URL OAuth / App installation flows.
+// WebHandler serves GITHUB_WEB_URL OAuth / App installation flows and Smart Git HTTP.
 func (g *GitHubServer) WebHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /login/oauth/authorize", g.handleOAuthAuthorize)
 	mux.HandleFunc("POST /login/oauth/access_token", g.handleOAuthAccessToken)
 	mux.HandleFunc("GET /apps/{slug}/installations/new", g.handleAppInstallNew)
+	mux.HandleFunc("GET /{owner}/{repo}/info/refs", g.handleSmartGitHTTP)
+	mux.HandleFunc("POST /{owner}/{repo}/git-upload-pack", g.handleSmartGitHTTP)
+	mux.HandleFunc("POST /{owner}/{repo}/git-receive-pack", g.handleSmartGitHTTP)
 	return mux
 }
 
@@ -994,6 +1114,8 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("GET /repos/{owner}/{repo}", g.handleGetRepo)
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/immutable-releases", g.handleImmutableReleases)
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/branches/{branch}/protection", g.handleBranchProtection)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/branches/{branch}/protection", g.handleGetBranchProtection)
+	mux.HandleFunc("DELETE /repos/{owner}/{repo}/branches/{branch}/protection", g.handleDeleteBranchProtection)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/contents/{path...}", g.handleGetContents)
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/contents/{path...}", g.handlePutContents)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/heads/{branch...}", g.handleGetBranchRef)
@@ -1033,43 +1155,43 @@ func (g *GitHubServer) verifyAppJWTIssuer(r *http.Request) (string, bool) {
 	if !ok || strings.TrimSpace(tokStr) == "" {
 		return "", false
 	}
-	allowedIssuer := func(iss string) bool {
-		if iss == g.appID {
-			return true
-		}
-		g.mu.RLock()
-		defer g.mu.RUnlock()
-		return g.isKnownAppLocked(iss)
+	parser := jwt.NewParser()
+	unverifiedTok, _, err := parser.ParseUnverified(tokStr, jwt.MapClaims{})
+	if err != nil {
+		return "", false
 	}
-	if g.appPubKey == nil {
-		// Unverified parse only when consumer omitted github.privateKey in manifest.
-		parser := jwt.NewParser()
-		tok, _, err := parser.ParseUnverified(tokStr, jwt.MapClaims{})
-		if err != nil {
-			return "", false
-		}
-		claims, ok := tok.Claims.(jwt.MapClaims)
-		if !ok {
-			return "", false
-		}
-		iss, _ := claims["iss"].(string)
-		return iss, allowedIssuer(iss)
+	unverifiedClaims, ok := unverifiedTok.Claims.(jwt.MapClaims)
+	if !ok {
+		return "", false
+	}
+	iss, _ := unverifiedClaims["iss"].(string)
+
+	g.mu.RLock()
+	known := g.isKnownAppLocked(iss)
+	var verifyKey *rsa.PublicKey
+	if ea := g.extraApps[iss]; ea != nil && ea.PubKey != nil {
+		verifyKey = ea.PubKey
+	} else {
+		verifyKey = g.appPubKey
+	}
+	g.mu.RUnlock()
+	if !known {
+		return "", false
+	}
+	if verifyKey == nil {
+		// Unverified parse only when consumer omitted privateKey in manifest.
+		return iss, true
 	}
 	tok, err := jwt.Parse(tokStr, func(t *jwt.Token) (any, error) {
 		if t.Method.Alg() != jwt.SigningMethodRS256.Alg() {
 			return nil, fmt.Errorf("unexpected alg %s", t.Method.Alg())
 		}
-		return g.appPubKey, nil
+		return verifyKey, nil
 	})
 	if err != nil || !tok.Valid {
 		return "", false
 	}
-	claims, ok := tok.Claims.(jwt.MapClaims)
-	if !ok {
-		return "", false
-	}
-	iss, _ := claims["iss"].(string)
-	return iss, allowedIssuer(iss)
+	return iss, true
 }
 
 func (g *GitHubServer) isKnownAppLocked(appID string) bool {
@@ -1077,6 +1199,9 @@ func (g *GitHubServer) isKnownAppLocked(appID string) bool {
 		return false
 	}
 	if appID == g.appID {
+		return true
+	}
+	if _, ok := g.extraApps[appID]; ok {
 		return true
 	}
 	if _, ok := g.appAccess[appID]; ok {
@@ -1148,6 +1273,10 @@ func (g *GitHubServer) authorizeToken(r *http.Request, repo *ghRepository) (ghTo
 		g.mu.RUnlock()
 		return ghTokenRecord{}, false
 	}
+	if !rec.ExpiresAt.IsZero() && !time.Now().UTC().Before(rec.ExpiresAt) {
+		g.mu.RUnlock()
+		return ghTokenRecord{}, false
+	}
 	if repo != nil {
 		if rec.Scoped {
 			allowed := false
@@ -1185,20 +1314,40 @@ func (g *GitHubServer) mintActionsTokenLockedSafe(instID int64, repoIDs []int64)
 	return tok
 }
 
-func (g *GitHubServer) mintInstallationTokenLockedSafe(instID int64, appID string, scoped bool, repoIDs []int64) string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (g *GitHubServer) mintInstallationTokenLocked(instID int64, appID string, scoped bool, repoIDs []int64, perms map[string]string, ttl time.Duration) (string, time.Time) {
 	if appID == "" {
 		appID = g.appID
 	}
+	if ttl <= 0 {
+		ttl = g.defaultTokenTTL
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
+	}
+	var permsCopy map[string]string
+	if len(perms) > 0 {
+		permsCopy = make(map[string]string, len(perms))
+		for k, v := range perms {
+			permsCopy[strings.ToLower(strings.TrimSpace(k))] = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	expAt := time.Now().UTC().Add(ttl)
 	tok := "ghs_" + randomHexToken(12)
 	g.tokens[tok] = ghTokenRecord{
 		InstallationID: instID,
 		AppID:          appID,
 		Scoped:         scoped,
 		RepoIDs:        append([]int64(nil), repoIDs...),
+		Permissions:    permsCopy,
+		ExpiresAt:      expAt,
 	}
-	return tok
+	return tok, expAt
+}
+
+func (g *GitHubServer) mintInstallationTokenLockedSafe(instID int64, appID string, scoped bool, repoIDs []int64, perms map[string]string) (string, time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.mintInstallationTokenLocked(instID, appID, scoped, repoIDs, perms, 0)
 }
 
 func (g *GitHubServer) lookupRepo(owner, repo string) (*ghRepository, bool) {
@@ -1209,13 +1358,22 @@ func (g *GitHubServer) lookupRepo(owner, repo string) (*ghRepository, bool) {
 }
 
 func (g *GitHubServer) handleGetApp(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.verifyAppJWTIssuer(r); !ok {
+	iss, ok := g.verifyAppJWTIssuer(r)
+	if !ok {
 		writeJSONResp(w, http.StatusUnauthorized, map[string]string{"message": "invalid App JWT"})
 		return
 	}
+	id := g.appID
+	slug := g.slug
+	g.mu.RLock()
+	if ea := g.extraApps[iss]; ea != nil {
+		id = ea.AppID
+		slug = ea.Slug
+	}
+	g.mu.RUnlock()
 	writeJSONResp(w, http.StatusOK, map[string]any{
-		"id":     g.appID,
-		"slug":   g.slug,
+		"id":     id,
+		"slug":   slug,
 		"events": []string{"release", "pull_request", "workflow_run", "check_run"},
 		"permissions": map[string]string{
 			"administration": "write",
@@ -1265,8 +1423,9 @@ func (g *GitHubServer) handleCreateInstallationToken(w http.ResponseWriter, r *h
 		return
 	}
 	var body struct {
-		RepositoryIDs []int64  `json:"repository_ids"`
-		Repositories  []string `json:"repositories"`
+		RepositoryIDs []int64           `json:"repository_ids"`
+		Repositories  []string          `json:"repositories"`
+		Permissions   map[string]string `json:"permissions"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
@@ -1308,11 +1467,15 @@ func (g *GitHubServer) handleCreateInstallationToken(w http.ResponseWriter, r *h
 	}
 	g.mu.RUnlock()
 
-	tok := g.mintInstallationTokenLockedSafe(id, appID, scoped, granted)
-	writeJSONResp(w, http.StatusCreated, map[string]any{
+	tok, expAt := g.mintInstallationTokenLockedSafe(id, appID, scoped, granted, body.Permissions)
+	resp := map[string]any{
 		"token":      tok,
-		"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
-	})
+		"expires_at": expAt.Format(time.RFC3339),
+	}
+	if len(body.Permissions) > 0 {
+		resp["permissions"] = body.Permissions
+	}
+	writeJSONResp(w, http.StatusCreated, resp)
 }
 
 func (g *GitHubServer) handleListUserInstallations(w http.ResponseWriter, r *http.Request) {
@@ -1437,6 +1600,10 @@ func (g *GitHubServer) handleCreateOrgRepo(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	var repoAllowedApps []string
+	if inst := g.installations[instID]; inst != nil && len(inst.AllowedApps) > 0 {
+		repoAllowedApps = append([]string(nil), inst.AllowedApps...)
+	}
 	id := g.nextIDLocked()
 	repo := &ghRepository{
 		ID:             id,
@@ -1448,10 +1615,14 @@ func (g *GitHubServer) handleCreateOrgRepo(w http.ResponseWriter, r *http.Reques
 		Private:        body.Private,
 		Description:    body.Description,
 		InstallationID: instID,
+		AllowedApps:    repoAllowedApps,
 		BareDir:        bareDir,
 	}
+	_ = ensureBareRepoHookAndRules(bareDir, nil)
 	g.repos[key] = repo
 	g.reposByID[id] = repo
+	g.grantRepoAppAccessLocked(repoAllowedApps, key, instID)
+	_ = g.saveStateLocked()
 	g.mu.Unlock()
 
 	writeJSONResp(w, http.StatusCreated, repoJSON(repo))
@@ -1496,7 +1667,126 @@ func (g *GitHubServer) handleBranchProtection(w http.ResponseWriter, r *http.Req
 		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, map[string]any{"enabled": true})
+	branch := strings.TrimSpace(r.PathValue("branch"))
+	if branch == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]string{"message": "branch is required"})
+		return
+	}
+	var body struct {
+		AllowForcePushes *bool `json:"allow_force_pushes"`
+		AllowDeletions   *bool `json:"allow_deletions"`
+		LockBranch       *bool `json:"lock_branch"`
+		Restrictions     *struct {
+			Apps []string `json:"apps"`
+		} `json:"restrictions"`
+		AllowedApps []string `json:"allowed_apps"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	var allowedApps []string
+	if body.Restrictions != nil && len(body.Restrictions.Apps) > 0 {
+		allowedApps = append(allowedApps, body.Restrictions.Apps...)
+	} else if len(body.AllowedApps) > 0 {
+		allowedApps = append(allowedApps, body.AllowedApps...)
+	}
+	rule := GitHubBranchProtectionRule{
+		Pattern:         branch,
+		AllowForcePush:  body.AllowForcePushes != nil && *body.AllowForcePushes,
+		AllowDeletion:   body.AllowDeletions != nil && *body.AllowDeletions,
+		PushPermissions: "write",
+		AllowedApps:     allowedApps,
+	}
+	if body.LockBranch != nil && *body.LockBranch {
+		rule.PushPermissions = "__locked__"
+	}
+
+	g.mu.Lock()
+	replaced := false
+	for i := range repo.BranchRules {
+		if repo.BranchRules[i].Pattern == branch {
+			repo.BranchRules[i] = rule
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		repo.BranchRules = append(repo.BranchRules, rule)
+	}
+	_ = ensureBareRepoHookAndRules(repo.BareDir, repo.BranchRules)
+	_ = g.saveStateLocked()
+	g.mu.Unlock()
+
+	resp := map[string]any{
+		"enabled":            true,
+		"branch":             branch,
+		"allow_force_pushes": map[string]bool{"enabled": rule.AllowForcePush},
+		"allow_deletions":    map[string]bool{"enabled": rule.AllowDeletion},
+	}
+	if len(rule.AllowedApps) > 0 {
+		resp["restrictions"] = map[string]any{"apps": rule.AllowedApps}
+	}
+	writeJSONResp(w, http.StatusOK, resp)
+}
+
+func (g *GitHubServer) handleGetBranchProtection(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	branch := strings.TrimSpace(r.PathValue("branch"))
+	g.mu.RLock()
+	var found *GitHubBranchProtectionRule
+	for i := range repo.BranchRules {
+		if repo.BranchRules[i].Pattern == branch {
+			cp := repo.BranchRules[i]
+			found = &cp
+			break
+		}
+	}
+	g.mu.RUnlock()
+	if found == nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Branch not protected"})
+		return
+	}
+	resp := map[string]any{
+		"enabled":            true,
+		"branch":             branch,
+		"allow_force_pushes": map[string]bool{"enabled": found.AllowForcePush},
+		"allow_deletions":    map[string]bool{"enabled": found.AllowDeletion},
+	}
+	if len(found.AllowedApps) > 0 {
+		resp["restrictions"] = map[string]any{"apps": found.AllowedApps}
+	}
+	writeJSONResp(w, http.StatusOK, resp)
+}
+
+func (g *GitHubServer) handleDeleteBranchProtection(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	branch := strings.TrimSpace(r.PathValue("branch"))
+	g.mu.Lock()
+	filtered := repo.BranchRules[:0]
+	for _, rule := range repo.BranchRules {
+		if rule.Pattern != branch {
+			filtered = append(filtered, rule)
+		}
+	}
+	repo.BranchRules = filtered
+	_ = ensureBareRepoHookAndRules(repo.BareDir, repo.BranchRules)
+	_ = g.saveStateLocked()
+	g.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (g *GitHubServer) handleGetContents(w http.ResponseWriter, r *http.Request) {
@@ -1545,7 +1835,8 @@ func (g *GitHubServer) handlePutContents(w http.ResponseWriter, r *http.Request)
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	if _, authOK := g.authorizeToken(r, repo); !authOK {
+	rec, authOK := g.authorizeToken(r, repo)
+	if !authOK {
 		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 		return
 	}
@@ -1563,6 +1854,10 @@ func (g *GitHubServer) handlePutContents(w http.ResponseWriter, r *http.Request)
 	branch := body.Branch
 	if branch == "" {
 		branch = repo.DefaultBranch
+	}
+	if okWrite, status, msg := g.authorizeBranchWrite(repo, rec, branch, false, false); !okWrite {
+		writeJSONResp(w, status, map[string]string{"message": msg})
+		return
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(body.Content, "\n", ""))
 	if err != nil {
@@ -1629,7 +1924,8 @@ func (g *GitHubServer) handleCreateRef(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	if _, authOK := g.authorizeToken(r, repo); !authOK {
+	rec, authOK := g.authorizeToken(r, repo)
+	if !authOK {
 		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 		return
 	}
@@ -1640,6 +1936,13 @@ func (g *GitHubServer) handleCreateRef(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Ref == "" || body.SHA == "" {
 		writeJSONResp(w, http.StatusBadRequest, map[string]string{"message": "ref and sha required"})
 		return
+	}
+	if strings.HasPrefix(body.Ref, "refs/heads/") {
+		branch := strings.TrimPrefix(body.Ref, "refs/heads/")
+		if okWrite, status, msg := g.authorizeBranchWrite(repo, rec, branch, false, false); !okWrite {
+			writeJSONResp(w, status, map[string]string{"message": msg})
+			return
+		}
 	}
 	if _, err := g.gitStdout(repo.BareDir, "update-ref", body.Ref, body.SHA); err != nil {
 		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
@@ -1657,7 +1960,8 @@ func (g *GitHubServer) handleUpdateBranchRef(w http.ResponseWriter, r *http.Requ
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	if _, authOK := g.authorizeToken(r, repo); !authOK {
+	rec, authOK := g.authorizeToken(r, repo)
+	if !authOK {
 		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 		return
 	}
@@ -1673,11 +1977,19 @@ func (g *GitHubServer) handleUpdateBranchRef(w http.ResponseWriter, r *http.Requ
 	ref := "refs/heads/" + branch
 	beforeOut, _ := g.gitStdout(repo.BareDir, "rev-parse", ref)
 	beforeSHA := strings.TrimSpace(beforeOut)
-	if !body.Force && beforeSHA != "" {
+	isNonFF := false
+	if beforeSHA != "" {
 		if _, err := g.gitStdout(repo.BareDir, "merge-base", "--is-ancestor", beforeSHA, body.SHA); err != nil {
-			writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "Update is not a fast forward"})
-			return
+			isNonFF = true
 		}
+	}
+	if okWrite, status, msg := g.authorizeBranchWrite(repo, rec, branch, isNonFF, false); !okWrite {
+		writeJSONResp(w, status, map[string]string{"message": msg})
+		return
+	}
+	if !body.Force && isNonFF {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "Update is not a fast forward"})
+		return
 	}
 	if _, err := g.gitStdout(repo.BareDir, "update-ref", ref, body.SHA); err != nil {
 		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
@@ -3021,6 +3333,11 @@ func (g *GitHubServer) reconcileConfigLocked(cfg Config, vc VarContext) error {
 			}
 			if len(rc.AllowedApps) > 0 {
 				existing.AllowedApps = append([]string(nil), rc.AllowedApps...)
+				g.grantRepoAppAccessLocked(rc.AllowedApps, key, instID)
+			}
+			if len(rc.ProtectedBranches) > 0 {
+				existing.BranchRules = append([]GitHubBranchProtectionRule(nil), rc.ProtectedBranches...)
+				_ = ensureBareRepoHookAndRules(existing.BareDir, existing.BranchRules)
 			}
 			continue
 		}
@@ -3061,28 +3378,33 @@ func (g *GitHubServer) reconcileConfigLocked(cfg Config, vc VarContext) error {
 			SourceRepo:     sourceRepo,
 			SourceRef:      sourceRef,
 			AllowedApps:    append([]string(nil), rc.AllowedApps...),
+			BranchRules:    append([]GitHubBranchProtectionRule(nil), rc.ProtectedBranches...),
 			BareDir:        bareDir,
 		}
+		_ = ensureBareRepoHookAndRules(bareDir, repo.BranchRules)
 		g.repos[key] = repo
 		g.reposByID[id] = repo
-
-		for _, appID := range rc.AllowedApps {
-			a := strings.TrimSpace(appID)
-			if a == "" {
-				continue
-			}
-			rec := g.appAccess[a]
-			if rec == nil {
-				rec = &ghAppAccessRecord{AppID: a, InstallationID: instID, Repos: map[string]bool{}}
-				g.appAccess[a] = rec
-			}
-			if rec.Repos == nil {
-				rec.Repos = map[string]bool{}
-			}
-			rec.Repos[key] = true
-		}
+		g.grantRepoAppAccessLocked(rc.AllowedApps, key, instID)
 	}
 	return nil
+}
+
+func (g *GitHubServer) grantRepoAppAccessLocked(allowedApps []string, repoKey string, instID int64) {
+	for _, appID := range allowedApps {
+		a := strings.TrimSpace(appID)
+		if a == "" {
+			continue
+		}
+		rec := g.appAccess[a]
+		if rec == nil {
+			rec = &ghAppAccessRecord{AppID: a, InstallationID: instID, Repos: map[string]bool{}}
+			g.appAccess[a] = rec
+		}
+		if rec.Repos == nil {
+			rec.Repos = map[string]bool{}
+		}
+		rec.Repos[repoKey] = true
+	}
 }
 
 func (g *GitHubServer) pushSourceCommitToBareLocked(sourceRepo, ref, bareDir, targetBranch string) (string, string, error) {

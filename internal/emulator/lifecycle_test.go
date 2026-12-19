@@ -19,7 +19,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	computev1alpha1 "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/api/v1alpha1"
@@ -1272,6 +1275,58 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 	if tokAfterErr := readTok(); tokAfterErr != tok2 {
 		t.Fatalf("expected existing valid token preserved on failed renewal, got %q != %q", tokAfterErr, tok2)
 	}
+}
+
+func TestRenewPodIdentityTokenReactsToPastWallClockDeadline(t *testing.T) {
+	tmp := t.TempDir()
+	tokenFile := filepath.Join(tmp, "identity", "token")
+	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("initial-expired-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "serviceaccounts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "token" {
+			return false, nil, nil
+		}
+		return true, &authenticationv1.TokenRequest{
+			Status: authenticationv1.TokenRequestStatus{
+				Token:               "fresh-wallclock-token",
+				ExpirationTimestamp: metav1.NewTime(time.Now().Add(600 * time.Second)),
+			},
+		}, nil
+	})
+
+	events := NewEventLog(32)
+	r := &PodRunner{
+		Clientset:          cs,
+		Events:             events,
+		tokenWakeCheckStep: 25 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	procDone := make(chan struct{})
+	defer close(procDone)
+
+	// Simulate an already-expired 600s token (e.g. macOS woke from sleep past half-life/exp):
+	// renewPodIdentityToken must NOT sleep 300s; it must renew on the very first wall-clock check.
+	expiredAt := time.Now().Add(-2 * time.Minute)
+	go r.renewPodIdentityToken(ctx, procDone, tokenFile, "default", "ej-pod-1", "sandbox-1", "default", "uid-1", "kakt-gateway", 600, expiredAt)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(tokenFile)
+		if err == nil && string(raw) == "fresh-wallclock-token" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(tokenFile)
+	t.Fatalf("expected immediate wall-clock renewal after sleep/expiry, got %q", string(raw))
 }
 
 func TestProductDevFixesP1P2P3P7(t *testing.T) {

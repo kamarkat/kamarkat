@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kamarkat/kamarkat/internal/kakt-cli/binaries"
@@ -26,11 +28,61 @@ type LocalPKI struct {
 	ServerCertPath string
 	ServerKeyPath  string
 	CACertPEM      []byte
+	CABundlePEM    []byte
+	ServerCertPEM  []byte
+	ServerKeyPEM   []byte
+
+	caCert *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+}
+
+// IssueHostCert mints an ephemeral leaf certificate signed by this LocalPKI's CA
+// for host MITM interception (IP literal or DNS name).
+func (p *LocalPKI) IssueHostCert(host string) (tls.Certificate, error) {
+	if p == nil || p.caCert == nil || p.caKey == nil {
+		return tls.Certificate{}, fmt.Errorf("local PKI CA not initialized")
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serialLeaf, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	now := time.Now().Add(-1 * time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: serialLeaf,
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    now,
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else if host != "" {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, &leafKey.PublicKey, p.caKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
 // GenerateLocalPKI mints an isolated ECDSA Root CA and wildcard leaf cert
 // inside dir (mkcert-compatible local trust without requiring external mkcert).
 func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) {
+	return GenerateLocalPKIWithSANs(dir, instanceID, previewDomain, nil, nil)
+}
+
+// GenerateLocalPKIWithSANs mints a Root CA and leaf cert with additional DNS/IP SANs (used for k3s nodeIP / cluster services).
+func GenerateLocalPKIWithSANs(dir, instanceID, previewDomain string, extraDNS []string, extraIPs []net.IP) (*LocalPKI, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating PKI dir: %w", err)
 	}
@@ -68,6 +120,9 @@ func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) 
 	if previewDomain != "" {
 		dnsNames = append(dnsNames, previewDomain, "*."+previewDomain)
 	}
+	dnsNames = append(dnsNames, extraDNS...)
+	ipAddrs := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	ipAddrs = append(ipAddrs, extraIPs...)
 	leafTmpl := &x509.Certificate{
 		SerialNumber: serialLeaf,
 		Subject:      pkix.Name{CommonName: "kakt-emu-" + instanceID},
@@ -76,7 +131,7 @@ func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) 
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		DNSNames:     dnsNames,
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		IPAddresses:  ipAddrs,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {
@@ -95,6 +150,10 @@ func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) 
 		ServerCertPath: filepath.Join(dir, "server.crt"),
 		ServerKeyPath:  filepath.Join(dir, "server.key"),
 		CACertPEM:      caPEM,
+		ServerCertPEM:  leafPEM,
+		ServerKeyPEM:   leafKeyPEM,
+		caCert:         caCert,
+		caKey:          caKey,
 	}
 	if err := os.WriteFile(pki.CACertPath, caPEM, 0o644); err != nil {
 		return nil, err
@@ -113,6 +172,7 @@ func GenerateLocalPKI(dir, instanceID, previewDomain string) (*LocalPKI, error) 
 		}
 	}
 	bundlePEM = append(bundlePEM, caPEM...)
+	pki.CABundlePEM = bundlePEM
 	if err := os.WriteFile(pki.CABundlePath, bundlePEM, 0o644); err != nil {
 		return nil, err
 	}

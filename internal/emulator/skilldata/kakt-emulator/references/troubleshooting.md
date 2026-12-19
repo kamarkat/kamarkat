@@ -29,7 +29,9 @@ All routes live on `$KAKT_EMU_URL`:
 | `GET /__emu/urls` | Current user-facing & platform URLs (`gatewayUrl`, `control`, `githubWebUrl`, `appUrls`, `databases`). |
 | `GET /__emu/events` | Stream/inspect recorded admission, auth, and `NetworkPolicyGuard` denial events. |
 | `GET /__emu/apps/{name}/logs` (`?tail=200&follow=true`) | Tail or stream persistent stdout/stderr logs for a declared app (`<stateDir>/logs/apps/<app>.log`). |
-| `GET /__emu/logs/{ns}/{pod}` | Fetch stdout/stderr captured from Process Workload Runner sandbox executions (`<stateDir>/logs/pods/<ns>/<pod>.log`). |
+| `GET /__emu/logs/{ns}/{pod}` | Fetch stdout/stderr captured from Process Workload Runner sandbox executions (`<stateDir>/logs/pods/<ns>/<pod>.log`) or kagent Actors (`<stateDir>/logs/actors/<ns>/<actor>.log`). |
+| `GET /__emu/logs/actors/{ns}/{name}` / `GET /__emu/actors/{ns}/{name}/logs` (`?tail=200&follow=true`) | Tail or stream persistent kagent Actor stdout/stderr logs (including exited Actors and crashed golden warmup containers). |
+| `GET /__emu/actors` | List kagent Actors and persisted Actor log files across `<stateDir>/logs/actors/`. |
 | `GET /__emu/census` | Check for leaked `EphemeralJob` / `PreviewAccess` resources (`"clean": true`). |
 | `POST /__emu/reset` | Delete transient test workloads inside the running instance. |
 | `POST /__emu/apps/{name}/restart` | Restart one declared `apps[]` workload on its preserved ports/routes without stopping other apps or platform state. |

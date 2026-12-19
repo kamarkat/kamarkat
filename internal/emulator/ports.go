@@ -14,23 +14,36 @@ import (
 	"strings"
 )
 
+type KagentPortPrefs struct {
+	Controller     int `json:"controller,omitempty"`
+	IdP            int `json:"idp,omitempty"`
+	ControlVirtual int `json:"controlVirtual,omitempty"`
+	AteAPI         int `json:"ateapi,omitempty"`
+	Router         int `json:"router,omitempty"`
+	CtrlKubeProxy  int `json:"ctrlKubeProxy,omitempty"`
+}
+
 type persistedPorts struct {
-	Control       int          `json:"control,omitempty"`
-	OIDC          int          `json:"oidc,omitempty"`
-	Gateway       int          `json:"gateway,omitempty"`
-	PreviewAppAPI int          `json:"previewAppApi,omitempty"`
-	PreviewHost   int          `json:"previewHost,omitempty"`
-	S3            int          `json:"s3,omitempty"`
-	WorkspaceSync int          `json:"workspaceSync,omitempty"`
-	AgentVault    int          `json:"agentVault,omitempty"`
-	OTLP          int          `json:"otlp,omitempty"`
-	Credits       int          `json:"credits,omitempty"`
-	Billing       int          `json:"billing,omitempty"`
-	OpenFGA       int          `json:"openfga,omitempty"`
-	GitHubAPI     int          `json:"githubApi,omitempty"`
-	GitHubWeb     int          `json:"githubWeb,omitempty"`
-	Postgres      int          `json:"postgres,omitempty"`
-	Apps          AppPortTable `json:"apps,omitempty"`
+	Control       int             `json:"control,omitempty"`
+	OIDC          int             `json:"oidc,omitempty"`
+	Gateway       int             `json:"gateway,omitempty"`
+	PreviewAppAPI int             `json:"previewAppApi,omitempty"`
+	PreviewHost   int             `json:"previewHost,omitempty"`
+	S3            int             `json:"s3,omitempty"`
+	WorkspaceSync int             `json:"workspaceSync,omitempty"`
+	AgentVault    int             `json:"agentVault,omitempty"`
+	OTLP          int             `json:"otlp,omitempty"`
+	Credits       int             `json:"credits,omitempty"`
+	Billing       int             `json:"billing,omitempty"`
+	OpenFGA       int             `json:"openfga,omitempty"`
+	GitHubAPI     int             `json:"githubApi,omitempty"`
+	GitHubWeb     int             `json:"githubWeb,omitempty"`
+	GitHubProxy   int             `json:"githubProxy,omitempty"`
+	OCIRegistry   int             `json:"ociRegistry,omitempty"`
+	Kagent        int             `json:"kagent,omitempty"`
+	KagentPorts   KagentPortPrefs `json:"kagentPorts,omitempty"`
+	Postgres      int             `json:"postgres,omitempty"`
+	Apps          AppPortTable    `json:"apps,omitempty"`
 }
 
 func loadPersistedPorts(stateDir string) persistedPorts {
@@ -58,7 +71,9 @@ func (p persistedPorts) servicePortSet() map[int]bool {
 	for _, port := range []int{
 		p.Control, p.OIDC, p.Gateway, p.PreviewAppAPI, p.PreviewHost,
 		p.S3, p.WorkspaceSync, p.AgentVault, p.OTLP, p.Credits,
-		p.Billing, p.OpenFGA, p.GitHubAPI, p.GitHubWeb, p.Postgres,
+		p.Billing, p.OpenFGA, p.GitHubAPI, p.GitHubWeb, p.GitHubProxy, p.OCIRegistry, p.Kagent, p.Postgres,
+		p.KagentPorts.Controller, p.KagentPorts.IdP, p.KagentPorts.ControlVirtual,
+		p.KagentPorts.AteAPI, p.KagentPorts.Router, p.KagentPorts.CtrlKubeProxy,
 	} {
 		if port > 0 {
 			out[port] = true

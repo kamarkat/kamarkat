@@ -46,8 +46,10 @@ type PostgresSupervisor struct {
 	Managed      bool
 	DataDir      string
 	Port         int
-	pgRoot       string
-	mu           sync.Mutex
+	pgRoot     string
+	listenHost string
+	k3sBounded bool
+	mu         sync.Mutex
 	cmd          *exec.Cmd
 	pgid         int
 	logs         *bytes.Buffer
@@ -249,7 +251,7 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 			Managed:      false,
 		}, nil
 	}
-	if len(dbKeys) == 0 && !cfg.Capabilities.Analytics {
+	if len(dbKeys) == 0 && !cfg.Capabilities.Analytics && !cfg.Capabilities.Kagent {
 		return nil, nil
 	}
 
@@ -294,11 +296,24 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		if out, err := initCmd.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("initdb failed (%w):\n%s", err, strings.TrimSpace(string(out)))
 		}
+		if cfg.EffectiveSubstrate() == SubstrateK3s {
+			hbaPath := filepath.Join(dataDir, "pg_hba.conf")
+			hbaExtra := "\n# Allow k3s pod CIDR (Cilium/Flannel) & guest node connections inside VM\nhost all all 10.42.0.0/16 trust\nhost all all 10.0.0.0/8 trust\n"
+			if f, fErr := os.OpenFile(hbaPath, os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
+				_, _ = f.WriteString(hbaExtra)
+				_ = f.Close()
+			}
+		}
 	} else {
 		// Remove stale lockfile from an unclean exit before booting postgres on the retained PGDATA.
 		_ = os.Remove(filepath.Join(dataDir, "postmaster.pid"))
 	}
 
+	prov, pErr := NewSubstrateProvider(cfg)
+	if pErr != nil {
+		return nil, pErr
+	}
+	listenHost := prov.PostgresListenHost()
 	sup := &PostgresSupervisor{
 		DatabaseURLs: make(map[string]string, len(dbKeys)),
 		DatabaseKeys: dbKeys,
@@ -309,6 +324,8 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		Port:         port,
 		pgRoot:       pgRoot,
 		credential:   cred,
+		listenHost:   listenHost,
+		k3sBounded:   prov.PostgresBounded(),
 		AdminURL:     fmt.Sprintf("postgres://kakt@127.0.0.1:%d/postgres?sslmode=disable", port),
 	}
 	if err := sup.startPGProcess(ctx); err != nil {
@@ -332,14 +349,27 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 func (s *PostgresSupervisor) startPGProcess(ctx context.Context) error {
 	logBuf := &bytes.Buffer{}
 	pgBin := filepath.Join(s.pgRoot, "bin", "postgres")
-	pgCmd := exec.Command(pgBin,
+	listenHost := s.listenHost
+	if listenHost == "" {
+		listenHost = "127.0.0.1"
+	}
+	args := []string{
 		"-D", s.DataDir,
-		"-h", "127.0.0.1",
+		"-h", listenHost,
 		"-p", strconv.Itoa(s.Port),
 		"-k", "", // Disable Unix domain sockets so deep stateDir paths never exceed sun_path limits
-		"-F",     // Skip fsync for ephemeral test speed
 		"-c", "max_connections=100",
-	)
+	}
+	if s.k3sBounded {
+		args = append(args,
+			"-c", "max_wal_size=256MB",
+			"-c", "wal_keep_size=64MB",
+			"-c", "shared_buffers=64MB",
+		)
+	} else {
+		args = append(args, "-F") // Skip fsync for ephemeral test speed
+	}
+	pgCmd := exec.Command(pgBin, args...)
 	pgCmd.Stdout = logBuf
 	pgCmd.Stderr = logBuf
 	attr := &syscall.SysProcAttr{Setpgid: true}

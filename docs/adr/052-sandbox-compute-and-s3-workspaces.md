@@ -6,7 +6,7 @@ the largest part — was invisible in the old title.*
 
 **Date:** 2026-08-23
 **Status:** Accepted (amended 2026-08-31, 2026-09-02, 2026-09-06, 2026-09-06b,
-2026-09-07, 2026-09-25, 2026-10-12). §§16–19 are
+2026-09-07, 2026-09-25, 2026-10-12, 2026-12-14). §§16–19 are
 normative contracts — durable work, control-plane availability, workspace
 durability, tenant isolation — not aspirational sections. **§19 is
 conditionally satisfied and is the one open approval gate.** It carries four
@@ -3114,6 +3114,66 @@ cannot bypass because the network policy gives the pod no other path off-node.
 The correct division, stated so it is not re-litigated: **agent-vault is a
 credential-injection convenience inside the trust boundary; the egress proxy is
 the trust boundary.** This is also why §19.3 forbids collapsing the two.
+
+**19.6.1 The kagent channel: Substrate egress credential injection (Amendment 2026-12-14).**
+
+Waypoint's agent runtime on kagent and Agent Substrate (Waypoint `services/agent-sdk/v2`) runs each
+session as a kagent Actor, not an `EphemeralJob` pod, and carries no agent-vault sidecar. For those
+Actors, **the Substrate egress gateway with a credential provider is the sole permitted credential
+channel.** agent-vault remains the channel for `EphemeralJob` sandbox pods. Every rule in §19.6
+applies unchanged to Actors:
+- no secret-valued environment variable;
+- no Secret mount;
+- no ExternalSecret targeting the workload;
+- placeholders where a library needs a value.
+
+How the channel works:
+- **Interception.** The gateway terminates TLS for the hostnames an `EgressPolicy` lists. The Actor
+  trusts the gateway CA through Substrate's projected trust bundle. In-cluster HTTP origins are allowed
+  where a service mesh secures transport.
+- **Injection.** The Actor sends the header with an inert placeholder (`kagent-credential-injected`).
+  The gateway replaces it with `prefix + secret` and never adds a header the request lacks. The Actor
+  never holds the value, so it is absent from snapshots.
+  - A tool therefore sends its standard credential header from its standard environment variable, as
+    the vendor's own client does (for example `Authorization: Bearer ${TAVILY_API_KEY}`). The workload
+    environment holds the placeholder.
+  - agent-vault overwrites a client-supplied header for `bearer` and `api-key` services, so the same
+    tool code runs unchanged in an `EphemeralJob` sandbox, with an inert value in that variable.
+- **Source.** The reference `kubernetes-secrets` credential provider reads Kubernetes Secrets in the
+  Agent's namespace at request time. These are the same Secrets ESO syncs from OpenBao: the source
+  chain is unchanged and only the reader differs.
+  - The provider is the only component with read access.
+  - Rotation is picked up by the gateway within five minutes (its credential cache), without
+    recompiling or restarting the Agent.
+  - A renewing writer must therefore replace a Secret at least five minutes before the credential
+    expires.
+- **The gateway is the trust boundary.** Unlike agent-vault, it runs outside the Actor and the Actor has
+  no other path off the node, so injection and the §19.3 boundary are one component and cannot be
+  bypassed by unsetting proxy variables.
+- **Default deny (closes §19.2 for Actors).** An Actor reaches only the origins its `EgressPolicy`
+  references list: exact scheme, host and port, and at most one wildcard label. That is the allowlist
+  §19.3 specified.
+- **Identity.** Calls to the Waypoint SDK carry an Actor JWT minted by ateapi (`actorJwt` on
+  `x-waypoint-sandbox-identity`), replacing `WAYPOINT_INTERNAL_TOKEN` for Actors.
+
+Mapping of every agent-vault service:
+
+| agent-vault service (v1) | Channel for kagent Actors |
+|---|---|
+| `ai-gateway`, bearer `AI_GATEWAY_KEY` | `authentication: {header: Authorization, prefix: "Bearer ", secretKeyRef}`; workload env `AI_GATEWAY_API_KEY: sk-proxy-managed` |
+| `waypoint-sdk`, `x-waypoint-internal-token` | `actorJwt` (audiences `waypoint-sdk`, `kagent-agent-info`) |
+| `github-api` (`api.github.com`), bearer `GITHUB_TOKEN` | `authentication: {header: Authorization, prefix: "Bearer ", secretKeyRef}` |
+| `github-git` (`github.com`), basic `x-access-token:GITHUB_TOKEN` | `authentication: {header: Authorization, prefix: "Basic ", secretKeyRef}` on a key holding `base64("x-access-token:" + token)`. GitHub documents only Basic for git over HTTPS with installation tokens. The renewing writer, or ESO's `target.template` for an OpenBao source, writes that key beside `token`. The workload sends `Authorization: Basic kagent-credential-injected`. |
+| `tavily`, `runpod` | `authentication: {header: Authorization, prefix: "Bearer ", secretKeyRef}` per origin |
+| `otel-collector`, `X-Scope-OrgID` = tenant | `authentication: {header: X-Scope-OrgID, secretKeyRef}` on the collector origin, the Secret holding the tenant id. The runtime sends `OTEL_EXPORTER_OTLP_HEADERS=X-Scope-OrgID=kagent-credential-injected`; the gateway replaces it, so the tenant stamp stays authoritative as in v1. |
+| `agent-pack` passthrough | Not needed: packs are an OCI image volume in the Actor. |
+| `app-renderer` passthrough | Not an Actor egress: the renderer and preview are view Actors reached through the SDK's proxy. |
+| `NO_PROXY` in-cluster hosts (Postgres, Redis, pack servers) | Not reachable: Actors call the SDK's HTTP routes only. |
+
+Platform needs for this channel:
+- ESO syncs each tool credential into the namespace of every Agent that references it.
+- The credential provider is granted read access to exactly those Secrets.
+- Renewed GitHub tokens carry both `token` and the `basic` key.
 
 ### 20. Platform version floor (Amendment 2026-09-06)
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -34,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	"github.com/kamarkat/kamarkat/internal/platform/gitproxy"
 	computev1alpha1 "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/api/v1alpha1"
 	ejoembedded "github.com/kamarkat/kamarkat/operators/ephemeral-job-operator/pkg/embedded"
 )
@@ -56,9 +59,15 @@ type Emulator struct {
 	Observability *ObservabilitySupervisor
 	Analytics     *AnalyticsSupervisor // ADR-123 capabilities.analytics; nil unless selected
 	GitHub        *GitHubServer        // Local GitHub stand-in (capabilities.github)
+	StandIns      *StandInSet          // Generic HTTP Bearer stand-ins (standIns[])
+	S3            *S3Supervisor        // Supervised versitygw v1.11.0 (capabilities.s3/kagent)
+	OCIRegistry   *OCIRegistry         // Local OCI Distribution registry (capabilities.ociRegistry/kagent)
+	Kagent        *KagentSupervisor    // Supervised kagent + substrate stack (capabilities.kagent)
 	PodRunner     *PodRunner
+	Apps          *AppProcessSupervisor // Supervised apps[] in substrate: k3s mode
 	NetGuard      *NetworkPolicyGuard
 	Webhooks      map[string]ResolvedWebhook
+	nodeIP        string
 
 	testEnv *envtest.Environment
 	servers []*http.Server
@@ -103,6 +112,43 @@ type snapshotState struct {
 func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) {
 	if err := ValidateConfig(cfg); err != nil {
 		return nil, fmt.Errorf("invalid emulator config: %w", err)
+	}
+	provider, err := NewSubstrateProvider(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("selecting substrate provider: %w", err)
+	}
+	isK3s := provider.IsK3s()
+	var (
+		resolvedKagent ResolvedKagentPaths
+		extraCRDs      []*apiextensionsv1.CustomResourceDefinition
+		nodeIP         string
+	)
+	if isK3s {
+		var ipErr error
+		nodeIP, ipErr = detectGuestNodeIP(cfg.NodeIP)
+		if ipErr != nil {
+			return nil, ipErr
+		}
+		if cfg.Capabilities.S3 || cfg.Capabilities.Kagent {
+			if _, ok := ResolveCachedVersityGW(cfg.S3); !ok {
+				return nil, fmt.Errorf("capabilities.s3/kagent requires versitygw v1.11.0 in cache")
+			}
+		}
+	} else if cfg.Capabilities.Kagent {
+		var kErr error
+		resolvedKagent, kErr = ResolveCachedKagentPaths(cfg.Kagent, cfg.S3)
+		if kErr != nil {
+			return nil, kErr
+		}
+		var cErr error
+		extraCRDs, cErr = LoadKagentCRDs(resolvedKagent)
+		if cErr != nil {
+			return nil, fmt.Errorf("loading kagent CRDs: %w", cErr)
+		}
+	} else if cfg.Capabilities.S3 {
+		if _, ok := ResolveCachedVersityGW(cfg.S3); !ok {
+			return nil, fmt.Errorf("capabilities.s3 requires versitygw v1.11.0 in cache (run `kakt emu fetch s3`)")
+		}
 	}
 	if stateDir == "" {
 		var err error
@@ -186,13 +232,30 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	_, _ = rand.Read(idBytes)
 	instanceID := hex.EncodeToString(idBytes)
 
-	pki, err := GenerateLocalPKI(filepath.Join(stateDir, "pki"), instanceID, cfg.PreviewDomain)
-	if err != nil {
-		return nil, err
+	var (
+		pkiErr   error
+		extraIPs []net.IP
+		extraDNS []string
+	)
+	if isK3s {
+		if parsed := net.ParseIP(nodeIP); parsed != nil {
+			extraIPs = append(extraIPs, parsed)
+		}
+		extraDNS = append(extraDNS,
+			"*."+cfg.PlatformNamespace+".svc.cluster.local",
+			"*."+cfg.Namespace+".svc.cluster.local",
+		)
 	}
-	assetsDir, err := ResolveEnvtestAssets()
-	if err != nil {
-		return nil, err
+	pki, pkiErr := GenerateLocalPKIWithSANs(filepath.Join(stateDir, "pki"), instanceID, cfg.PreviewDomain, extraDNS, extraIPs)
+	if pkiErr != nil {
+		return nil, pkiErr
+	}
+	var assetsDir string
+	if !isK3s {
+		assetsDir, err = ResolveEnvtestAssets()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	events := NewEventLog(500)
@@ -206,6 +269,8 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if err != nil {
 		return nil, err
 	}
+	gw.InstanceID = instanceID
+	gw.InstanceName = cfg.Name
 
 	baseHash := cfg.CanonicalHash()
 	appModes := make(map[string]string, len(cfg.Apps))
@@ -231,6 +296,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		appModes:       appModes,
 		callerGraph:    callerGraph,
 		snapshots:      map[string]snapshotState{},
+		nodeIP:         nodeIP,
 	}
 
 	pgSup, err := StartPostgresSupervisorWithPort(ctx, cfg, stateDir, resolvedExternalPG, savedPorts.Postgres, usedPorts)
@@ -242,53 +308,115 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		usedPorts[pgSup.Port] = true
 	}
 
-	// Start HTTP listeners, preferring saved ports on resume when free so
-	// developer-facing URLs stay stable across restarts.
-	oidcURL, oidcPort, oidcSrv, err := startHTTPPreferred(oidc.Handler(), savedPorts.OIDC, usedPorts)
+	// Start HTTP/HTTPS listeners. In substrate: k3s mode, platform services dual-bind loopback + nodeIP
+	// while AgentGateway binds fixed HTTPS port (default 8443) for Lima static forwarding (§A1.3, §A3.2).
+	bindHost := provider.BindHost(nodeIP)
+	oidcURL, oidcPort, oidcSrv, err := startHTTPDualBind(oidc.Handler(), savedPorts.OIDC, usedPorts, bindHost)
 	if err != nil {
+		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[oidcPort] = true
 	oidc.Issuer = oidcURL
 	emu.servers = append(emu.servers, oidcSrv)
 
-	gwURL, gwPort, gwSrv, err := startHTTPPreferred(gw.GatewayHandler(), savedPorts.Gateway, usedPorts)
+	var (
+		gwURL  string
+		gwPort int
+		gwSrv  *http.Server
+	)
+	if isK3s {
+		gwPort = cfg.GatewayPort
+		gwURL, gwSrv, err = startHTTPSExact(gw.GatewayHandler(), pki.ServerCertPath, pki.ServerKeyPath, gwPort)
+	} else {
+		gwURL, gwPort, gwSrv, err = startHTTPPreferred(gw.GatewayHandler(), savedPorts.Gateway, usedPorts)
+	}
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[gwPort] = true
-	s3URL, s3Port, s3Srv, err := startHTTPPreferred(gw.S3Handler(), savedPorts.S3, usedPorts)
-	if err != nil {
-		_ = emu.Stop()
-		return nil, err
+	var (
+		s3URL  string
+		s3Port int
+	)
+	if cfg.Capabilities.S3 || cfg.Capabilities.Kagent {
+		s3Cfg := cfg
+		if isK3s {
+			s3Cfg.S3.Buckets = append([]string(nil), cfg.S3.Buckets...)
+			for _, reqB := range []string{"kakt-assets", "ate-snapshots"} {
+				hasB := false
+				for _, b := range s3Cfg.S3.Buckets {
+					if b == reqB {
+						hasB = true
+						break
+					}
+				}
+				if !hasB {
+					s3Cfg.S3.Buckets = append(s3Cfg.S3.Buckets, reqB)
+				}
+			}
+		}
+		s3Sup, sErr := StartS3(ctx, s3Cfg, pki, stateDir, savedPorts.S3, usedPorts)
+		if sErr != nil {
+			_ = emu.Stop()
+			return nil, sErr
+		}
+		emu.S3 = s3Sup
+		s3URL = s3Sup.URL
+		s3Port = s3Sup.Port
+		usedPorts[s3Port] = true
+	} else {
+		var s3Srv *http.Server
+		s3URL, s3Port, s3Srv, err = startHTTPPreferred(gw.S3Handler(), savedPorts.S3, usedPorts)
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		usedPorts[s3Port] = true
+		emu.servers = append(emu.servers, s3Srv)
 	}
-	usedPorts[s3Port] = true
-	wsURL, wsPort, wsSrv, err := startHTTPPreferred(gw.WorkspaceSyncHandler(), savedPorts.WorkspaceSync, usedPorts)
+	if cfg.Capabilities.OCIRegistry || cfg.Capabilities.Kagent {
+		ociReg, rErr := NewOCIRegistry(stateDir)
+		if rErr != nil {
+			_ = emu.Stop()
+			return nil, rErr
+		}
+		ociURL, ociPort, ociSrv, rErr := startHTTPDualBind(ociReg.Handler(), savedPorts.OCIRegistry, usedPorts, bindHost)
+		if rErr != nil {
+			_ = emu.Stop()
+			return nil, rErr
+		}
+		ociReg.SetEndpoint(ociURL)
+		usedPorts[ociPort] = true
+		emu.OCIRegistry = ociReg
+		emu.servers = append(emu.servers, ociSrv)
+	}
+	wsURL, wsPort, wsSrv, err := startHTTPDualBind(gw.WorkspaceSyncHandler(), savedPorts.WorkspaceSync, usedPorts, bindHost)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[wsPort] = true
-	vaultURL, vaultPort, vaultSrv, err := startHTTPPreferred(gw.AgentVaultHandler(), savedPorts.AgentVault, usedPorts)
+	vaultURL, vaultPort, vaultSrv, err := startHTTPDualBind(gw.AgentVaultHandler(), savedPorts.AgentVault, usedPorts, bindHost)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[vaultPort] = true
-	otlpURL, otlpPort, otlpSrv, err := startHTTPPreferred(gw.OTLPHandler(), savedPorts.OTLP, usedPorts)
+	otlpURL, otlpPort, otlpSrv, err := startHTTPDualBind(gw.OTLPHandler(), savedPorts.OTLP, usedPorts, bindHost)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[otlpPort] = true
-	emu.servers = append(emu.servers, gwSrv, s3Srv, wsSrv, vaultSrv, otlpSrv)
+	emu.servers = append(emu.servers, gwSrv, wsSrv, vaultSrv, otlpSrv)
 
 	var creditsURL, billingURL string
 	if cfg.Capabilities.Credits {
 		var cs *http.Server
 		var cp int
-		creditsURL, cp, cs, err = startHTTPPreferred(gw.CreditsHandler(), savedPorts.Credits, usedPorts)
+		creditsURL, cp, cs, err = startHTTPDualBind(gw.CreditsHandler(), savedPorts.Credits, usedPorts, bindHost)
 		if err != nil {
 			_ = emu.Stop()
 			return nil, err
@@ -299,7 +427,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if cfg.Capabilities.Billing {
 		var bs *http.Server
 		var bp int
-		billingURL, bp, bs, err = startHTTPPreferred(gw.BillingHandler(), savedPorts.Billing, usedPorts)
+		billingURL, bp, bs, err = startHTTPDualBind(gw.BillingHandler(), savedPorts.Billing, usedPorts, bindHost)
 		if err != nil {
 			_ = emu.Stop()
 			return nil, err
@@ -317,7 +445,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		savePersistedOpenFGAToken(stateDir, fga.Token())
 		var fgaSrv *http.Server
 		var fp int
-		openfgaURL, fp, fgaSrv, err = startHTTPPreferred(fga.Handler(), savedPorts.OpenFGA, usedPorts)
+		openfgaURL, fp, fgaSrv, err = startHTTPDualBind(fga.Handler(), savedPorts.OpenFGA, usedPorts, bindHost)
 		if err != nil {
 			fga.Close()
 			_ = emu.Stop()
@@ -334,14 +462,14 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			_ = emu.Stop()
 			return nil, ghErr
 		}
-		ghAPIURL, ghAPIPort, ghAPISrv, err := startHTTPPreferred(ghSrv.APIHandler(), savedPorts.GitHubAPI, usedPorts)
+		ghAPIURL, ghAPIPort, ghAPISrv, err := startHTTPDualBind(ghSrv.APIHandler(), savedPorts.GitHubAPI, usedPorts, bindHost)
 		if err != nil {
 			ghSrv.Close()
 			_ = emu.Stop()
 			return nil, err
 		}
 		usedPorts[ghAPIPort] = true
-		ghWebURL, ghWebPort, ghWebSrv, err := startHTTPPreferred(ghSrv.WebHandler(), savedPorts.GitHubWeb, usedPorts)
+		ghWebURL, ghWebPort, ghWebSrv, err := startHTTPDualBind(ghSrv.WebHandler(), savedPorts.GitHubWeb, usedPorts, bindHost)
 		if err != nil {
 			_ = ghAPISrv.Close()
 			ghSrv.Close()
@@ -355,9 +483,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.servers = append(emu.servers, ghAPISrv, ghWebSrv)
 	}
 
-	// Boot real kube-apiserver + etcd (envtest)
-	kubeconfigPath := filepath.Join(stateDir, "kubeconfig")
-	testEnv, restCfg, err := StartEnvtest(assetsDir, kubeconfigPath)
+	kubeconfigPath, testEnv, restCfg, err := provider.StartControlPlane(ctx, cfg, stateDir, assetsDir, extraCRDs)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
@@ -367,17 +493,20 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 	scheme := NewScheme()
-	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+	mgrOpts := ctrl.Options{
 		Scheme:                 scheme,
 		Controller:             ctrlconfig.Controller{SkipNameValidation: ptrBool(true)},
 		Metrics:                server.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
-		WebhookServer: webhook.NewServer(webhook.Options{
+	}
+	if testEnv != nil {
+		mgrOpts.WebhookServer = webhook.NewServer(webhook.Options{
 			Host:    testEnv.WebhookInstallOptions.LocalServingHost,
 			Port:    testEnv.WebhookInstallOptions.LocalServingPort,
 			CertDir: testEnv.WebhookInstallOptions.LocalServingCertDir,
-		}),
-	})
+		})
+	}
+	mgr, err := ctrl.NewManager(restCfg, mgrOpts)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, fmt.Errorf("creating controller manager: %w", err)
@@ -415,20 +544,45 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		return nil, fmt.Errorf("setting up embedded Kamarkat operators: %w", err)
 	}
 
-	previewAppURL, previewAppPort, previewAppSrv, err := startHTTPPreferred(previewSurface.AppAPI, savedPorts.PreviewAppAPI, usedPorts)
+	previewAppURL, previewAppPort, previewAppSrv, err := startHTTPDualBind(previewSurface.AppAPI, savedPorts.PreviewAppAPI, usedPorts, bindHost)
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[previewAppPort] = true
 	gw.PreviewAppAPI = previewSurface.AppAPI
-	previewHostURL, previewHostPort, previewHostSrv, err := startHTTPSPreferred(previewSurface.Previews, pki.ServerCertPath, pki.ServerKeyPath, savedPorts.PreviewHost, usedPorts)
+	previewMux := http.NewServeMux()
+	previewMux.HandleFunc("GET /__emu/instance", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"instanceId": instanceID,
+			"name":       cfg.Name,
+		})
+	})
+	previewMux.Handle("/", previewSurface.Previews)
+	var (
+		previewHostURL  string
+		previewHostPort int
+		previewHostSrv  *http.Server
+	)
+	if isK3s {
+		previewHostPort = cfg.PreviewHostPort
+		previewHostURL, previewHostSrv, err = startHTTPSExact(previewMux, pki.ServerCertPath, pki.ServerKeyPath, previewHostPort)
+	} else {
+		previewHostURL, previewHostPort, previewHostSrv, err = startHTTPSPreferred(previewMux, pki.ServerCertPath, pki.ServerKeyPath, savedPorts.PreviewHost, usedPorts)
+	}
 	if err != nil {
 		_ = emu.Stop()
 		return nil, err
 	}
 	usedPorts[previewHostPort] = true
 	emu.servers = append(emu.servers, previewAppSrv, previewHostSrv)
+
+	standIns, err := StartStandIns(cfg, baseVC)
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	emu.StandIns = standIns
 
 	emu.platformAddrs = []string{
 		hostPortFromURL(oidcURL),
@@ -443,40 +597,53 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if emu.GitHub != nil {
 		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(emu.GitHub.APIURL), hostPortFromURL(emu.GitHub.WebURL))
 	}
+	if emu.OCIRegistry != nil {
+		emu.platformAddrs = append(emu.platformAddrs, emu.OCIRegistry.Host())
+	}
+	for _, u := range emu.StandIns.URLs() {
+		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(u))
+	}
 	emu.reservedPorts = reservedPorts
 	emu.appPorts = appPorts
 	emu.callerGraph = callerGraph
 
-	// Setup Custom #2 (Userspace Cilium Guard) & Custom #1 (Process Workload Runner)
-	allowedAddrs := map[string]bool{}
-	for _, a := range emu.platformAddrs {
-		if a != "" {
-			allowedAddrs[a] = true
+	// Setup Custom #2 (Userspace Cilium Guard) & Custom #1 (Process Workload Runner) ONLY in envtest mode.
+	// In substrate: k3s mode, kubelet/runsc runs Pods, Cilium enforces NetworkPolicy, and AppProcessSupervisor runs apps[].
+	var guard *NetworkPolicyGuard
+	var podRunner *PodRunner
+	if isK3s {
+		emu.Apps = NewAppProcessSupervisor(clientset, stateDir, pki.CACertPath, vaultURL, wsURL, nodeIP)
+	} else {
+		allowedAddrs := map[string]bool{}
+		for _, a := range emu.platformAddrs {
+			if a != "" {
+				allowedAddrs[a] = true
+			}
 		}
-	}
-	for _, h := range cfg.AllowedEgressHosts {
-		lh := strings.ToLower(strings.TrimSpace(h))
-		if strings.Contains(lh, ":") {
-			allowedAddrs[lh] = true
+		for _, h := range cfg.AllowedEgressHosts {
+			lh := strings.ToLower(strings.TrimSpace(h))
+			if strings.Contains(lh, ":") {
+				allowedAddrs[lh] = true
+			}
 		}
+		guard = &NetworkPolicyGuard{
+			Client:       directClient,
+			Events:       events,
+			AllowedAddrs: allowedAddrs,
+			SidecarTargets: map[int]string{
+				7070: hostPortFromURL(wsURL),
+				7071: hostPortFromURL(wsURL),
+			},
+			ExtraFQDNs: cfg.AllowedEgressHosts,
+		}
+		podRunner = NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
+		if err := podRunner.SetupWithManager(mgr); err != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("setting up PodRunner: %w", err)
+		}
+		emu.NetGuard = guard
+		emu.PodRunner = podRunner
 	}
-	guard := &NetworkPolicyGuard{
-		Client:       directClient,
-		Events:       events,
-		AllowedAddrs: allowedAddrs,
-		SidecarTargets: map[int]string{
-			7070: hostPortFromURL(wsURL),
-			7071: hostPortFromURL(wsURL),
-		},
-		ExtraFQDNs: cfg.AllowedEgressHosts,
-	}
-	podRunner := NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
-	if err := podRunner.SetupWithManager(mgr); err != nil {
-		_ = emu.Stop()
-		return nil, fmt.Errorf("setting up PodRunner: %w", err)
-	}
-	emu.NetGuard = guard
-	emu.PodRunner = podRunner
 
 	if cfg.Capabilities.Lakehouse {
 		rep := CheckLakehousePrerequisites(runCtx, cfg)
@@ -514,7 +681,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		}
 		emu.Analytics = an
 		for _, a := range an.AllowedAddrs() {
-			guard.AllowAddr(a)
+			if guard != nil {
+				guard.AllowAddr(a)
+			}
 			emu.platformAddrs = append(emu.platformAddrs, a)
 		}
 	}
@@ -559,15 +728,52 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		ep.AnalyticsRegistry = emu.Analytics.RegistryHost
 		ep.AnalyticsSigning = emu.Analytics.SigningURL
 	}
+	if emu.S3 != nil {
+		ep.S3Region = emu.S3.Region
+		ep.S3CredentialsFile = emu.S3.CredFilePath
+	}
+	if emu.OCIRegistry != nil {
+		ep.OCIRegistry = emu.OCIRegistry.Host()
+	}
 	if emu.GitHub != nil {
 		ep.GitHubAPI = emu.GitHub.APIURL
 		ep.GitHubWeb = emu.GitHub.WebURL
 		ep.GitHubSourceHost = emu.GitHub.sourceHost
+		ep.GitHubTokenFiles = emu.GitHub.TokenFiles()
+	}
+	if emu.StandIns != nil {
+		ep.StandIns = emu.StandIns.URLs()
 	}
 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
 		_ = emu.Stop()
 		return nil, fmt.Errorf("seeding baseline resources: %w", err)
+	}
+	var gitProxy *gitproxy.Proxy
+	if emu.GitHub != nil {
+		if err := emu.GitHub.StartTokenRenewers(runCtx, clientset, cfg); err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		emu.GitHub.StartRepoTokenReconciler(runCtx, directClient, clientset)
+		if upstreamGitURL, uErr := url.Parse(emu.GitHub.WebURL); uErr == nil {
+			gitProxy = &gitproxy.Proxy{
+				Upstream:  upstreamGitURL,
+				K8s:       directClient,
+				Clientset: clientset,
+			}
+			if gpURL, gpPort, gpSrv, gpErr := startHTTPDualBind(gitProxy.Handler(), savedPorts.GitHubProxy, usedPorts, bindHost); gpErr == nil {
+				usedPorts[gpPort] = true
+				emu.servers = append(emu.servers, gpSrv)
+				ep.GitHubProxy = gpURL
+				if hp := hostPortFromURL(gpURL); hp != "" {
+					if guard != nil {
+						guard.AllowAddr(hp)
+					}
+					emu.platformAddrs = append(emu.platformAddrs, hp)
+				}
+			}
+		}
 	}
 	if err := emu.loadRetainedRuntimeState(runCtx); err != nil {
 		_ = emu.Stop()
@@ -629,6 +835,71 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.Descriptor.TrinoTruststorePassword = emu.Lakehouse.trust.Password
 	}
 
+	if isK3s {
+		if err := publishK3sPlatformServices(runCtx, clientset, cfg, ep, nodeIP); err != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("publishing k3s platform endpoints: %w", err)
+		}
+		k3sRes, err := reconcileK3sKagentSecretsAndHelm(runCtx, kubeconfigPath, restCfg, clientset, cfg, emu.Postgres, emu.S3, emu.OCIRegistry, pki, ep, nodeIP, stateDir)
+		if err != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("configuring k3s kagent secrets/helm: %w", err)
+		}
+		emu.Descriptor.Endpoints.KagentNamespace = cfg.Namespace
+		if k3sRes != nil {
+			emu.Descriptor.Endpoints.KagentAPI = k3sRes.APIURL
+			emu.Descriptor.Endpoints.KagentGateway = k3sRes.GatewayURL
+			emu.Descriptor.Endpoints.KagentCallerToken = k3sRes.CallerTokenFile
+			emu.Descriptor.Endpoints.KagentActorIssuer = k3sRes.ActorIssuer
+			emu.Descriptor.Endpoints.KagentActorJWKS = k3sRes.ActorJWKS
+		}
+		ep = emu.Descriptor.Endpoints
+	} else if cfg.Capabilities.Kagent {
+		kPrefs := savedPorts.KagentPorts
+		if kPrefs.Controller == 0 {
+			kPrefs.Controller = savedPorts.Kagent
+		}
+		kSup, kErr := StartKagent(runCtx, cfg, resolvedKagent, pki, emu.Postgres, emu.S3, emu.OCIRegistry, events, clientset, directClient, restCfg, kubeconfigPath, stateDir, kPrefs, usedPorts)
+		if kErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("starting kagent substrate stack (capabilities.kagent): %w", kErr)
+		}
+		emu.Kagent = kSup
+		emu.Descriptor.Endpoints.KagentAPI = kSup.ControllerURL
+		emu.Descriptor.Endpoints.KagentGateway = kSup.ControllerURL
+		if kSup.AteAPIAddr != "" {
+			emu.Descriptor.Endpoints.KagentAteapi = "https://" + kSup.AteAPIAddr
+		}
+		if kSup.RouterURL != "" {
+			emu.Descriptor.Endpoints.KagentRouter = kSup.RouterURL
+		}
+		emu.Descriptor.Endpoints.KagentNamespace = kSup.Namespace
+		emu.Descriptor.Endpoints.KagentCallerToken = kSup.CallerTokenFile
+		emu.Descriptor.Endpoints.KagentActorIssuer = kSup.IdPIssuerURL
+		emu.Descriptor.Endpoints.KagentActorJWKS = kSup.JWKSURL
+		ep = emu.Descriptor.Endpoints
+		for _, u := range []string{kSup.ControllerURL, kSup.ControlVirtualURL, kSup.IdPIssuerURL, kSup.RouterURL} {
+			if hp := hostPortFromURL(u); hp != "" {
+				if guard != nil {
+					guard.AllowAddr(hp)
+				}
+				emu.platformAddrs = append(emu.platformAddrs, hp)
+			}
+		}
+		if kSup.AteAPIAddr != "" {
+			if guard != nil {
+				guard.AllowAddr(kSup.AteAPIAddr)
+			}
+			emu.platformAddrs = append(emu.platformAddrs, kSup.AteAPIAddr)
+		}
+	}
+	if gitProxy != nil && emu.Descriptor.Endpoints.KagentAPI != "" {
+		gitProxy.Resolver = &gitproxy.KagentIdentityResolver{
+			Endpoint: emu.Descriptor.Endpoints.KagentAPI,
+			CAPEM:    pki.CACertPEM,
+		}
+	}
+
 	vc := VarContext{
 		RepoDir:     cfg.RepoDir,
 		Bindings:    EnvMap(emu.Descriptor),
@@ -643,7 +914,12 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		return nil, fmt.Errorf("resolving imageMap variables: %w", err)
 	}
 	cfg.ImageMap = resolvedImageMap
-	podRunner.SetImageMap(resolvedImageMap)
+	if podRunner != nil {
+		podRunner.SetImageMap(resolvedImageMap)
+	}
+	if emu.Kagent != nil {
+		emu.Kagent.SetImageMap(resolvedImageMap)
+	}
 
 	for i, h := range cfg.AllowedEgressHosts {
 		resH, rErr := vc.ResolveString(h)
@@ -651,11 +927,13 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			_ = emu.Stop()
 			return nil, fmt.Errorf("allowedEgressHosts[%d]: %w", i, rErr)
 		}
-		lh := strings.ToLower(strings.TrimSpace(resH))
-		if strings.Contains(lh, ":") {
-			guard.AllowAddr(lh)
+		if guard != nil {
+			lh := strings.ToLower(strings.TrimSpace(resH))
+			if strings.Contains(lh, ":") {
+				guard.AllowAddr(lh)
+			}
+			guard.ExtraFQDNs = append(guard.ExtraFQDNs, resH)
 		}
-		guard.ExtraFQDNs = append(guard.ExtraFQDNs, resH)
 	}
 
 	compiledRoutes, err := buildCompiledRoutes(cfg, appPorts)
@@ -681,9 +959,17 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		}
 	}
 
-	if err := startDeclaredApps(runCtx, directClient, cfg, podRunner, guard, vc, appPorts, ep, emu.Observability, emu.Analytics, emu.appModes); err != nil {
-		_ = emu.Stop()
-		return nil, err
+	if isK3s {
+		if err := emu.Apps.StartApps(runCtx, cfg, vc, appPorts, ep, emu.Observability, emu.Analytics, emu.appModes); err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		_ = writeGuestInstanceDescriptor(stateDir, instanceID, cfg.Name)
+	} else {
+		if err := startDeclaredApps(runCtx, directClient, cfg, podRunner, guard, vc, appPorts, ep, emu.Observability, emu.Analytics, emu.appModes); err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
 	}
 
 	emu.lifecycleMu.Lock()
@@ -703,6 +989,15 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OpenFGA:       urlPort(openfgaURL),
 		GitHubAPI:     urlPort(ep.GitHubAPI),
 		GitHubWeb:     urlPort(ep.GitHubWeb),
+		GitHubProxy:   urlPort(ep.GitHubProxy),
+		OCIRegistry:   urlPort("http://" + ep.OCIRegistry),
+		Kagent:        urlPort(ep.KagentAPI),
+		KagentPorts: func() KagentPortPrefs {
+			if emu.Kagent != nil {
+				return emu.Kagent.allocatedPorts
+			}
+			return KagentPortPrefs{}
+		}(),
 		Postgres: func() int {
 			if emu.Postgres != nil {
 				return emu.Postgres.Port
@@ -722,7 +1017,19 @@ func (e *Emulator) Stop() error {
 	if e.PodRunner != nil {
 		e.PodRunner.StopAll()
 	}
+	if e.Apps != nil {
+		e.Apps.StopAll()
+	}
+	if e.StandIns != nil {
+		e.StandIns.Reset()
+	}
 	_ = e.persistRuntimeState(context.Background())
+	if e.Kagent != nil {
+		_ = e.Kagent.Stop()
+	}
+	if e.S3 != nil {
+		e.S3.Stop()
+	}
 	if e.Lakehouse != nil {
 		_ = e.Lakehouse.Stop(context.Background())
 	}
@@ -737,6 +1044,9 @@ func (e *Emulator) Stop() error {
 	}
 	if e.GitHub != nil {
 		e.GitHub.Close()
+	}
+	if e.StandIns != nil {
+		_ = e.StandIns.Close()
 	}
 	if e.cancel != nil {
 		e.cancel()
@@ -770,10 +1080,10 @@ func (e *Emulator) controlHandler() http.Handler {
 		kind := r.URL.Query().Get("kind")
 		writeJSONResp(w, http.StatusOK, map[string]any{"events": e.Events.List(kind)})
 	})
-	mux.HandleFunc("GET /__emu/logs/{ns}/{pod}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte(e.PodRunner.Logs(r.PathValue("ns"), r.PathValue("pod"))))
-	})
+	mux.HandleFunc("GET /__emu/logs/{ns}/{pod}", e.handlePodOrActorLogs)
+	mux.HandleFunc("GET /__emu/logs/actors/{ns}/{name}", e.handleActorLogs)
+	mux.HandleFunc("GET /__emu/actors/{ns}/{name}/logs", e.handleActorLogs)
+	mux.HandleFunc("GET /__emu/actors", e.handleListActors)
 	mux.HandleFunc("GET /__emu/logs/{name}", e.handleAppLogs)
 	mux.HandleFunc("GET /__emu/apps/{name}/logs", e.handleAppLogs)
 	if e.Observability != nil {
@@ -793,6 +1103,17 @@ func (e *Emulator) controlHandler() http.Handler {
 	mux.HandleFunc("POST /__emu/sandboxes/{name}/recycle", e.handleRecycleSandbox)
 	mux.HandleFunc("POST /__emu/sandboxes/{ns}/{name}/recycle", e.handleRecycleSandbox)
 	mux.HandleFunc("POST /__emu/apply", e.handleApplyConfig)
+	mux.HandleFunc("GET /__emu/standins", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{"standIns": e.StandIns.List()})
+	})
+	mux.HandleFunc("GET /__emu/standins/{name}", func(w http.ResponseWriter, r *http.Request) {
+		st, ok := e.StandIns.Snapshot(r.PathValue("name"))
+		if !ok {
+			http.Error(w, "stand-in not found", http.StatusNotFound)
+			return
+		}
+		writeJSONResp(w, http.StatusOK, st)
+	})
 	mux.HandleFunc("POST /__emu/reset", func(w http.ResponseWriter, r *http.Request) {
 		if err := e.resetState(r.Context()); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -960,8 +1281,18 @@ func (e *Emulator) Census(ctx context.Context) (CensusReport, error) {
 		return CensusReport{}, err
 	}
 	rep := CensusReport{
-		AppPods:        e.PodRunner.ActiveAppNames(),
-		ActiveProcs:    e.PodRunner.ActiveCount(),
+		AppPods: func() []string {
+			if e.PodRunner != nil {
+				return e.PodRunner.ActiveAppNames()
+			}
+			return e.Apps.ActiveAppNames()
+		}(),
+		ActiveProcs: func() int {
+			if e.PodRunner != nil {
+				return e.PodRunner.ActiveCount()
+			}
+			return e.Apps.ActiveCount()
+		}(),
 		S3ObjectCount:  len(e.Gateway.S3.Keys()),
 		NetworkDenials: len(e.Events.List("network_denied")),
 	}
@@ -976,7 +1307,15 @@ func (e *Emulator) Census(ctx context.Context) (CensusReport, error) {
 }
 
 func (e *Emulator) resetState(ctx context.Context) error {
-	e.PodRunner.StopAll()
+	if e.PodRunner != nil {
+		e.PodRunner.StopAll()
+	}
+	if e.Apps != nil {
+		e.Apps.StopAll()
+	}
+	if e.StandIns != nil {
+		e.StandIns.Reset()
+	}
 	var previews computev1alpha1.PreviewAccessList
 	if err := e.Client.List(ctx, &previews, client.InNamespace(e.Config.Namespace)); err == nil {
 		for i := range previews.Items {
