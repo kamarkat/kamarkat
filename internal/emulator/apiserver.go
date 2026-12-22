@@ -372,7 +372,7 @@ func SeedBaselineResources(ctx context.Context, c client.Client, cfg Config, ep 
 			ObjectMeta: metav1.ObjectMeta{Name: fleetID + "-config", Namespace: cfg.Namespace},
 			Data:       cfgData,
 		}
-		if err := ensureCreate(ctx, c, s3Cfg); err != nil {
+		if err := ensureConfigMapData(ctx, c, s3Cfg); err != nil {
 			return err
 		}
 		secData := map[string]string{
@@ -445,4 +445,22 @@ func ensureCreate(ctx context.Context, c client.Client, obj client.Object) error
 		return nil
 	}
 	return err
+}
+
+func ensureConfigMapData(ctx context.Context, c client.Client, desired *corev1.ConfigMap) error {
+	err := c.Create(ctx, desired)
+	if !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	var existing corev1.ConfigMap
+	if gErr := c.Get(ctx, client.ObjectKeyFromObject(desired), &existing); gErr != nil {
+		return gErr
+	}
+	if existing.Data == nil {
+		existing.Data = make(map[string]string, len(desired.Data))
+	}
+	for k, v := range desired.Data {
+		existing.Data[k] = v
+	}
+	return c.Update(ctx, &existing)
 }

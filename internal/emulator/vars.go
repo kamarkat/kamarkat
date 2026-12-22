@@ -370,6 +370,14 @@ func ValidateConfig(cfg Config) error {
 				return err
 			}
 		}
+		for i, mt := range t.Mounts {
+			if strings.TrimSpace(mt.Path) == "" {
+				return fmt.Errorf("imageMap[%s].mounts[%d].path: must not be empty", img, i)
+			}
+			if err := checkString(fmt.Sprintf("imageMap[%s].mounts[%d].path", img, i), mt.Path); err != nil {
+				return err
+			}
+		}
 	}
 	for _, app := range cfg.Apps {
 		if app.Artifact.Source != nil {

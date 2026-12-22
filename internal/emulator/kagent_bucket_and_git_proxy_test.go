@@ -7,9 +7,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -572,5 +576,673 @@ func TestKagentGitProxyCallerEntitlementEndToEnd(t *testing.T) {
 	}
 	if code, body := callProxy(builderJWT, "/acme-org/proj-a-app.git/info/refs?service=git-receive-pack"); code != http.StatusOK {
 		t.Fatalf("expected 200 builder push proj-a-app, got %d %q", code, body)
+	}
+}
+
+func TestKagentGoldenActorEgressPolicy(t *testing.T) {
+	if _, err := ResolveCachedKagentPaths(KagentConfig{}, S3Config{}); err != nil {
+		t.Skipf("kagent artifacts not cached (%v); run `kakt emu fetch kagent`", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	// Build a small actor binary that exercises HTTPS_PROXY during golden init:
+	// 1. GOLDEN_ALLOW_URL must succeed (200 OK) with TLS verified against SSL_CERT_FILE.
+	// 2. GOLDEN_DENY_URL must be refused by the egress proxy.
+	srcDir := t.TempDir()
+	actorSrc := `package main
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+)
+func main() {
+	rawURLs, err := os.ReadFile(os.Getenv("GOLDEN_URLS_FILE"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read GOLDEN_URLS_FILE: %v\n", err)
+		os.Exit(2)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawURLs)), "\n")
+	if len(lines) != 2 {
+		fmt.Fprintf(os.Stderr, "expected 2 URLs, got %q\n", string(rawURLs))
+		os.Exit(2)
+	}
+	allowURL, denyURL := strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])
+	caPEM, err := os.ReadFile(os.Getenv("SSL_CERT_FILE"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read SSL_CERT_FILE: %v\n", err)
+		os.Exit(2)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	proxyURL, err := url.Parse(os.Getenv("HTTPS_PROXY"))
+	if err != nil || proxyURL.Host == "" {
+		fmt.Fprintf(os.Stderr, "bad HTTPS_PROXY %q: %v\n", os.Getenv("HTTPS_PROXY"), err)
+		os.Exit(2)
+	}
+	cl := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	resp, err := cl.Get(allowURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "allowed fetch failed: %v\n", err)
+		os.Exit(3)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		fmt.Fprintf(os.Stderr, "allowed fetch status=%d\n", resp.StatusCode)
+		os.Exit(3)
+	}
+	if resp2, err2 := cl.Get(denyURL); err2 == nil {
+		resp2.Body.Close()
+		fmt.Fprintf(os.Stderr, "denied fetch unexpectedly succeeded: %d\n", resp2.StatusCode)
+		os.Exit(4)
+	}
+	readyLn, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("KAKT_ACTOR_READYZ_PORT"))
+	if err != nil {
+		os.Exit(5)
+	}
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("KAKT_ACTOR_GRPC_PORT"))
+	if err != nil {
+		os.Exit(5)
+	}
+	defer grpcLn.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	_ = http.Serve(readyLn, mux)
+}
+`
+	mainPath := filepath.Join(srcDir, "main.go")
+	if err := os.WriteFile(mainPath, []byte(actorSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	actorBin := filepath.Join(srcDir, "golden-egress-actor")
+	wd, _ := os.Getwd()
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	cmd := exec.Command("go", "build", "-o", actorBin, mainPath)
+	cmd.Dir = repoRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compiling golden egress actor: %v\n%s", err, string(out))
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "emu-state")
+	digestImg := "registry.local/test/golden-egress-harness@sha256:" + strings.Repeat("e", 64)
+
+	cfg := DefaultConfig()
+	cfg.Name = "golden-egress-test"
+	cfg.Capabilities.Kagent = true
+	cfg.Capabilities.S3 = true
+	cfg.Capabilities.OCIRegistry = true
+	cfg.Kagent.WorkerPoolName = "default"
+	cfg.S3 = S3Config{Buckets: []string{"packs"}}
+	urlsFile := filepath.Join(srcDir, "urls.txt")
+	cfg.ImageMap = map[string]ImageTarget{
+		digestImg: {
+			Command: []string{actorBin},
+			Env:     map[string]string{"GOLDEN_URLS_FILE": urlsFile},
+		},
+	}
+
+	emu, err := Start(ctx, cfg, stateDir)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = emu.Stop() }()
+
+	// Start a denied local HTTPS server using the emulator's leaf cert on a port NOT in any EgressPolicy.
+	cert, err := tls.LoadX509KeyPair(filepath.Join(stateDir, "pki", "server.crt"), filepath.Join(stateDir, "pki", "server.key"))
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
+	}
+	denyLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatalf("tls.Listen deny: %v", err)
+	}
+	defer denyLn.Close()
+	go func() {
+		_ = http.Serve(denyLn, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
+	denyPort := denyLn.Addr().(*net.TCPAddr).Port
+
+	// Upload a dummy pack to the S3 bucket (allowed origin).
+	caPEM, err := os.ReadFile(EnvMap(emu.Descriptor)["KAKT_CA_BUNDLE"])
+	if err != nil {
+		t.Fatalf("reading CA cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	mc, err := minio.New(strings.TrimPrefix(emu.S3.URL, "https://"), &minio.Options{
+		Creds:        credentials.NewStaticV4(emu.S3.AccessKeyID, emu.S3.SecretKey, ""),
+		Secure:       true,
+		Region:       emu.S3.Region,
+		BucketLookup: minio.BucketLookupPath,
+		Transport:    &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
+	})
+	if err != nil {
+		t.Fatalf("minio.New: %v", err)
+	}
+	v1Tar := buildTestTarGz(t, map[string]string{"definition.json": `{"name":"demo"}`})
+	putInfo, err := mc.PutObject(ctx, "packs", "proj-a/demo/dag.tar.gz", bytes.NewReader(v1Tar), int64(len(v1Tar)), minio.PutObjectOptions{ContentType: "application/gzip"})
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	ns := emu.Descriptor.Namespace
+	createCR := func(gvk schema.GroupVersionKind, obj map[string]any) {
+		u := &unstructured.Unstructured{Object: obj}
+		u.SetGroupVersionKind(gvk)
+		if err := emu.Client.Create(ctx, u); err != nil {
+			t.Fatalf("create %s: %v", gvk.Kind, err)
+		}
+	}
+	harnessGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "Harness"}
+	egressGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "EgressPolicy"}
+	tplGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentTemplate"}
+	agentGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "Agent"}
+
+	// Start an allowed local HTTPS server using the same leaf cert.
+	allowLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatalf("tls.Listen allow: %v", err)
+	}
+	defer allowLn.Close()
+	go func() {
+		_ = http.Serve(allowLn, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
+	allowPort := allowLn.Addr().(*net.TCPAddr).Port
+	allowTestURL := fmt.Sprintf("https://localhost:%d/allowed", allowPort)
+	denyURL := fmt.Sprintf("https://localhost:%d/denied", denyPort)
+	if err := os.WriteFile(urlsFile, []byte(allowTestURL+"\n"+denyURL+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	createCR(harnessGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Harness",
+		"metadata":   map[string]any{"name": "golden-egress-harness", "namespace": ns},
+		"spec": map[string]any{
+			"byo": map[string]any{},
+			"workload": map[string]any{
+				"image":   digestImg,
+				"command": []any{"golden-egress-actor"},
+			},
+			"substrate": map[string]any{
+				"workerPoolRef":  map[string]any{"name": "default"},
+				"snapshotPolicy": map[string]any{"location": "s3://packs/snapshots"},
+			},
+		},
+	})
+
+	createCR(egressGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "EgressPolicy",
+		"metadata":   map[string]any{"name": "golden-allow-only", "namespace": ns},
+		"spec": map[string]any{
+			"destinations": []any{
+				map[string]any{"origin": fmt.Sprintf("https://localhost:%d", allowPort)},
+				map[string]any{"origin": emu.S3.URL},
+			},
+		},
+	})
+	createCR(tplGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "AgentTemplate",
+		"metadata":   map[string]any{"name": "golden-egress-tpl", "namespace": ns},
+		"spec": map[string]any{
+			"description": "Golden egress test",
+			"plugins": []any{
+				map[string]any{
+					"skills": []any{"demo"},
+					"source": map[string]any{
+						"bucket": map[string]any{
+							"s3": map[string]any{
+								"endpoint":  emu.S3.URL,
+								"bucket":    "packs",
+								"key":       "proj-a/demo/dag.tar.gz",
+								"versionId": putInfo.VersionID,
+								"region":    emu.S3.Region,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	createCR(agentGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Agent",
+		"metadata":   map[string]any{"name": "golden-egress-agent", "namespace": ns, "labels": map[string]any{"app-id": "proj-a"}},
+		"spec": map[string]any{
+			"harnessRef":       map[string]any{"name": "golden-egress-harness"},
+			"template":         map[string]any{"ref": map[string]any{"name": "golden-egress-tpl"}},
+			"egressPolicyRefs": []any{map[string]any{"name": "golden-allow-only"}},
+		},
+	})
+
+	waitForCondition(t, 45*time.Second, func() (bool, string) {
+		ag := &unstructured.Unstructured{}
+		ag.SetGroupVersionKind(agentGVK)
+		if err := emu.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: "golden-egress-agent"}, ag); err != nil {
+			return false, err.Error()
+		}
+		conds, _, _ := unstructured.NestedSlice(ag.Object, "status", "conditions")
+		for _, item := range conds {
+			m, _ := item.(map[string]any)
+			if m["type"] == "Ready" {
+				if m["status"] == "True" {
+					return true, ""
+				}
+				return false, "Ready=" + toString(m["status"]) + " msg=" + toString(m["message"])
+			}
+		}
+		return false, "waiting for Ready condition"
+	})
+}
+
+func TestKagentActorCloudIdentityAndBucketS3Scope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	// Populate a fake developer HOME with host AWS credentials and leaked env vars;
+	// neither may be readable or present inside any Actor.
+	realCacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeHostHome := t.TempDir()
+	fakeCacheParent := filepath.Join(fakeHostHome, "Library", "Caches")
+	if err := os.MkdirAll(fakeCacheParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realCacheDir, "kakt-emu"), filepath.Join(fakeCacheParent, "kakt-emu")); err != nil {
+		t.Fatal(err)
+	}
+	hostAWSDir := filepath.Join(fakeHostHome, ".aws")
+	if err := os.MkdirAll(hostAWSDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostCredFile := filepath.Join(hostAWSDir, "credentials")
+	if err := os.WriteFile(hostCredFile, []byte("[default]\naws_access_key_id=AKIAHOSTLEAK\naws_secret_access_key=hostsecret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHostHome)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAHOSTENVLEAK")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "hostenvsecret")
+	t.Setenv("AWS_PROFILE", "prod-admin")
+
+	srcDir := t.TempDir()
+	actorSrc := `package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+func signTestSigV4(req *http.Request, ak, sk, token, region string) {
+	now := time.Now().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	payloadHash := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	req.Header.Set("Host", host)
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	req.Header.Set("X-Amz-Security-Token", token)
+	req.Header.Set("Amz-Sdk-Invocation-Id", "test-invocation-id")
+	canonicalHeaders := fmt.Sprintf("amz-sdk-invocation-id:test-invocation-id\nhost:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\nx-amz-security-token:%s\n", host, payloadHash, amzDate, token)
+	signedHeaders := "amz-sdk-invocation-id;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+	cr := strings.Join([]string{req.Method, req.URL.EscapedPath(), req.URL.RawQuery, canonicalHeaders, signedHeaders, payloadHash}, "\n")
+	crSum := sha256.Sum256([]byte(cr))
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
+	sts := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%x", amzDate, scope, crSum)
+	h := func(k []byte, d string) []byte {
+		m := hmac.New(sha256.New, k)
+		m.Write([]byte(d))
+		return m.Sum(nil)
+	}
+	kSigning := h(h(h(h([]byte("AWS4"+sk), dateStamp), region), "s3"), "aws4_request")
+	sig := fmt.Sprintf("%x", h(kSigning, sts))
+	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", ak, scope, signedHeaders, sig))
+}
+
+func main() {
+	// 1. Host ~/.aws/credentials must be unreachable (ENOENT) and host AWS env vars must be stripped.
+	if _, err := os.ReadFile(os.Getenv("HOST_AWS_CRED_FILE")); err == nil || !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "host credentials unexpectedly readable: %v\n", err)
+		os.Exit(2)
+	}
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"} {
+		if v := os.Getenv(k); v != "" {
+			fmt.Fprintf(os.Stderr, "leaked host env %s=%q\n", k, v)
+			os.Exit(3)
+		}
+	}
+	if os.Getenv("AWS_EC2_METADATA_DISABLED") != "true" {
+		fmt.Fprintf(os.Stderr, "AWS_EC2_METADATA_DISABLED not true\n")
+		os.Exit(4)
+	}
+
+	caPEM, err := os.ReadFile(os.Getenv("SSL_CERT_FILE"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read SSL_CERT_FILE: %v\n", err)
+		os.Exit(5)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	proxyURL, err := url.Parse(os.Getenv("HTTPS_PROXY"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "parse HTTPS_PROXY: %v\n", err)
+		os.Exit(6)
+	}
+	cl := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}
+
+	if os.Getenv("EXPECT_S3_GRANT") == "0" {
+		if os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI") != "" || os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN") != "" {
+			fmt.Fprintf(os.Stderr, "unexpected container credentials env on non-S3 actor\n")
+			os.Exit(7)
+		}
+		urlsRaw, err := os.ReadFile(os.Getenv("S3_URLS_FILE"))
+		if err != nil {
+			os.Exit(8)
+		}
+		allowedURL := strings.Split(strings.TrimSpace(string(urlsRaw)), "\n")[0]
+		req, _ := http.NewRequest("GET", allowedURL, nil)
+		resp, err := cl.Do(req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "non-S3 actor request err: %v\n", err)
+			os.Exit(8)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			fmt.Fprintf(os.Stderr, "expected 403 for non-S3 actor, got %d\n", resp.StatusCode)
+			os.Exit(9)
+		}
+	} else {
+		urlsRaw, err := os.ReadFile(os.Getenv("S3_URLS_FILE"))
+		if err != nil {
+			os.Exit(10)
+		}
+		urlLines := strings.Split(strings.TrimSpace(string(urlsRaw)), "\n")
+		allowedURL, deniedURL := urlLines[0], urlLines[1]
+		credReq, _ := http.NewRequest("GET", os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"), nil)
+		credReq.Header.Set("Authorization", os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN"))
+		credResp, err := (&http.Client{}).Do(credReq)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "container creds fetch failed: %v\n", err)
+			os.Exit(10)
+		}
+		defer credResp.Body.Close()
+		if credResp.StatusCode != http.StatusOK {
+			fmt.Fprintf(os.Stderr, "container creds status=%d\n", credResp.StatusCode)
+			os.Exit(11)
+		}
+		var creds struct {
+			AccessKeyId     string
+			SecretAccessKey string
+			Token           string
+		}
+		if err := json.NewDecoder(credResp.Body).Decode(&creds); err != nil {
+			fmt.Fprintf(os.Stderr, "decode container creds: %v\n", err)
+			os.Exit(12)
+		}
+
+		// Allowed prefix + versionId must succeed (200).
+		allowReq, _ := http.NewRequest("GET", allowedURL, nil)
+		signTestSigV4(allowReq, creds.AccessKeyId, creds.SecretAccessKey, creds.Token, "us-east-1")
+		allowResp, err := cl.Do(allowReq)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "allowed S3 get failed: %v\n", err)
+			os.Exit(13)
+		}
+		allowResp.Body.Close()
+		if allowResp.StatusCode != http.StatusOK {
+			fmt.Fprintf(os.Stderr, "expected 200 on allowed prefix, got %d\n", allowResp.StatusCode)
+			os.Exit(14)
+		}
+
+		// Another project's prefix must be refused (403 AccessDenied).
+		denyReq, _ := http.NewRequest("GET", deniedURL, nil)
+		signTestSigV4(denyReq, creds.AccessKeyId, creds.SecretAccessKey, creds.Token, "us-east-1")
+		denyResp, err := cl.Do(denyReq)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "denied S3 get err: %v\n", err)
+			os.Exit(15)
+		}
+		denyBody, _ := io.ReadAll(denyResp.Body)
+		denyResp.Body.Close()
+		if denyResp.StatusCode != http.StatusForbidden || !strings.Contains(string(denyBody), "AccessDenied") {
+			fmt.Fprintf(os.Stderr, "expected 403 AccessDenied for cross-project prefix, got %d: %s\n", denyResp.StatusCode, string(denyBody))
+			os.Exit(16)
+		}
+	}
+
+	readyLn, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("KAKT_ACTOR_READYZ_PORT"))
+	if err != nil {
+		os.Exit(17)
+	}
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("KAKT_ACTOR_GRPC_PORT"))
+	if err != nil {
+		os.Exit(18)
+	}
+	defer grpcLn.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	_ = http.Serve(readyLn, mux)
+}
+`
+	mainPath := filepath.Join(srcDir, "main.go")
+	if err := os.WriteFile(mainPath, []byte(actorSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	actorBin := filepath.Join(srcDir, "cloud-identity-actor")
+	wd, _ := os.Getwd()
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	cmd := exec.Command("go", "build", "-o", actorBin, mainPath)
+	cmd.Dir = repoRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compiling cloud-identity-actor: %v\n%s", err, string(out))
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "emu-state")
+	imgNoS3 := "registry.local/test/cloud-id-none@sha256:" + strings.Repeat("a", 64)
+	imgWithS3 := "registry.local/test/cloud-id-s3@sha256:" + strings.Repeat("b", 64)
+
+	cfg := DefaultConfig()
+	cfg.Name = "cloud-identity-test"
+	cfg.Capabilities.Kagent = true
+	cfg.Capabilities.S3 = true
+	cfg.Capabilities.OCIRegistry = true
+	cfg.Kagent.WorkerPoolName = "default"
+	cfg.S3 = S3Config{Buckets: []string{"packs"}}
+	s3URLsFile := filepath.Join(srcDir, "s3-urls.txt")
+	cfg.ImageMap = map[string]ImageTarget{
+		imgNoS3:   {Command: []string{actorBin}, Env: map[string]string{"EXPECT_S3_GRANT": "0", "HOST_AWS_CRED_FILE": hostCredFile, "S3_URLS_FILE": s3URLsFile}},
+		imgWithS3: {Command: []string{actorBin}, Env: map[string]string{"EXPECT_S3_GRANT": "1", "HOST_AWS_CRED_FILE": hostCredFile, "S3_URLS_FILE": s3URLsFile}},
+	}
+
+	emu, err := Start(ctx, cfg, stateDir)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = emu.Stop() }()
+
+	caPEM, err := os.ReadFile(EnvMap(emu.Descriptor)["KAKT_CA_BUNDLE"])
+	if err != nil {
+		t.Fatalf("reading CA cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	mc, err := minio.New(strings.TrimPrefix(emu.S3.URL, "https://"), &minio.Options{
+		Creds:        credentials.NewStaticV4(emu.S3.AccessKeyID, emu.S3.SecretKey, ""),
+		Secure:       true,
+		Region:       emu.S3.Region,
+		BucketLookup: minio.BucketLookupPath,
+		Transport:    &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
+	})
+	if err != nil {
+		t.Fatalf("minio.New: %v", err)
+	}
+	tarA := buildTestTarGz(t, map[string]string{"definition.json": `{"name":"demo-a"}`})
+	putA, err := mc.PutObject(ctx, "packs", "proj-a/demo/dag.tar.gz", bytes.NewReader(tarA), int64(len(tarA)), minio.PutObjectOptions{ContentType: "application/gzip"})
+	if err != nil {
+		t.Fatalf("PutObject proj-a: %v", err)
+	}
+	tarB := buildTestTarGz(t, map[string]string{"definition.json": `{"name":"demo-b"}`})
+	if _, err := mc.PutObject(ctx, "packs", "proj-b/other/dag.tar.gz", bytes.NewReader(tarB), int64(len(tarB)), minio.PutObjectOptions{ContentType: "application/gzip"}); err != nil {
+		t.Fatalf("PutObject proj-b: %v", err)
+	}
+
+	allowedURL := fmt.Sprintf("%s/packs/proj-a/demo/dag.tar.gz?versionId=%s", emu.S3.URL, url.QueryEscape(putA.VersionID))
+	deniedURL := fmt.Sprintf("%s/packs/proj-b/other/dag.tar.gz", emu.S3.URL)
+	if err := os.WriteFile(s3URLsFile, []byte(allowedURL+"\n"+deniedURL+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ns := emu.Descriptor.Namespace
+	createCR := func(gvk schema.GroupVersionKind, obj map[string]any) {
+		u := &unstructured.Unstructured{Object: obj}
+		u.SetGroupVersionKind(gvk)
+		if err := emu.Client.Create(ctx, u); err != nil {
+			t.Fatalf("create %s: %v", gvk.Kind, err)
+		}
+	}
+	harnessGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "Harness"}
+	egressGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "EgressPolicy"}
+	tplGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentTemplate"}
+	agentGVK := schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "Agent"}
+
+	createCR(egressGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "EgressPolicy",
+		"metadata":   map[string]any{"name": "s3-egress", "namespace": ns},
+		"spec": map[string]any{
+			"destinations": []any{map[string]any{"origin": emu.S3.URL}},
+		},
+	})
+
+	createCR(harnessGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Harness",
+		"metadata":   map[string]any{"name": "cloud-id-none-harness", "namespace": ns},
+		"spec": map[string]any{
+			"byo":       map[string]any{},
+			"workload":  map[string]any{"image": imgNoS3, "command": []any{"cloud-identity-actor"}},
+			"substrate": map[string]any{"workerPoolRef": map[string]any{"name": "default"}, "snapshotPolicy": map[string]any{"location": "s3://packs/snapshots"}},
+		},
+	})
+	createCR(tplGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "AgentTemplate",
+		"metadata":   map[string]any{"name": "cloud-id-none-tpl", "namespace": ns},
+		"spec":       map[string]any{"description": "No S3 source"},
+	})
+	createCR(agentGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Agent",
+		"metadata":   map[string]any{"name": "cloud-id-none-agent", "namespace": ns, "labels": map[string]any{"app-id": "proj-a"}},
+		"spec": map[string]any{
+			"harnessRef":       map[string]any{"name": "cloud-id-none-harness"},
+			"template":         map[string]any{"ref": map[string]any{"name": "cloud-id-none-tpl"}},
+			"egressPolicyRefs": []any{map[string]any{"name": "s3-egress"}},
+		},
+	})
+
+	createCR(harnessGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Harness",
+		"metadata":   map[string]any{"name": "cloud-id-s3-harness", "namespace": ns},
+		"spec": map[string]any{
+			"byo":       map[string]any{},
+			"workload":  map[string]any{"image": imgWithS3, "command": []any{"cloud-identity-actor"}},
+			"substrate": map[string]any{"workerPoolRef": map[string]any{"name": "default"}, "snapshotPolicy": map[string]any{"location": "s3://packs/snapshots"}},
+		},
+	})
+	createCR(tplGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "AgentTemplate",
+		"metadata":   map[string]any{"name": "cloud-id-s3-tpl", "namespace": ns},
+		"spec": map[string]any{
+			"description": "Scoped S3 source",
+			"plugins": []any{
+				map[string]any{
+					"skills": []any{"demo"},
+					"source": map[string]any{
+						"bucket": map[string]any{
+							"s3": map[string]any{
+								"endpoint":  emu.S3.URL,
+								"bucket":    "packs",
+								"key":       "proj-a/demo/dag.tar.gz",
+								"versionId": putA.VersionID,
+								"region":    emu.S3.Region,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	createCR(agentGVK, map[string]any{
+		"apiVersion": "api.kagent.dev/v1alpha3",
+		"kind":       "Agent",
+		"metadata":   map[string]any{"name": "cloud-id-s3-agent", "namespace": ns, "labels": map[string]any{"app-id": "proj-a"}},
+		"spec": map[string]any{
+			"harnessRef":       map[string]any{"name": "cloud-id-s3-harness"},
+			"template":         map[string]any{"ref": map[string]any{"name": "cloud-id-s3-tpl"}},
+			"egressPolicyRefs": []any{map[string]any{"name": "s3-egress"}},
+		},
+	})
+
+	for _, agentName := range []string{"cloud-id-none-agent", "cloud-id-s3-agent"} {
+		waitForCondition(t, 45*time.Second, func() (bool, string) {
+			ag := &unstructured.Unstructured{}
+			ag.SetGroupVersionKind(agentGVK)
+			if err := emu.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentName}, ag); err != nil {
+				return false, err.Error()
+			}
+			conds, _, _ := unstructured.NestedSlice(ag.Object, "status", "conditions")
+			for _, item := range conds {
+				m, _ := item.(map[string]any)
+				if m["type"] == "Ready" {
+					if m["status"] == "True" {
+						return true, ""
+					}
+					return false, agentName + " Ready=" + toString(m["status"]) + " msg=" + toString(m["message"])
+				}
+			}
+			return false, agentName + " waiting for Ready condition"
+		})
 	}
 }

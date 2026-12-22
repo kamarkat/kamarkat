@@ -201,7 +201,9 @@ func StartS3(ctx context.Context, cfg Config, pki *LocalPKI, stateDir string, pr
 	if prov, pErr := NewSubstrateProvider(cfg); pErr == nil {
 		listenAddr = prov.S3ListenAddr(port)
 	}
-	endpointURL := "https://" + addr
+	// kagent egress policies require a DNS name (not an IP literal like 127.0.0.1);
+	// the emulator's leaf certificate already includes DNS:localhost.
+	endpointURL := fmt.Sprintf("https://localhost:%d", port)
 
 	var logBuf bytes.Buffer
 	args := []string{

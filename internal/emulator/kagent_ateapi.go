@@ -3,6 +3,7 @@ package emulator
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,6 +157,20 @@ type ateActorRecord struct {
 	Snapshots    []ateSnapshotRecord
 	NextSnapGen  int64
 	Proc         *actorProcHandle
+	S3Grant      *actorS3Grant
+}
+
+type bucketPrefix struct {
+	Bucket string
+	Prefix string
+}
+
+type actorS3Grant struct {
+	AccessKeyID     string
+	SecretAccessKey string
+	SessionToken    string
+	AuthToken       string
+	AllowedPrefixes []bucketPrefix
 }
 
 type persistedAteActor struct {
@@ -605,6 +621,12 @@ func (b *ateapiBridge) runGoldenWarmup(ns, tplName, tplUID string) {
 	// Register a temporary golden Actor so BootstrapService.Get validates GetActor matches
 	// identity.ActorUID and ActorTemplate ref while the golden process fetches /config.
 	goldenPol := compiledTemplatePolicyToActorPolicy(ns, tpl.GetGoldenEgressPolicy())
+	if goldenPol == nil {
+		goldenPol = &ateapipb.EgressPolicy{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: ns, Name: "default"},
+		}
+	}
+	b.appendAgentEgressRules(ctx, ns, tpl, goldenPol)
 	tmpActorKey := keyNSName(ns, goldenActorName)
 	tmpActor := &ateActorRecord{
 		Proto: &ateapipb.Actor{
@@ -1273,7 +1295,7 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		return nil, err
 	}
 
-	cmdSlice, workdir, extraEnv, err := resolveActorCommand(c, b.sup.imageMap)
+	cmdSlice, workdir, extraEnv, targetMounts, err := resolveActorCommand(c, b.sup.imageMap)
 	if err != nil {
 		_ = egressSrv.Close()
 		_ = ctrlProxySrv.Close()
@@ -1286,12 +1308,84 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 			envMap[k] = v
 		}
 	}
+	hostHome := strings.TrimSpace(envMap["HOME"])
+	for _, stripKey := range []string{
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"AWS_PROFILE",
+		"AWS_DEFAULT_PROFILE",
+		"AWS_SHARED_CREDENTIALS_FILE",
+		"AWS_CONFIG_FILE",
+		"AWS_WEB_IDENTITY_TOKEN_FILE",
+		"AWS_ROLE_ARN",
+		"AWS_ROLE_SESSION_NAME",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+		"AWS_EC2_METADATA_DISABLED",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"CLOUDSDK_CONFIG",
+		"GCE_METADATA_HOST",
+		"GCE_METADATA_IP",
+		"AZURE_CONFIG_DIR",
+		"AZURE_CLIENT_ID",
+		"AZURE_CLIENT_SECRET",
+		"AZURE_TENANT_ID",
+		"AZURE_FEDERATED_TOKEN_FILE",
+		"AZURE_AUTHORITY_HOST",
+	} {
+		delete(envMap, stripKey)
+	}
 	for _, e := range c.GetEnv() {
 		envMap[e.GetName()] = e.GetValue()
 	}
 	for k, v := range extraEnv {
 		envMap[k] = v
 	}
+
+	// Isolate home, temp, and cloud credential discovery from the developer's machine.
+	actorHome := filepath.Join(rootfs, "home")
+	_ = os.MkdirAll(actorHome, 0o755)
+	actorTmp := filepath.Join(rootfs, "tmp")
+	_ = os.MkdirAll(actorTmp, 0o755)
+	if hostHome != "" {
+		envMap["KAKT_HOST_HOME"] = hostHome
+	}
+	envMap["HOME"] = actorHome
+	envMap["TMPDIR"] = actorTmp
+	envMap["TMP"] = actorTmp
+	envMap["TEMP"] = actorTmp
+	envMap["AWS_EC2_METADATA_DISABLED"] = "true"
+	envMap["AWS_SHARED_CREDENTIALS_FILE"] = filepath.Join(rootfs, "run", "kagent", "aws", "credentials")
+	envMap["AWS_CONFIG_FILE"] = filepath.Join(rootfs, "run", "kagent", "aws", "config")
+	envMap["CLOUDSDK_CONFIG"] = filepath.Join(rootfs, "run", "kagent", "gcloud")
+	envMap["AZURE_CONFIG_DIR"] = filepath.Join(rootfs, "run", "kagent", "azure")
+
+	var s3Grant *actorS3Grant
+	if b.sup != nil && b.sup.s3 != nil {
+		if prefixes := b.resolveActorBucketS3Grants(ctx, m.GetAtespace(), tpl); len(prefixes) > 0 {
+			s3Grant = &actorS3Grant{
+				AccessKeyID:     "kakt-actor-s3-" + randomTokenHex(8),
+				SecretAccessKey: randomTokenHex(16),
+				SessionToken:    "kakt-s3-tok-" + randomTokenHex(16),
+				AuthToken:       "Bearer " + randomTokenHex(16),
+				AllowedPrefixes: prefixes,
+			}
+			envMap["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = egressAddr + "/__kakt/aws-credentials"
+			envMap["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = s3Grant.AuthToken
+			if b.sup.s3.Region != "" {
+				envMap["AWS_REGION"] = b.sup.s3.Region
+				envMap["AWS_DEFAULT_REGION"] = b.sup.s3.Region
+			}
+		}
+	}
+	b.mu.Lock()
+	if rec, ok := b.actors[keyNSName(m.GetAtespace(), m.GetName())]; ok {
+		rec.S3Grant = s3Grant
+	}
+	b.mu.Unlock()
 
 	// Override trust bundle vars to use host path so both shimmed and unshimmed children verify LocalPKI.
 	trustHostPath := filepath.Join(rootfs, "run", "kagent", "egress", "trust-bundle.pem")
@@ -1340,10 +1434,55 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	}
 
 	spawnCmd := resolveActorCommandInvocation(cmdSlice, b.sup.resolved.UnsipRoot)
+	var execName string
+	var execArgs []string
+	switch runtime.GOOS {
+	case "darwin":
+		sandboxExecPath, sErr := exec.LookPath("sandbox-exec")
+		if sErr != nil {
+			_ = egressSrv.Close()
+			_ = ctrlProxySrv.Close()
+			return nil, fmt.Errorf("host-mode Actor filesystem containment requires macOS sandbox-exec (not found); use Linux VM mode (ADR-124) instead: %w", sErr)
+		}
+		profile, pErr := buildDarwinActorSandboxProfile(
+			rootfs,
+			workdir,
+			hostHome,
+			envMap["AGENT_SDK_COMPUTER_DIR"],
+			b.sup.resolved.ActorShimLib,
+			b.sup.resolved.UnsipRoot,
+			cmdSlice,
+			targetMounts,
+		)
+		if pErr != nil {
+			_ = egressSrv.Close()
+			_ = ctrlProxySrv.Close()
+			return nil, pErr
+		}
+		profilePath := filepath.Join(filepath.Dir(rootfs), "sandbox.sb")
+		if wErr := os.WriteFile(profilePath, []byte(profile), 0o600); wErr != nil {
+			_ = egressSrv.Close()
+			_ = ctrlProxySrv.Close()
+			return nil, fmt.Errorf("writing Actor sandbox profile: %w", wErr)
+		}
+		execName = sandboxExecPath
+		execArgs = []string{"-f", profilePath}
+		if b.sup.resolved.ActorShimLib != "" {
+			// sandbox-exec is SIP-protected and strips DYLD_INSERT_LIBRARIES from its own env;
+			// /usr/bin/env re-injects it for the non-SIP Actor child process.
+			execArgs = append(execArgs, "/usr/bin/env", actorShimEnvKey()+"="+b.sup.resolved.ActorShimLib)
+		}
+		execArgs = append(execArgs, spawnCmd...)
+	default:
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, fmt.Errorf("host-mode Actor filesystem containment is not supported on %s; use Linux VM mode (ADR-124) instead", runtime.GOOS)
+	}
+
 	logSink := b.ensureActorLogSink(m.GetAtespace(), m.GetName())
 	logSink.WriteBanner(fmt.Sprintf("=== kakt-actor start %s/%s ts=%s cmd=%q ===", m.GetAtespace(), m.GetName(), time.Now().UTC().Format(time.RFC3339), spawnCmd))
 
-	cmd := exec.Command(spawnCmd[0], spawnCmd[1:]...)
+	cmd := exec.Command(execName, execArgs...)
 	if workdir != "" {
 		cmd.Dir = workdir
 	} else {
@@ -1406,16 +1545,16 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	return handle, nil
 }
 
-func resolveActorCommand(c *ateapipb.Container, imageMap map[string]ImageTarget) ([]string, string, map[string]string, error) {
+func resolveActorCommand(c *ateapipb.Container, imageMap map[string]ImageTarget) ([]string, string, map[string]string, []HostMountSpec, error) {
 	if target, ok := resolveImageTargetMap(imageMap, c.GetImage()); ok {
-		return append([]string(nil), target.Command...), target.Workdir, target.Env, nil
+		return append([]string(nil), target.Command...), target.Workdir, target.Env, append([]HostMountSpec(nil), target.Mounts...), nil
 	}
 	if len(c.GetCommand()) > 0 {
 		cmd := append([]string(nil), c.GetCommand()...)
 		cmd = append(cmd, c.GetArgs()...)
-		return cmd, "", nil, nil
+		return cmd, "", nil, nil, nil
 	}
-	return nil, "", nil, fmt.Errorf("no imageMap entry for %q and no container command set", c.GetImage())
+	return nil, "", nil, nil, fmt.Errorf("no imageMap entry for %q and no container command set", c.GetImage())
 }
 
 func waitActorReady(ctx context.Context, readyURL string, grpcPort int, checkGRPC bool, timeout time.Duration, h *actorProcHandle) error {
@@ -1535,6 +1674,10 @@ func (b *ateapiBridge) startActorEgressProxy(atespace, actorName, actorUID strin
 	}
 	baseTransport := b.sup.upstreamHTTPTransport()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/__kakt/aws-credentials" {
+			b.handleActorAWSCredentials(w, r, atespace, actorName)
+			return
+		}
 		if r.Method == http.MethodConnect {
 			b.handleActorConnectMITM(w, r, atespace, actorName, actorUID, baseTransport)
 			return
@@ -1605,9 +1748,11 @@ func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// If no header replacements are attached (or non-HTTP tunnel), raw tunnel works cleanly.
+	// If no header replacements are attached (or non-HTTP tunnel), raw tunnel works cleanly,
+	// except for emulator S3 targets which require per-Actor scoped credential re-signing.
+	isEmulatorS3 := b.sup != nil && b.sup.s3 != nil && portNum == b.sup.s3.Port && (strings.EqualFold(host, "localhost") || host == "127.0.0.1")
 	effects := egressRuleEffects(rule)
-	if !matchedHTTPCleartext && (effects == nil || len(effects.GetReplaceHeaders()) == 0) {
+	if !matchedHTTPCleartext && !isEmulatorS3 && (effects == nil || len(effects.GetReplaceHeaders()) == 0) {
 		tunnelConnect(w, net.JoinHostPort(host, strconv.Itoa(portNum)))
 		return
 	}
@@ -1686,6 +1831,11 @@ func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Req
 			cloned.Host = host
 		}
 		b.applyEgressHeaderReplacements(mr.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+		if isEmulatorS3 && (cloned.Header.Get("X-Amz-Security-Token") != "" || strings.Contains(cloned.Header.Get("Authorization"), "Credential=kakt-actor-s3-")) {
+			if !b.authorizeAndResignActorS3Request(mw, cloned, atespace, actorName) {
+				return
+			}
+		}
 		resp, rErr := baseTransport.RoundTrip(cloned)
 		if rErr != nil {
 			http.Error(mw, rErr.Error(), http.StatusBadGateway)
@@ -2278,6 +2428,181 @@ func compiledTemplatePolicyToActorPolicy(atespace string, tpl *ateapipb.EgressPo
 	}
 }
 
+func isAgentConditionTrue(ag *unstructured.Unstructured, condType string) bool {
+	conds, found, _ := unstructured.NestedSlice(ag.Object, "status", "conditions")
+	if !found {
+		return false
+	}
+	for _, raw := range conds {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := m["type"].(string); t == condType {
+			s, _ := m["status"].(string)
+			return strings.EqualFold(s, "True")
+		}
+	}
+	return false
+}
+
+func matchesActorTemplateAgent(actorTemplateName, agentHint string, ag *unstructured.Unstructured) bool {
+	if agentHint != "" {
+		return ag.GetName() == agentHint
+	}
+	tplName, _, _ := unstructured.NestedString(ag.Object, "spec", "template", "ref", "name")
+	if actorTemplateName == tplName ||
+		(tplName != "" && strings.HasPrefix(actorTemplateName, tplName+"-")) ||
+		strings.HasPrefix(actorTemplateName, ag.GetName()+"-") {
+		return true
+	}
+	// kagent truncates long names before appending "-<hash>".
+	if idx := strings.LastIndex(actorTemplateName, "-"); idx > 0 {
+		prefix := actorTemplateName[:idx]
+		if len(prefix) >= 16 && (strings.HasPrefix(ag.GetName(), prefix) || (tplName != "" && strings.HasPrefix(tplName, prefix))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *ateapiBridge) appendAgentEgressRules(ctx context.Context, atespace string, tplProto *ateapipb.ActorTemplate, out *ateapipb.EgressPolicy) {
+	if b.sup == nil || b.sup.k8sClient == nil || b.sup.Namespace == "" || tplProto == nil || out == nil {
+		return
+	}
+	k8sNS := b.sup.Namespace
+	actorTemplateName := tplProto.GetMetadata().GetName()
+	agentHint := extractAgentNameFromActorTemplate(tplProto)
+
+	agents := &unstructured.UnstructuredList{}
+	agents.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentList"})
+	if err := b.sup.k8sClient.List(ctx, agents, client.InNamespace(k8sNS)); err != nil {
+		return
+	}
+	var matched *unstructured.Unstructured
+	for i := range agents.Items {
+		ag := &agents.Items[i]
+		if matchesActorTemplateAgent(actorTemplateName, agentHint, ag) {
+			matched = ag
+			break
+		}
+	}
+	if matched == nil || !isAgentConditionTrue(matched, "EgressPoliciesApplied") {
+		return
+	}
+	refs, found, _ := unstructured.NestedSlice(matched.Object, "spec", "egressPolicyRefs")
+	if !found {
+		return
+	}
+	for _, rawRef := range refs {
+		refMap, ok := rawRef.(map[string]any)
+		if !ok {
+			continue
+		}
+		refName, _ := refMap["name"].(string)
+		if strings.TrimSpace(refName) == "" {
+			continue
+		}
+		ep := &unstructured.Unstructured{}
+		ep.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "EgressPolicy"})
+		if err := b.sup.k8sClient.Get(ctx, client.ObjectKey{Namespace: k8sNS, Name: refName}, ep); err != nil {
+			continue
+		}
+		dests, dFound, _ := unstructured.NestedSlice(ep.Object, "spec", "destinations")
+		if !dFound {
+			continue
+		}
+		for _, rawDest := range dests {
+			dm, ok := rawDest.(map[string]any)
+			if !ok {
+				continue
+			}
+			if rule := destinationToEgressRule(atespace, k8sNS, dm); rule != nil {
+				out.Rules = append(out.Rules, rule)
+			}
+		}
+	}
+}
+
+func destinationToEgressRule(atespace, k8sNS string, dm map[string]any) *ateapipb.EgressRule {
+	origin, _ := dm["origin"].(string)
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	port := defaultPortForScheme(scheme)
+	if ps := u.Port(); ps != "" {
+		if p, pErr := strconv.Atoi(ps); pErr == nil && p > 0 {
+			port = p
+		}
+	}
+	var effects *ateapipb.HttpRuleEffects
+	if authMap, ok := dm["authentication"].(map[string]any); ok {
+		header, _ := authMap["header"].(string)
+		prefix, _ := authMap["prefix"].(string)
+		var rh *ateapipb.CredentialHeader
+		if jwtMap, ok := authMap["actorJwt"].(map[string]any); ok && header != "" {
+			var auds []string
+			if rawAuds, ok := jwtMap["audiences"].([]any); ok {
+				for _, a := range rawAuds {
+					if s, ok := a.(string); ok && s != "" {
+						auds = append(auds, s)
+					}
+				}
+			}
+			var expSec int64 = 900
+			if v, ok := jwtMap["expirationSeconds"].(int64); ok && v > 0 {
+				expSec = v
+			} else if v, ok := jwtMap["expirationSeconds"].(float64); ok && v > 0 {
+				expSec = int64(v)
+			}
+			rh = &ateapipb.CredentialHeader{
+				Header: header,
+				Prefix: prefix,
+				ActorJwt: &ateapipb.ActorJwtSource{
+					Audiences:         auds,
+					ExpirationSeconds: expSec,
+				},
+			}
+		} else if secMap, ok := authMap["secretKeyRef"].(map[string]any); ok && header != "" {
+			secName, _ := secMap["name"].(string)
+			secKey, _ := secMap["key"].(string)
+			if secName != "" && secKey != "" {
+				rh = &ateapipb.CredentialHeader{
+					Header:        header,
+					Prefix:        prefix,
+					CredentialUri: fmt.Sprintf("ate-secret://k8s.io/%s/%s/%s/%s", atespace, k8sNS, secName, secKey),
+				}
+			}
+		}
+		if rh != nil {
+			effects = &ateapipb.HttpRuleEffects{ReplaceHeaders: []*ateapipb.CredentialHeader{rh}}
+		}
+	}
+	ports := &ateapipb.Ports{Numbers: []int32{int32(port)}}
+	if scheme == "https" {
+		return &ateapipb.EgressRule{
+			Https: &ateapipb.HttpsRule{
+				Hostnames: []string{host},
+				Ports:     ports,
+				Effects:   effects,
+			},
+		}
+	}
+	return &ateapipb.EgressRule{
+		Http: &ateapipb.HttpRule{
+			Hostnames: []string{host},
+			Ports:     ports,
+			Effects:   effects,
+		},
+	}
+}
+
 func cloneActorTemplate(t *ateapipb.ActorTemplate) *ateapipb.ActorTemplate {
 	if t == nil {
 		return nil
@@ -2768,4 +3093,380 @@ func extractAppIDLabel(lbls map[string]string) string {
 		}
 	}
 	return ""
+}
+
+func randomTokenHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (b *ateapiBridge) currentActorS3Grant(atespace, actorName string) *actorS3Grant {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.actors[keyNSName(atespace, actorName)]
+	if !ok || rec.S3Grant == nil {
+		return nil
+	}
+	cp := *rec.S3Grant
+	cp.AllowedPrefixes = append([]bucketPrefix(nil), rec.S3Grant.AllowedPrefixes...)
+	return &cp
+}
+
+func (b *ateapiBridge) handleActorAWSCredentials(w http.ResponseWriter, r *http.Request, atespace, actorName string) {
+	grant := b.currentActorS3Grant(atespace, actorName)
+	if grant == nil {
+		http.Error(w, "no AWS identity granted to this Actor", http.StatusForbidden)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(grant.AuthToken)) != 1 {
+		http.Error(w, "unauthorized container credential request", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"AccessKeyId":     grant.AccessKeyID,
+		"SecretAccessKey": grant.SecretAccessKey,
+		"Token":           grant.SessionToken,
+		"Expiration":      "2099-01-01T00:00:00Z",
+	})
+}
+
+func (b *ateapiBridge) resolveActorBucketS3Grants(ctx context.Context, atespace string, tplProto *ateapipb.ActorTemplate) []bucketPrefix {
+	if b.sup == nil || b.sup.k8sClient == nil || b.sup.Namespace == "" || tplProto == nil {
+		return nil
+	}
+	k8sNS := b.sup.Namespace
+	actorTemplateName := tplProto.GetMetadata().GetName()
+	agentHint := extractAgentNameFromActorTemplate(tplProto)
+
+	agents := &unstructured.UnstructuredList{}
+	agents.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentList"})
+	if err := b.sup.k8sClient.List(ctx, agents, client.InNamespace(k8sNS)); err != nil {
+		return nil
+	}
+	var matched *unstructured.Unstructured
+	for i := range agents.Items {
+		ag := &agents.Items[i]
+		if matchesActorTemplateAgent(actorTemplateName, agentHint, ag) {
+			matched = ag
+			break
+		}
+	}
+	if matched == nil {
+		return nil
+	}
+	appID := extractAppIDLabel(matched.GetLabels())
+	tplName, _, _ := unstructured.NestedString(matched.Object, "spec", "template", "ref", "name")
+	if tplName == "" {
+		return nil
+	}
+	tpl := &unstructured.Unstructured{}
+	tpl.SetGroupVersionKind(schema.GroupVersionKind{Group: "api.kagent.dev", Version: "v1alpha3", Kind: "AgentTemplate"})
+	if err := b.sup.k8sClient.Get(ctx, client.ObjectKey{Namespace: k8sNS, Name: tplName}, tpl); err != nil {
+		return nil
+	}
+	var out []bucketPrefix
+	for _, field := range []string{"plugins", "skills"} {
+		items, found, _ := unstructured.NestedSlice(tpl.Object, "spec", field)
+		if !found {
+			continue
+		}
+		for _, raw := range items {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			src, ok := m["source"].(map[string]any)
+			if !ok {
+				continue
+			}
+			bucketMap, ok := src["bucket"].(map[string]any)
+			if !ok {
+				continue
+			}
+			s3Map, ok := bucketMap["s3"].(map[string]any)
+			if !ok {
+				continue
+			}
+			bucketName, _ := s3Map["bucket"].(string)
+			key, _ := s3Map["key"].(string)
+			bucketName = strings.TrimSpace(bucketName)
+			key = strings.TrimPrefix(strings.TrimSpace(key), "/")
+			if bucketName == "" || key == "" {
+				continue
+			}
+			prefix := key
+			if appID != "" {
+				prefix = strings.TrimSuffix(appID, "/") + "/"
+			}
+			out = append(out, bucketPrefix{Bucket: bucketName, Prefix: prefix})
+		}
+	}
+	return out
+}
+
+func writeS3AccessDenied(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>%s</Message></Error>`, msg)
+}
+
+func (b *ateapiBridge) authorizeAndResignActorS3Request(mw http.ResponseWriter, cloned *http.Request, atespace, actorName string) bool {
+	grant := b.currentActorS3Grant(atespace, actorName)
+	if grant == nil {
+		writeS3AccessDenied(mw, "Actor has no bucket.s3 grant")
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(cloned.Header.Get("X-Amz-Security-Token")), []byte(grant.SessionToken)) != 1 {
+		writeS3AccessDenied(mw, "Invalid Actor S3 session token")
+		return false
+	}
+	if cloned.Method != http.MethodGet && cloned.Method != http.MethodHead {
+		writeS3AccessDenied(mw, "Actor S3 identity is read-only")
+		return false
+	}
+	trimmed := strings.TrimPrefix(cloned.URL.Path, "/")
+	bucket, key, ok := strings.Cut(trimmed, "/")
+	if !ok || bucket == "" || key == "" {
+		writeS3AccessDenied(mw, "Object path required")
+		return false
+	}
+	allowed := false
+	for _, p := range grant.AllowedPrefixes {
+		if p.Bucket == bucket && strings.HasPrefix(key, p.Prefix) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		writeS3AccessDenied(mw, "Access denied for prefix")
+		return false
+	}
+
+	// Strip Actor's ephemeral signature and SDK headers (versitygw rejects unsigned x-amz-*/amz-* headers)
+	// before re-signing with the platform's S3 credentials.
+	cloned.Header.Del("Authorization")
+	for k := range cloned.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-") || strings.HasPrefix(lk, "amz-") {
+			cloned.Header.Del(k)
+		}
+	}
+	region := b.sup.s3.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	signS3RequestSigV4(cloned, b.sup.s3.AccessKeyID, b.sup.s3.SecretKey, region)
+	return true
+}
+
+func signS3RequestSigV4(req *http.Request, accessKey, secretKey, region string) {
+	now := time.Now().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	payloadHash := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	req.Header.Set("Host", host)
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+
+	canonicalURI := req.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	// Sort query parameters for canonical query string.
+	q := req.URL.Query()
+	var qKeys []string
+	for k := range q {
+		qKeys = append(qKeys, k)
+	}
+	sort.Strings(qKeys)
+	var qParts []string
+	for _, k := range qKeys {
+		vals := append([]string(nil), q[k]...)
+		sort.Strings(vals)
+		for _, v := range vals {
+			qParts = append(qParts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+		}
+	}
+	canonicalQuery := strings.ReplaceAll(strings.Join(qParts, "&"), "+", "%20")
+
+	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", host, payloadHash, amzDate)
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	canonicalRequest := strings.Join([]string{
+		req.Method,
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders,
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	crSum := sha256.Sum256([]byte(canonicalRequest))
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
+	stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%x", amzDate, scope, crSum)
+
+	hmacSHA := func(key []byte, data string) []byte {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(data))
+		return mac.Sum(nil)
+	}
+	kDate := hmacSHA([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA(kDate, region)
+	kService := hmacSHA(kRegion, "s3")
+	kSigning := hmacSHA(kService, "aws4_request")
+	sig := hex.EncodeToString(hmacSHA(kSigning, stringToSign))
+
+	req.Header.Set("Authorization", fmt.Sprintf(
+		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		accessKey, scope, signedHeaders, sig,
+	))
+}
+
+func canonicalSandboxPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	// If the leaf does not exist yet, resolve its parent directory (e.g. /var/folders -> /private/var/folders).
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Join(parent, filepath.Base(p))
+	}
+	return filepath.Clean(p)
+}
+
+func sbQuote(p string) string {
+	p = strings.ReplaceAll(p, `\`, `\\`)
+	p = strings.ReplaceAll(p, `"`, `\"`)
+	return `"` + p + `"`
+}
+
+func isProhibitedHostMountPath(cp, realHome string) bool {
+	if cp == "" || cp == "/" || cp == "/Users" || cp == "/Volumes" || cp == "/private" || cp == "/private/tmp" || cp == "/private/var/tmp" || cp == "/private/var/folders" || cp == "/Library/Application Support" {
+		return true
+	}
+	return realHome != "" && cp == realHome
+}
+
+func buildDarwinActorSandboxProfile(
+	rootfs, workdir, hostHome, computerDir, shimLib, unsipRoot string,
+	cmdSlice []string,
+	mounts []HostMountSpec,
+) (string, error) {
+	realHome := canonicalSandboxPath(hostHome)
+	readAllow := map[string]bool{}
+	writeAllow := map[string]bool{}
+
+	addRead := func(p string) {
+		cp := canonicalSandboxPath(p)
+		if isProhibitedHostMountPath(cp, realHome) {
+			return
+		}
+		readAllow[cp] = true
+	}
+	addWrite := func(p string) {
+		cp := canonicalSandboxPath(p)
+		if isProhibitedHostMountPath(cp, realHome) {
+			return
+		}
+		writeAllow[cp] = true
+	}
+
+	// Actor's own rootfs (workspace, data, tmp, home, runtime configs/tokens) is read-write.
+	addRead(rootfs)
+	addWrite(rootfs)
+
+	// Explicitly declared runtime paths for this Actor.
+	addRead(workdir)
+	addRead(computerDir)
+	addRead(unsipRoot)
+	if shimLib != "" {
+		addRead(filepath.Dir(shimLib))
+	}
+	if _, err := os.Stat("/opt/homebrew"); err == nil {
+		addRead("/opt/homebrew")
+	}
+
+	// Executable and its resolved runtime root.
+	if len(cmdSlice) > 0 && strings.TrimSpace(cmdSlice[0]) != "" {
+		rawBin := cmdSlice[0]
+		if !filepath.IsAbs(rawBin) {
+			if lp, err := exec.LookPath(rawBin); err == nil {
+				rawBin = lp
+			}
+		}
+		addBinRoot := func(binPath string) {
+			dir := filepath.Dir(binPath)
+			if filepath.Base(dir) == "bin" {
+				addRead(filepath.Dir(dir))
+			} else {
+				addRead(dir)
+			}
+		}
+		if filepath.IsAbs(rawBin) {
+			addBinRoot(rawBin)
+			if resolved, err := filepath.EvalSymlinks(rawBin); err == nil {
+				addBinRoot(resolved)
+			}
+		}
+	}
+
+	// Explicitly declared host mounts from imageMap[*].mounts (validated fail-closed).
+	for i, mt := range mounts {
+		if !filepath.IsAbs(mt.Path) {
+			return "", fmt.Errorf("imageMap mount[%d] path %q must be absolute", i, mt.Path)
+		}
+		cp := canonicalSandboxPath(mt.Path)
+		if isProhibitedHostMountPath(cp, realHome) {
+			return "", fmt.Errorf("imageMap mount[%d] path %q resolves to prohibited broad host directory %q", i, mt.Path, cp)
+		}
+		readAllow[cp] = true
+		if !mt.ReadOnly {
+			writeAllow[cp] = true
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("(version 1)\n")
+	b.WriteString("(allow default)\n")
+	for _, blocked := range []string{
+		"/Users",
+		"/Volumes",
+		"/private/tmp",
+		"/private/var/tmp",
+		"/private/var/folders",
+		"/Library/Application Support",
+	} {
+		fmt.Fprintf(&b, "(deny file-read-data file-write* (subpath %s))\n", sbQuote(blocked))
+	}
+
+	readPaths := make([]string, 0, len(readAllow))
+	for p := range readAllow {
+		readPaths = append(readPaths, p)
+	}
+	sort.Strings(readPaths)
+	for _, p := range readPaths {
+		fmt.Fprintf(&b, "(allow file-read-data (subpath %s))\n", sbQuote(p))
+	}
+
+	writePaths := make([]string, 0, len(writeAllow))
+	for p := range writeAllow {
+		writePaths = append(writePaths, p)
+	}
+	sort.Strings(writePaths)
+	for _, p := range writePaths {
+		fmt.Fprintf(&b, "(allow file-write* (subpath %s))\n", sbQuote(p))
+	}
+	return b.String(), nil
 }

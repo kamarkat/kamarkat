@@ -674,12 +674,15 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 
 	if cfg.Capabilities.Analytics {
-		an, aErr := StartAnalytics(runCtx, cfg, stateDir, emu.Postgres, restCfg, clientset)
+		an, aErr := StartAnalytics(runCtx, cfg, stateDir, emu.Postgres, restCfg, clientset, savedPorts.AnalyticsRegistry, usedPorts)
 		if aErr != nil {
 			_ = emu.Stop()
 			return nil, fmt.Errorf("starting analytics (capabilities.analytics): %w", aErr)
 		}
 		emu.Analytics = an
+		if regPort := urlPort("http://" + an.RegistryHost); regPort > 0 {
+			usedPorts[regPort] = true
+		}
 		for _, a := range an.AllowedAddrs() {
 			if guard != nil {
 				guard.AllowAddr(a)
@@ -989,9 +992,10 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OpenFGA:       urlPort(openfgaURL),
 		GitHubAPI:     urlPort(ep.GitHubAPI),
 		GitHubWeb:     urlPort(ep.GitHubWeb),
-		GitHubProxy:   urlPort(ep.GitHubProxy),
-		OCIRegistry:   urlPort("http://" + ep.OCIRegistry),
-		Kagent:        urlPort(ep.KagentAPI),
+		GitHubProxy:       urlPort(ep.GitHubProxy),
+		OCIRegistry:       urlPort("http://" + ep.OCIRegistry),
+		AnalyticsRegistry: urlPort(ep.AnalyticsSigning),
+		Kagent:            urlPort(ep.KagentAPI),
 		KagentPorts: func() KagentPortPrefs {
 			if emu.Kagent != nil {
 				return emu.Kagent.allocatedPorts
@@ -1151,6 +1155,7 @@ func (e *Emulator) controlHandler() http.Handler {
 	mux.HandleFunc("POST /__emu/snapshot", e.handleSaveSnapshot)
 	mux.HandleFunc("GET /__emu/snapshot", e.handleListSnapshots)
 	mux.HandleFunc("POST /__emu/restore", e.handleRestoreSnapshot)
+	mux.HandleFunc("POST /__emu/backup/export", e.handleBackupExport)
 	mux.HandleFunc("POST /__emu/faults", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Namespace string `json:"namespace"`

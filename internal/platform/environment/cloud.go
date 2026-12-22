@@ -112,6 +112,7 @@ func (c *CloudEnvironment) KubeClient() (client.Client, error)      { return c.k
 func (c *CloudEnvironment) KubeClientset() (kubernetes.Interface, error) { return c.clientset, nil }
 func (c *CloudEnvironment) KubeRESTConfig() *rest.Config              { return c.restCfg }
 func (c *CloudEnvironment) Endpoints() Endpoints                 { return c.endpoints }
+func (c *CloudEnvironment) Backup() BackupProvider               { return UnsupportedBackupProvider{Target: TargetCloud} }
 func (c *CloudEnvironment) Close() error                         { return nil }
 
 // Ready checks Kubernetes API reachability and verifies the namespace exists.

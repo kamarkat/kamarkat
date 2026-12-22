@@ -40,10 +40,22 @@ func resolveImageMapVars(m map[string]ImageTarget, vc VarContext) (map[string]Im
 		if err != nil {
 			return nil, fmt.Errorf("imageMap[%s]: %w", img, err)
 		}
+		var mounts []HostMountSpec
+		if len(t.Mounts) > 0 {
+			mounts = make([]HostMountSpec, 0, len(t.Mounts))
+			for i, mt := range t.Mounts {
+				mp, err := vc.ResolveString(mt.Path)
+				if err != nil {
+					return nil, fmt.Errorf("imageMap[%s].mounts[%d].path: %w", img, i, err)
+				}
+				mounts = append(mounts, HostMountSpec{Path: mp, ReadOnly: mt.ReadOnly})
+			}
+		}
 		out[img] = ImageTarget{
 			Command:       cmd,
 			Workdir:       wd,
 			Env:           env,
+			Mounts:        mounts,
 			LocalPortEnvs: append([]string(nil), t.LocalPortEnvs...),
 			LocalPorts:    append([]int(nil), t.LocalPorts...),
 		}

@@ -391,10 +391,17 @@ type PublicationTable struct {
 
 // ImageTarget maps an @sha256:-pinned container image reference to a local
 // command executed by the Agent Sandbox Mode Process Workload Runner.
+// HostMountSpec declares an explicit host filesystem mount for an Actor's imageMap target.
+type HostMountSpec struct {
+	Path     string `yaml:"path" json:"path"`
+	ReadOnly bool   `yaml:"readOnly,omitempty" json:"readOnly,omitempty"`
+}
+
 type ImageTarget struct {
 	Command       []string          `yaml:"command" json:"command"`
 	Workdir       string            `yaml:"workdir,omitempty" json:"workdir,omitempty"`
 	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Mounts        []HostMountSpec   `yaml:"mounts,omitempty" json:"mounts,omitempty"`
 	LocalPortEnvs []string          `yaml:"localPortEnvs,omitempty" json:"localPortEnvs,omitempty"`
 	LocalPorts    []int             `yaml:"localPorts,omitempty" json:"localPorts,omitempty"`
 }

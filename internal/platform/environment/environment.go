@@ -43,6 +43,7 @@ type Environment interface {
 	KubeClientset() (kubernetes.Interface, error)
 	KubeRESTConfig() *rest.Config
 	Endpoints() Endpoints
+	Backup() BackupProvider
 	Close() error
 }
 
@@ -72,6 +73,9 @@ func VerifyContract(ctx context.Context, env Environment) error {
 	ep := env.Endpoints()
 	if ep.K8sAPI == "" {
 		return fmt.Errorf("environment %q missing K8sAPI endpoint", env.Name())
+	}
+	if env.Backup() == nil {
+		return fmt.Errorf("environment %q Backup() provider is nil", env.Name())
 	}
 	return nil
 }

@@ -67,6 +67,14 @@ static const char *const kMappedPrefixes[] = {
 	"/config",
 };
 
+static const char *const kBlockedHomeSubdirs[] = {
+	"/.aws",
+	"/.config/gcloud",
+	"/.azure",
+	"/.kube",
+	"/.ssh",
+};
+
 static const char *actor_root(void) {
 	const char *r = getenv("KAKT_ACTOR_ROOT");
 	return (r && r[0] == '/') ? r : NULL;
@@ -107,6 +115,22 @@ static const char *translate_path(const char *in, char *buf, size_t sz) {
 				return buf;
 			}
 			return in;
+		}
+	}
+	const char *host_home = getenv("KAKT_HOST_HOME");
+	if (host_home && host_home[0] == '/') {
+		size_t hlen = strlen(host_home);
+		while (hlen > 1 && host_home[hlen - 1] == '/') hlen--;
+		if (strncmp(cand, host_home, hlen) == 0 && (cand[hlen] == '/' || cand[hlen] == '\0')) {
+			const char *rel = cand + hlen;
+			for (size_t i = 0; i < sizeof(kBlockedHomeSubdirs) / sizeof(kBlockedHomeSubdirs[0]); i++) {
+				if (matches_prefix(rel, kBlockedHomeSubdirs[i])) {
+					int n = snprintf(buf, sz, "%s/.blocked-host-cred", root);
+					if (n > 0 && (size_t)n < sz) {
+						return buf;
+					}
+				}
+			}
 		}
 	}
 	return in;

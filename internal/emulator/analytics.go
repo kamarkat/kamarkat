@@ -98,6 +98,7 @@ type AnalyticsSupervisor struct {
 	statusToken  string
 	trust        analytics.TrustPolicy
 	store        *analytics.MemStore
+	persistMu    sync.Mutex
 	dbtPassword  string
 	ingestPWFile string
 
@@ -118,7 +119,7 @@ type AnalyticsSupervisor struct {
 
 // StartAnalytics provisions and starts the capability from the verified cache.
 // It downloads nothing.
-func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *PostgresSupervisor, restCfg *rest.Config, clientset kubernetes.Interface) (*AnalyticsSupervisor, error) {
+func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *PostgresSupervisor, restCfg *rest.Config, clientset kubernetes.Interface, preferredRegistryPort int, reservedPorts map[int]bool) (*AnalyticsSupervisor, error) {
 	if pg == nil || pg.AdminURL == "" {
 		return nil, fmt.Errorf("capabilities.analytics needs the emulator's Postgres (run `kakt emu fetch postgres`)")
 	}
@@ -164,7 +165,7 @@ func StartAnalytics(ctx context.Context, cfg Config, stateDir string, pg *Postgr
 		s.Stop()
 		return nil, err
 	}
-	if err := s.startRegistryAndSigner(); err != nil {
+	if err := s.startRegistryAndSignerWithPort(preferredRegistryPort, reservedPorts); err != nil {
 		s.Stop()
 		return nil, err
 	}
@@ -356,6 +357,10 @@ func (s *AnalyticsSupervisor) provision(ctx context.Context, adminURL string) er
 // signing endpoint (ADR-123 §4, §4a, §9): the shared Service on loopback, with
 // an in-memory store and a per-instance key.
 func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
+	return s.startRegistryAndSignerWithPort(0, nil)
+}
+
+func (s *AnalyticsSupervisor) startRegistryAndSignerWithPort(preferredPort int, reserved map[int]bool) error {
 	key, err := loadOrCreateECDSASigner(filepath.Join(s.dir, "secrets", "signer.key"))
 	if err != nil {
 		return err
@@ -385,7 +390,12 @@ func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
 	}
 	signer := analytics.LocalSigner{Key: key, ID: keyID}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var ln net.Listener
+	if preferredPort > 0 {
+		ln, _, err = ListenAvailablePort("127.0.0.1", preferredPort, reserved, io.Discard)
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		return err
 	}
@@ -402,7 +412,15 @@ func (s *AnalyticsSupervisor) startRegistryAndSigner() error {
 		Store: s.store,
 		Host:  s.RegistryHost,
 	}
-	srv := &http.Server{Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	baseHandler := svc.Handler()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		baseHandler.ServeHTTP(w, r)
+		switch r.Method {
+		case http.MethodPut, http.MethodPost, http.MethodPatch, http.MethodDelete:
+			_ = s.PersistState()
+		}
+	})
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	s.servers = append(s.servers, srv)
 	return nil
@@ -502,6 +520,8 @@ func (s *AnalyticsSupervisor) PersistState() error {
 	if s == nil || s.store == nil {
 		return nil
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	return writeJSONFileAtomic(filepath.Join(s.dir, "memstore.json"), s.store.Snapshot())
 }
 

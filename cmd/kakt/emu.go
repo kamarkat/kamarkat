@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -54,6 +56,7 @@ func newEmuCmd() *cobra.Command {
 		newEmuSandboxCmd(),
 		newEmuApplyCmd(),
 		newEmuSnapshotCmd(),
+		newEmuBackupCmd(),
 		newEmuPurgeCmd(),
 	)
 	return cmd
@@ -561,8 +564,20 @@ func newEmuFetchCmd() *cobra.Command {
 				b, _ := json.MarshalIndent(res, "", "  ")
 				fmt.Println(string(b))
 				return nil
+			case "backup":
+				bins, err := emulator.FetchBackupArtifacts(cmd.Context())
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(map[string]any{
+					"capability": "backup",
+					"restic":     bins.Restic,
+					"rclone":     bins.Rclone,
+				}, "", "  ")
+				fmt.Println(string(b))
+				return nil
 			default:
-				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics, s3, kagent)", args[0])
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics, s3, kagent, backup)", args[0])
 			}
 		},
 	}
@@ -943,4 +958,170 @@ func runCommandWithEmuEnv(ctx context.Context, desc emulator.InstanceDescriptor,
 	}
 	c.Env = env
 	return c.Run()
+}
+
+func newEmuBackupCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "backup",
+		Short: "Coordinated Restic backup and staged restore (ADR-125)",
+	}
+
+	var name, stateDir, repo, passwordFile, remoteRepo, rcloneConfig, snapshotID, oldPassFile, newPassFile string
+	var tags []string
+	var readData, useWorktree bool
+
+	exportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "Capture a coordinated recovery point into the local Restic repo and optionally copy remotely",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			opts := emulator.BackupExportOptions{
+				InstanceName:     resolvedName,
+				StateDir:         stateDir,
+				RepoPath:         repo,
+				PasswordFile:     passwordFile,
+				RemoteRepo:       remoteRepo,
+				RcloneConfigPath: rcloneConfig,
+				Tags:             tags,
+			}
+			if desc, err := emulator.LoadDescriptor(resolvedName); err == nil && emulator.IsAlive(cmd.Context(), desc) {
+				body, _ := json.Marshal(opts)
+				req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, desc.Endpoints.Control+"/__emu/backup/export", bytes.NewReader(body))
+				if err != nil {
+					return err
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := (&http.Client{Timeout: 15 * time.Minute}).Do(req)
+				if err != nil {
+					return err
+				}
+				defer resp.Body.Close()
+				raw, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode >= 300 {
+					return fmt.Errorf("backup export failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+				}
+				fmt.Println(strings.TrimSpace(string(raw)))
+				return nil
+			}
+			res, err := emulator.BackupExport(cmd.Context(), nil, opts)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	exportCmd.Flags().StringVar(&name, "name", "", "Instance name")
+	exportCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate instance name per git worktree")
+	exportCmd.Flags().StringVar(&stateDir, "state-dir", "", "Override emulator stateDir")
+	exportCmd.Flags().StringVar(&repo, "repo", "", "Host-managed local Restic repository path (required, outside stateDir)")
+	exportCmd.Flags().StringVar(&passwordFile, "password-file", "", "Path to Restic repository password file (required)")
+	exportCmd.Flags().StringVar(&remoteRepo, "remote-repo", "", "Optional remote Restic repository (e.g. rclone:drive:WaypointBackups)")
+	exportCmd.Flags().StringVar(&rcloneConfig, "rclone-config", "", "Path to ephemeral 0600 rclone config file")
+	exportCmd.Flags().StringSliceVar(&tags, "tag", nil, "Optional Restic snapshot tags")
+	_ = exportCmd.MarkFlagRequired("repo")
+	_ = exportCmd.MarkFlagRequired("password-file")
+
+	restoreCmd := &cobra.Command{
+		Use:   "restore",
+		Short: "Perform a staged, crash-safe restore from a local or remote Restic snapshot",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			if desc, err := emulator.LoadDescriptor(resolvedName); err == nil && emulator.IsAlive(cmd.Context(), desc) {
+				return fmt.Errorf("cannot restore while instance %q is running (run `kakt emu down --name %s` first)", resolvedName, resolvedName)
+			}
+			res, err := emulator.BackupRestore(cmd.Context(), emulator.BackupRestoreOptions{
+				InstanceName:     resolvedName,
+				StateDir:         stateDir,
+				RepoPath:         repo,
+				PasswordFile:     passwordFile,
+				SnapshotID:       snapshotID,
+				RemoteRepo:       remoteRepo,
+				RcloneConfigPath: rcloneConfig,
+			})
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	restoreCmd.Flags().StringVar(&name, "name", "", "Instance name")
+	restoreCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate instance name per git worktree")
+	restoreCmd.Flags().StringVar(&stateDir, "state-dir", "", "Override emulator stateDir")
+	restoreCmd.Flags().StringVar(&repo, "repo", "", "Local Restic repository path")
+	restoreCmd.Flags().StringVar(&remoteRepo, "remote-repo", "", "Remote Restic repository (used when local repo is absent)")
+	restoreCmd.Flags().StringVar(&rcloneConfig, "rclone-config", "", "Path to ephemeral 0600 rclone config file")
+	restoreCmd.Flags().StringVar(&passwordFile, "password-file", "", "Path to Restic repository password file (required)")
+	restoreCmd.Flags().StringVar(&snapshotID, "snapshot", "latest", "Snapshot ID to restore")
+	_ = restoreCmd.MarkFlagRequired("password-file")
+
+	snapshotsCmd := &cobra.Command{
+		Use:   "snapshots",
+		Short: "List snapshots in a local or remote Restic repository",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			snaps, err := emulator.BackupSnapshots(cmd.Context(), repo, passwordFile, rcloneConfig)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(snaps, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	snapshotsCmd.Flags().StringVar(&repo, "repo", "", "Restic repository path or remote URL (required)")
+	snapshotsCmd.Flags().StringVar(&passwordFile, "password-file", "", "Path to Restic repository password file (required)")
+	snapshotsCmd.Flags().StringVar(&rcloneConfig, "rclone-config", "", "Path to ephemeral 0600 rclone config file")
+	_ = snapshotsCmd.MarkFlagRequired("repo")
+	_ = snapshotsCmd.MarkFlagRequired("password-file")
+
+	checkCmd := &cobra.Command{
+		Use:   "check",
+		Short: "Verify Restic repository integrity (`restic check`)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := emulator.BackupCheck(cmd.Context(), repo, passwordFile, rcloneConfig, readData); err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(map[string]any{"ok": true, "readData": readData, "repo": repo}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	checkCmd.Flags().StringVar(&repo, "repo", "", "Restic repository path or remote URL (required)")
+	checkCmd.Flags().StringVar(&passwordFile, "password-file", "", "Path to Restic repository password file (required)")
+	checkCmd.Flags().StringVar(&rcloneConfig, "rclone-config", "", "Path to ephemeral 0600 rclone config file")
+	checkCmd.Flags().BoolVar(&readData, "read-data", false, "Read and verify all repository packfile data")
+	_ = checkCmd.MarkFlagRequired("repo")
+	_ = checkCmd.MarkFlagRequired("password-file")
+
+	rotateCmd := &cobra.Command{
+		Use:   "rotate-key",
+		Short: "Rotate the Restic repository key across local and optional remote repositories",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := emulator.BackupRotateKey(cmd.Context(), repo, oldPassFile, newPassFile, ""); err != nil {
+				return err
+			}
+			if strings.TrimSpace(remoteRepo) != "" {
+				if err := emulator.BackupRotateKey(cmd.Context(), remoteRepo, oldPassFile, newPassFile, rcloneConfig); err != nil {
+					return err
+				}
+			}
+			b, _ := json.MarshalIndent(map[string]any{"rotated": true, "repo": repo, "remoteRepo": remoteRepo}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	rotateCmd.Flags().StringVar(&repo, "repo", "", "Local Restic repository path (required)")
+	rotateCmd.Flags().StringVar(&remoteRepo, "remote-repo", "", "Optional remote Restic repository")
+	rotateCmd.Flags().StringVar(&rcloneConfig, "rclone-config", "", "Path to ephemeral 0600 rclone config file")
+	rotateCmd.Flags().StringVar(&oldPassFile, "old-password-file", "", "Current password file (required)")
+	rotateCmd.Flags().StringVar(&newPassFile, "new-password-file", "", "New password file (required)")
+	_ = rotateCmd.MarkFlagRequired("repo")
+	_ = rotateCmd.MarkFlagRequired("old-password-file")
+	_ = rotateCmd.MarkFlagRequired("new-password-file")
+
+	root.AddCommand(exportCmd, restoreCmd, snapshotsCmd, checkCmd, rotateCmd)
+	return root
 }

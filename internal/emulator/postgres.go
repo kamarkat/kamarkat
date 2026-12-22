@@ -235,6 +235,7 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		for _, k := range dbKeys {
 			dbName := emuDatabaseName(cfg.TenantID, cfg.AppID, k)
 			_ = execPostgresSQL(ctx, resolvedExternalURL, fmt.Sprintf(`CREATE DATABASE %s`, quotePGIdent(dbName)))
+			_ = execPostgresSQL(ctx, resolvedExternalURL, fmt.Sprintf(`ALTER DATABASE %s SET TimeZone TO 'UTC'`, quotePGIdent(dbName)))
 			if u, err := replaceURLDatabase(resolvedExternalURL, dbName); err == nil {
 				urls[k] = u
 			} else {
@@ -289,7 +290,7 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		initCmd := exec.CommandContext(ctx, filepath.Join(pgRoot, "bin", "initdb"),
 			"-D", dataDir, "-U", "kakt", "--auth=trust", "--encoding=UTF8", "--no-sync",
 		)
-		initCmd.Env = append(os.Environ(), "LC_ALL=C")
+		initCmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
 		if cred != nil {
 			initCmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 		}
@@ -359,6 +360,7 @@ func (s *PostgresSupervisor) startPGProcess(ctx context.Context) error {
 		"-p", strconv.Itoa(s.Port),
 		"-k", "", // Disable Unix domain sockets so deep stateDir paths never exceed sun_path limits
 		"-c", "max_connections=100",
+		"-c", "timezone=UTC",
 	}
 	if s.k3sBounded {
 		args = append(args,
@@ -370,6 +372,7 @@ func (s *PostgresSupervisor) startPGProcess(ctx context.Context) error {
 		args = append(args, "-F") // Skip fsync for ephemeral test speed
 	}
 	pgCmd := exec.Command(pgBin, args...)
+	pgCmd.Env = append(os.Environ(), "TZ=UTC")
 	pgCmd.Stdout = logBuf
 	pgCmd.Stderr = logBuf
 	attr := &syscall.SysProcAttr{Setpgid: true}
@@ -449,6 +452,9 @@ func createIsolatedDatabase(ctx context.Context, adminURL, dbName, roleName stri
 		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 			return err
 		}
+	}
+	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`ALTER DATABASE %s SET TimeZone TO 'UTC'`, qDB)); err != nil {
+		return err
 	}
 	if err := execPostgresSQL(ctx, adminURL, fmt.Sprintf(`REVOKE ALL ON DATABASE %s FROM PUBLIC`, qDB)); err != nil {
 		return err
