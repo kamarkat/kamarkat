@@ -19,6 +19,13 @@ const (
 	GuestDataDiskSize  = "48GiB"
 	GuestDataDiskBytes = int64(48) * 1024 * 1024 * 1024
 
+	// Host space a VM really takes. Both disks are sparse, so their sizes are limits,
+	// not use. Measured 2026-12-15 after a first install; the reserve keeps the host
+	// from filling up, which would fail writes inside the guest.
+	InstalledDataBytes   = int64(22) * 1024 * 1024 * 1024
+	InstalledSystemBytes = int64(10) * 1024 * 1024 * 1024
+	HostDiskReserveBytes = int64(8) * 1024 * 1024 * 1024
+
 	// MacOSSocketPathLimit is sockaddr_un.sun_path max on macOS minus NUL.
 	MacOSSocketPathLimit = 104
 

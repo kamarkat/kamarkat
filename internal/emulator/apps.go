@@ -339,6 +339,17 @@ func launchSingleDeclaredApp(ctx context.Context, c client.Client, cfg Config, a
 	return waitAppReady(ctx, c, cfg.Namespace, podName, app, pm, pr)
 }
 
+// deleteRetainedAppPods removes the app Pods kept in etcd before the pod controller
+// starts. After a crash or a restored live backup they still read Running, and the
+// controller would launch them from their image without the app's settings.
+func deleteRetainedAppPods(ctx context.Context, c client.Client, ns string) error {
+	if err := c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(ns),
+		client.MatchingLabels{"kakt.io/managed-app": "true"}, client.GracePeriodSeconds(0)); err != nil {
+		return fmt.Errorf("deleting app pods retained from a previous run: %w", err)
+	}
+	return nil
+}
+
 func upsertAppService(ctx context.Context, c client.Client, ns string, app AppSpec, pm map[string]int, labels map[string]string) error {
 	var svcPorts []corev1.ServicePort
 	for _, p := range app.Ports {

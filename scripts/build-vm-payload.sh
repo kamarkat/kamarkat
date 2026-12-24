@@ -34,7 +34,7 @@ WORK_DIR="${WORK_DIR:-/tmp/vm-payload-work}"
 STAGE="${WORK_DIR}/stage"
 CACHE="${WORK_DIR}/dl-cache"
 mkdir -p "${OUT_DIR}" "${STAGE}/bin" "${STAGE}/images" "${STAGE}/manifests/charts" "${STAGE}/assets/gvisor" \
-  "${STAGE}/cache/postgres/archives" "${STAGE}/cache/s3/archives" "${CACHE}" "${WORK_DIR}/charts"
+  "${STAGE}/cache/postgres/archives" "${STAGE}/cache/s3/archives" "${STAGE}/cache/backup/archives" "${CACHE}" "${WORK_DIR}/charts"
 
 verify_sha256() {
   local file="$1" want="$2"
@@ -102,6 +102,14 @@ download_verified_256 \
 mkdir -p "${STAGE}/cache/s3/unpacked/versitygw-v1.11.0"
 tar -xzf "${STAGE}/cache/s3/archives/${VGW_TAR}" -C "${STAGE}/cache/s3/unpacked/versitygw-v1.11.0"
 printf "hardlinks-v2:8bd88019511c288de3ce2e5f0efb86f4092a98f7067371a1a8fa461ec0cc161b\n" > "${STAGE}/cache/s3/unpacked/versitygw-v1.11.0.sha256"
+
+# PostgreSQL client for backups (ADR-125): the pin of internal/emulator/backup_artifacts.go.
+# kakt verifies and unpacks it on first use. Restic and rclone run on the host.
+PG_CLIENT_TGZ="postgresql-18.7.0-aarch64-unknown-linux-gnu.tar.gz"
+download_verified_256 \
+  "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/${PG_CLIENT_TGZ}" \
+  "${STAGE}/cache/backup/archives/${PG_CLIENT_TGZ}" \
+  "6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf"
 
 echo "[5/7] Cross-compiling Substrate & kagent Go components (linux/arm64) and packaging OCI tarballs..."
 SUB_BINS="${WORK_DIR}/sub-bins"
@@ -476,7 +484,9 @@ rm -f "${DATA_DIR}/k3s/agent/etc/containerd/config.toml.tmpl"
 cat > /etc/systemd/system/k3s.service <<'UNIT'
 [Unit]
 Description=Lightweight Kubernetes (k3s)
-After=network-online.target
+# Lima mounts the data disk in cloud-final, which itself runs after multi-user.target:
+# started any earlier, k3s would create an empty cluster on the system disk.
+After=network-online.target cloud-final.service
 Wants=network-online.target
 
 [Service]
@@ -492,10 +502,13 @@ TimeoutStartSec=0
 Restart=always
 RestartSec=5s
 OOMScoreAdjust=-999
+ExecStartPre=/usr/bin/mountpoint -q /var/lib/kamarkat
+# Swaps in a committed restore, if one is waiting (ADR-125).
+ExecStartPre=/opt/kamarkat/bin/kakt vm guest-restore --apply
 ExecStart=/usr/local/bin/k3s server
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=cloud-init.target
 UNIT
 
 cat > /etc/systemd/system/kakt-emu.service <<'UNIT'
@@ -509,17 +522,19 @@ Type=simple
 MemoryMin=256M
 Environment=KAKT_EMU_POSTGRES_CACHE=/opt/kamarkat/cache/postgres
 Environment=KAKT_EMU_S3_CACHE=/opt/kamarkat/cache/s3
+Environment=KAKT_EMU_BACKUP_CACHE=/opt/kamarkat/cache/backup
 Environment=PATH=/opt/waypoint/bin:/opt/kamarkat/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/opt/kamarkat/bin/kakt emu serve --config /var/lib/kamarkat/waypoint/kamarkat-emu.yaml --state-dir /var/lib/kamarkat/emu-data
 Restart=always
 RestartSec=3s
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=cloud-init.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable k3s.service
+# reenable also drops the links of units installed before.
+systemctl reenable k3s.service
 systemctl restart k3s.service
 
 until /usr/local/bin/k3s kubectl get nodes >/dev/null 2>&1; do sleep 2; done

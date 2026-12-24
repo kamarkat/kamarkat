@@ -284,7 +284,7 @@ func Ensure(ctx context.Context, opts EnsureOptions) (*VMURLs, error) {
 			}
 			startEmuScript := strings.Join([]string{
 				"set -euo pipefail",
-				"systemctl enable --now kakt-emu.service",
+				"systemctl reenable kakt-emu.service",
 				"systemctl restart kakt-emu.service",
 				fmt.Sprintf("printf '%%s\\n' %q > %s", cfgSum, cfgStamp),
 			}, "\n")
@@ -602,3 +602,33 @@ func Purge(ctx context.Context, customLimaHome, name, sshConfigPath string) erro
 
 // Unused helper check to ensure sha256 stays referenced cleanly if refactored.
 var _ = sha256.New
+
+// GuestCommand returns the host command line that runs args as root in the guest,
+// for callers that stream its stdin or stdout.
+func GuestCommand(customLimaHome, name string, args ...string) ([]string, error) {
+	limaHome, err := ResolveLimaHome(customLimaHome, name)
+	if err != nil {
+		return nil, err
+	}
+	limactlPath, err := LocateLimactl()
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{
+		"/usr/bin/env", "LIMA_HOME=" + limaHome, "LIMA_SSH_PORT_FORWARDER=false",
+		limactlPath, "shell", "--workdir", "/", InstanceName(name), "--", "sudo",
+	}, args...), nil
+}
+
+// Running reports whether the VM is started.
+func Running(ctx context.Context, customLimaHome, name string) (bool, error) {
+	limaHome, err := ResolveLimaHome(customLimaHome, name)
+	if err != nil {
+		return false, err
+	}
+	limactlPath, err := LocateLimactl()
+	if err != nil {
+		return false, err
+	}
+	return isInstanceRunning(ctx, &LimaRunner{LimactlPath: limactlPath, LimaHome: limaHome}, InstanceName(name))
+}

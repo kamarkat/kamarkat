@@ -281,7 +281,7 @@ func (b *ateapiBridge) loadPersisted() error {
 					b.tags[keyNSName(msg.GetMetadata().GetAtespace(), msg.GetMetadata().GetName())] = &ateTagRecord{
 						Proto:      &msg,
 						SnapshotID: wrap.SnapshotID,
-						DataDir:    wrap.DataDir,
+						DataDir:    rebaseAteapiPath(base, wrap.DataDir),
 					}
 				}
 			}
@@ -326,7 +326,7 @@ func (b *ateapiBridge) loadPersisted() error {
 					ID:         ps.ID,
 					Generation: ps.Generation,
 					URI:        ps.URI,
-					DataDir:    ps.DataDir,
+					DataDir:    rebaseAteapiPath(base, ps.DataDir),
 					Fidelity:   ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
 					Owner:      ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR,
 					CreateTime: time.Unix(ps.CreateUnix, 0),
@@ -335,7 +335,7 @@ func (b *ateapiBridge) loadPersisted() error {
 			rec := &ateActorRecord{
 				Proto:        &msg,
 				EgressPolicy: pol,
-				RootfsDir:    pa.RootfsDir,
+				RootfsDir:    rebaseAteapiPath(base, pa.RootfsDir),
 				Snapshots:    snaps,
 				NextSnapGen:  pa.NextSnapGen,
 			}
@@ -584,6 +584,24 @@ func (b *ateapiBridge) DeleteActorTemplate(_ context.Context, req *ateapipb.Dele
 	delete(b.templates, k)
 	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "templates", ref.GetAtespace(), ref.GetName()+".json"))
 	return out, nil
+}
+
+// resumeGoldenWarmups finishes the golden snapshots a previous run left pending, after
+// a stop, a crash or a restored backup. kagent waits for them and never recreates them.
+func (b *ateapiBridge) resumeGoldenWarmups() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, rec := range b.templates {
+		if rec.Proto.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+			continue
+		}
+		golden := rec.Proto.GetStatus().GetGoldenSnapshotStatus()
+		if golden.GetGoldenTag() != nil || golden.GetErrorMessage() != "" {
+			continue
+		}
+		m := rec.Proto.GetMetadata()
+		go b.runGoldenWarmup(m.GetAtespace(), m.GetName(), m.GetUid())
+	}
 }
 
 func (b *ateapiBridge) runGoldenWarmup(ns, tplName, tplUID string) {

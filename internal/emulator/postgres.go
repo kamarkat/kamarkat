@@ -297,17 +297,14 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		if out, err := initCmd.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("initdb failed (%w):\n%s", err, strings.TrimSpace(string(out)))
 		}
-		if cfg.EffectiveSubstrate() == SubstrateK3s {
-			hbaPath := filepath.Join(dataDir, "pg_hba.conf")
-			hbaExtra := "\n# Allow k3s pod CIDR (Cilium/Flannel) & guest node connections inside VM\nhost all all 10.42.0.0/16 trust\nhost all all 10.0.0.0/8 trust\n"
-			if f, fErr := os.OpenFile(hbaPath, os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
-				_, _ = f.WriteString(hbaExtra)
-				_ = f.Close()
-			}
-		}
 	} else {
 		// Remove stale lockfile from an unclean exit before booting postgres on the retained PGDATA.
 		_ = os.Remove(filepath.Join(dataDir, "postmaster.pid"))
+	}
+	if cfg.EffectiveSubstrate() == SubstrateK3s {
+		if err := allowK3sPodNetworks(dataDir); err != nil {
+			return nil, err
+		}
 	}
 
 	prov, pErr := NewSubstrateProvider(cfg)
@@ -345,6 +342,29 @@ func StartPostgresSupervisorWithPort(ctx context.Context, cfg Config, stateDir, 
 		sup.URL = sup.DatabaseURLs[dbKeys[0]]
 	}
 	return sup, nil
+}
+
+// allowK3sPodNetworks lets k3s pods and guest node addresses connect. It runs on
+// every start because a restored PGDATA is initialised outside this function.
+func allowK3sPodNetworks(dataDir string) error {
+	const rules = "\n# Allow k3s pod CIDR (Cilium/Flannel) & guest node connections inside VM\nhost all all 10.42.0.0/16 trust\nhost all all 10.0.0.0/8 trust\n"
+	hbaPath := filepath.Join(dataDir, "pg_hba.conf")
+	raw, err := os.ReadFile(hbaPath)
+	if err != nil {
+		return fmt.Errorf("reading pg_hba.conf: %w", err)
+	}
+	if strings.Contains(string(raw), rules) {
+		return nil
+	}
+	f, err := os.OpenFile(hbaPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("opening pg_hba.conf: %w", err)
+	}
+	if _, err := f.WriteString(rules); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing pg_hba.conf: %w", err)
+	}
+	return f.Close()
 }
 
 func (s *PostgresSupervisor) startPGProcess(ctx context.Context) error {

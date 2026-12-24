@@ -142,43 +142,49 @@ func (e *Emulator) persistRuntimeState(ctx context.Context) error {
 	if err := os.MkdirAll(stateRoot, 0o755); err != nil {
 		return err
 	}
-	if e.Gateway != nil {
-		if err := writeJSONFileAtomic(filepath.Join(stateRoot, "gateway.json"), e.Gateway.Snapshot()); err != nil {
-			return err
+	// Every component is attempted, so one failure cannot skip the others at shutdown.
+	var errs []error
+	fail := func(what string, err error) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("persisting %s: %w", what, err))
 		}
+	}
+	if e.Gateway != nil {
+		fail("gateway", writeJSONFileAtomic(filepath.Join(stateRoot, "gateway.json"), e.Gateway.Snapshot()))
 	}
 	if e.OpenFGA != nil {
 		savePersistedOpenFGAToken(e.stateDir, e.OpenFGA.Token())
-		if fgaSnap, err := e.OpenFGA.Snapshot(ctx); err == nil {
-			if err := writeJSONFileAtomic(filepath.Join(stateRoot, "openfga.json"), fgaSnap); err != nil {
-				return err
-			}
+		fgaSnap, err := e.OpenFGA.Snapshot(ctx)
+		if err == nil {
+			err = writeJSONFileAtomic(filepath.Join(stateRoot, "openfga.json"), fgaSnap)
 		}
+		fail("openfga", err)
 	}
 	if e.Lakehouse != nil && e.Lakehouse.OpenFGA != nil {
-		if lgaSnap, err := e.Lakehouse.OpenFGA.Snapshot(ctx); err == nil {
-			if err := writeJSONFileAtomic(filepath.Join(stateRoot, "lakehouse-openfga.json"), lgaSnap); err != nil {
-				return err
-			}
+		lgaSnap, err := e.Lakehouse.OpenFGA.Snapshot(ctx)
+		if err == nil {
+			err = writeJSONFileAtomic(filepath.Join(stateRoot, "lakehouse-openfga.json"), lgaSnap)
 		}
+		fail("lakehouse openfga", err)
 	}
-	if modelSets, err := e.listModelSets(ctx); err == nil && len(modelSets) > 0 {
-		if err := writeJSONFileAtomic(filepath.Join(stateRoot, "modelsets.json"), modelSets); err != nil {
-			return err
-		}
-	} else {
-		_ = os.Remove(filepath.Join(stateRoot, "modelsets.json"))
+	modelSetsPath := filepath.Join(stateRoot, "modelsets.json")
+	modelSets, err := e.listModelSets(ctx)
+	switch {
+	case err != nil:
+		fail("analytics model sets", err)
+	case len(modelSets) > 0:
+		fail("analytics model sets", writeJSONFileAtomic(modelSetsPath, modelSets))
+	default:
+		_ = os.Remove(modelSetsPath)
 	}
 	if len(e.appModes) > 0 {
-		if err := savePersistedModes(e.stateDir, persistedModes{
+		fail("app modes", savePersistedModes(e.stateDir, persistedModes{
 			ConfigHash:     e.Config.CanonicalHash(),
 			BaseConfigHash: e.baseConfigHash,
 			Apps:           e.appModes,
-		}); err != nil {
-			return err
-		}
+		}))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // loadRetainedRuntimeState reloads previously persisted Gateway, OpenFGA, and

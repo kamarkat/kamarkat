@@ -18,8 +18,8 @@ func TestPinnedBackupArtifactsAllPlatforms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PinnedBackupArtifacts(%s, %s) failed: %v", tc.goos, tc.goarch, err)
 		}
-		if len(arts) != 2 {
-			t.Fatalf("expected 2 backup artifacts for %s/%s, got %d", tc.goos, tc.goarch, len(arts))
+		if len(arts) != 3 {
+			t.Fatalf("expected 3 backup artifacts for %s/%s, got %d", tc.goos, tc.goarch, len(arts))
 		}
 		for _, a := range arts {
 			if len(a.SHA256) != 64 {
@@ -39,76 +39,6 @@ func TestValidateHostRepoOutsideStateDir(t *testing.T) {
 	}
 	if err := validateHostRepoOutsideStateDir(filepath.Join(filepath.Dir(stateDir), "host-backup-repo"), stateDir); err != nil {
 		t.Fatalf("expected repo outside stateDir to succeed, got: %v", err)
-	}
-}
-
-func TestStageDurableStateExcludesSecretsAndEphemeral(t *testing.T) {
-	stateDir := t.TempDir()
-	mustWrite := func(rel, content string) {
-		p := filepath.Join(stateDir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Durable paths (must be captured)
-	mustWrite("s3/data/bucket1/obj.txt", "object-data")
-	mustWrite("s3/sidecar/bucket1/meta.json", "{}")
-	mustWrite("s3/versions/bucket1/v1", "version-data")
-	mustWrite("state/openfga.json", `{"tuples":[]}`)
-	mustWrite("state/gateway.json", `{"routes":[]}`)
-	mustWrite("workspaces/ns/app/ws1/file.txt", "ws-data")
-	mustWrite("github/org/repo.git/HEAD", "ref: refs/heads/main")
-
-	// Regeneratable & ephemeral paths (must be excluded)
-	mustWrite("s3/secrets/access-key", "kakt-secret")
-	mustWrite("s3/secrets/secret-key", "super-secret")
-	mustWrite("pki/ca.key", "private-key")
-	mustWrite("kubeconfig", "kubeconfig-data")
-	mustWrite("state/openfga.token", "token")
-	mustWrite("state/ports.json", "{}")
-	mustWrite("logs/app.log", "log-line")
-	mustWrite("postgres/data/PG_VERSION", "18")
-
-	dst := filepath.Join(t.TempDir(), "staged")
-	captured, err := StageDurableState(stateDir, dst)
-	if err != nil {
-		t.Fatalf("StageDurableState failed: %v", err)
-	}
-	if len(captured) == 0 {
-		t.Fatalf("expected captured durable paths")
-	}
-
-	for _, mustExist := range []string{
-		"s3/data/bucket1/obj.txt",
-		"s3/sidecar/bucket1/meta.json",
-		"s3/versions/bucket1/v1",
-		"state/openfga.json",
-		"state/gateway.json",
-		"workspaces/ns/app/ws1/file.txt",
-		"github/org/repo.git/HEAD",
-	} {
-		if _, err := os.Stat(filepath.Join(dst, mustExist)); err != nil {
-			t.Fatalf("expected durable file %s to be staged: %v", mustExist, err)
-		}
-	}
-
-	for _, mustExclude := range []string{
-		"s3/secrets/access-key",
-		"s3/secrets/secret-key",
-		"pki/ca.key",
-		"kubeconfig",
-		"state/openfga.token",
-		"state/ports.json",
-		"logs/app.log",
-		"postgres/data/PG_VERSION",
-	} {
-		if _, err := os.Stat(filepath.Join(dst, mustExclude)); !os.IsNotExist(err) {
-			t.Fatalf("expected excluded path %s NOT to be staged", mustExclude)
-		}
 	}
 }
 

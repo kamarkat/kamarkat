@@ -11,6 +11,8 @@ The local emulator (`kakt emu`, ADR-119) and its Linux VM runtime (`kakt vm`, AD
 - **PostgreSQL (`<stateDir>/postgres/`):** A multi-database, multi-role transactional cluster holding platform and declared application databases (ADR-120).
 - **VersityGW POSIX object storage (`<stateDir>/s3/`):** S3 buckets, objects, and multipart state colocated on a single persistent filesystem under `data/`, `--sidecar` (`sidecar/`), and `--versioning-dir` (`versions/`), alongside `<stateDir>/s3/secrets/` containing only regeneratable local access keys (`access-key`, `secret-key`, `credentials`).
 - **Emulator-managed durable state:** `<stateDir>/state/` (`openfga.json`, `lakehouse-openfga.json`, `gateway.json`, `modelsets.json`), `<stateDir>/workspaces/`, and `<stateDir>/github/` (when `capabilities.github` is enabled).
+- **Published artefacts and Kubernetes state:** `<stateDir>/oci/` (packs and images pushed to the local registry), `<stateDir>/npm/` (locally published packages), `<stateDir>/analytics/` (published models), `<stateDir>/kagent/` (agent sessions), and `<stateDir>/etcd/` (Kubernetes objects such as agent definitions and Secrets, on `substrate: envtest`).
+- **Metrics history (`<stateDir>/observability/store/`):** application metrics behind project insights, when `capabilities.observability` is enabled.
 
 Existing local disk checkpoints (`kakt emu snapshot save|restore`) copy `PGDATA` and S3 directories for same-host rollback, but desktop consumers require portable, incremental, client-side encrypted backups that can restore onto a fresh machine without requiring matching physical `PGDATA` layouts or exposing plaintext data to untrusted cloud storage.
 
@@ -41,20 +43,26 @@ Because `pg_dumpall --globals-only` captures cluster-wide roles/tablespaces and 
 
 ### 3. Complete `<stateDir>` durable-state inventory
 
-Every path under `<stateDir>` is explicitly classified so restore neither loses uncaptured durable state nor carries stale runtime artifacts across machines:
+Every path under `<stateDir>` is explicitly classified so restore neither loses uncaptured durable state nor carries stale runtime artifacts across machines. Durable means what an instance keeps across `kakt emu down` and `kakt emu up`:
 
 - **Durable (backed up and restored):**
   - PostgreSQL logical capture (`globals.sql`, per-database `*.dump`, `pg-inventory.json`)
   - `<stateDir>/s3/data/`, `<stateDir>/s3/sidecar/`, `<stateDir>/s3/versions/`
-  - `<stateDir>/state/openfga.json`, `<stateDir>/state/lakehouse-openfga.json`, `<stateDir>/state/gateway.json`, `<stateDir>/state/modelsets.json`
+  - `<stateDir>/state/openfga.json`, `<stateDir>/state/lakehouse-openfga.json`, `<stateDir>/state/gateway.json`, `<stateDir>/state/modelsets.json`, `<stateDir>/state/modes.json`
+  - `<stateDir>/state/ports.json` (stored agent definitions name platform endpoints by port, so a restored instance prefers the same ports)
   - `<stateDir>/workspaces/`
-  - `<stateDir>/github/` (when `capabilities.github` is enabled)
+  - `<stateDir>/github/` (when `capabilities.github` is enabled), without its `tokens/`, `shims/` and `work/`
+  - `<stateDir>/oci/` and `<stateDir>/npm/`
+  - `<stateDir>/analytics/`, without its `cube-app/`, `cubestore/`, `tokens/` and `work/`
+  - `<stateDir>/kagent/ateapi/` and `<stateDir>/kagent/secrets/` (agent sessions and the identities they are bound to)
+  - `<stateDir>/etcd/` (`substrate: envtest`), copied while etcd is briefly suspended so the copy is one etcd can recover from. On `substrate: k3s` the Kubernetes datastore belongs to k3s and is not under `<stateDir>`.
+  - `<stateDir>/observability/store/`, without its `cache/`, `snapshots/`, `tmp/` and lock files. The store keeps its data across restarts for the platform's default 15 days (ADR-078). Before capture it writes in-memory samples to disk and is suspended until the local snapshot commits. ADR-078's decision not to back up metrics applies to clusters, not to the emulator, which holds the only copy of a desktop user's history.
 - **Regeneratable (excluded from backup; recreated before workloads start):**
   - `<stateDir>/s3/secrets/` (`StartS3` regenerates fresh keys and re-wires every consumer secret before application workloads start)
-  - `<stateDir>/pki/`, `<stateDir>/kubeconfig`, `<stateDir>/k3s-kagent-secrets/`, `<stateDir>/state/openfga.token`, `<stateDir>/state/ports.json`, `<stateDir>/state/modes.json`, `<stateDir>/instance.json`
+  - `<stateDir>/pki/`, `<stateDir>/kubeconfig`, `<stateDir>/k3s-kagent-secrets/`, `<stateDir>/state/openfga.token`, `<stateDir>/instance.json`
 - **Ephemeral runtime state (excluded from backup and not restored):**
   - `<stateDir>/postgres/` physical `PGDATA` (rebuilt cleanly via `initdb` and `pg_restore --create`)
-  - `<stateDir>/logs/`, `<stateDir>/snapshots/` (same-host local checkpoints), `<stateDir>/oci/`, `<stateDir>/etcd/`
+  - `<stateDir>/logs/`, `<stateDir>/snapshots/` (same-host local checkpoints)
 
 ### 4. Restic engine, pin, local repository lifecycle, and credential lifecycle
 
@@ -69,11 +77,11 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
 
 ### 5. Crash-safe, staged publication of restored state
 
-`kakt emu backup restore` never overwrites live instance state in place and never assumes a directory rename over a non-empty directory is atomic:
+`kakt emu backup restore` refuses a running instance unless `--restart` is given, which stops it, restores, and starts it again with the same configuration, also when the restore was refused. It never overwrites live instance state in place and never assumes a directory rename over a non-empty directory is atomic:
 
 1. **Isolated staging:** Restore the Restic snapshot into a fresh, isolated generation directory outside the active instance directory.
 2. **Clean database initialization:** Initialize a clean PostgreSQL cluster in staging, apply `globals.sql`, validate `pg-inventory.json`, and recreate/restore each database via `pg_restore --create`. Stop PostgreSQL cleanly before publication.
-3. **Filesystem restore and validation:** Restore `s3/{data,sidecar,versions}`, `state/*.json`, `workspaces/`, and `github/` into staging, and validate both PostgreSQL and VersityGW completeness.
+3. **Filesystem restore and validation:** Restore every durable path of §3, including `oci/` and `etcd/`, into staging, and validate both PostgreSQL and VersityGW completeness.
 4. **Platform-supported crash-safe publication:** Activate the restored generation using a platform-supported crash-safe generation switch (for example, `fsync`-committed generation directories and an atomic active-generation pointer on the guest/host filesystem), keeping the previous instance state intact until the new generation is ready. On startup after interruption or power loss during publication, `kakt` deterministically resolves the committed generation and cleans up incomplete staging generations.
 5. **Credential regeneration and service startup:** Regenerate `s3/secrets/` and runtime PKI/kubeconfig, then start application services only after publication is complete.
 
@@ -96,7 +104,7 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
 |---|---|---|---|---|---|
 | Local Restic repository and snapshots | Local Restic repository directory | `kakt emu backup` | `restic` CLI | `kakt emu backup`, `restic copy` | Day-1+ |
 | PostgreSQL logical capture (`globals.sql`, `*.dump`, `pg-inventory.json`) | Capture payload inside Restic snapshot | `kakt emu backup` | `pg_dumpall`, `pg_dump`, `pg_restore` | `kakt emu backup restore` | Day-1+ |
-| Durable emulator state (`s3/{data,sidecar,versions}`, `state/*.json`, `workspaces/`, `github/`) | Active instance generation directory | `kakt emu` | `kakt emu backup` | `versitygw`, `kakt emu` | Day-1+ |
+| Durable emulator state (the §3 durable paths other than PostgreSQL, including `oci/` and `etcd/`) | Active instance generation directory | `kakt emu` | `kakt emu backup` | `versitygw`, `kakt emu` | Day-1+ |
 | Regeneratable runtime credentials (`s3/secrets/`, `pki/`, `kubeconfig`) | Excluded from backup; generated on active instance | `kakt emu` (`StartS3`, PKI) | `kakt emu` startup | `versitygw`, platform/app secrets | Day-1+ |
 
 ## Consequences
@@ -126,6 +134,7 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
 - ADR-039: Platform Ownership Model
 - ADR-040: Day-0 vs Day-1 Lifecycle Boundary
 - ADR-043: Control Plane Authority Model
+- ADR-078: The Observability Capability
 - ADR-119: Local Platform Emulator in Agent Sandbox Mode
 - ADR-120: A Tenant Application Declares Its Databases
 - ADR-124: Local Emulator Linux VM Runtime on Lima with a k3s Cluster Substrate

@@ -81,7 +81,6 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) (*DoctorReport, error) {
 		HostArch:               goarch,
 		VMType:                 vmType,
 		RequiredVMRAMBytes:     reqVMRAM,
-		RequiredGuestDiskBytes: GuestDataDiskBytes,
 	}
 
 	limaHome, err := ResolveLimaHome(opts.LimaHome, opts.InstanceName)
@@ -141,11 +140,14 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) (*DoctorReport, error) {
 		return nil, WrapRefusal(RefusalHostDiskInsufficient, fmt.Sprintf("failed to inspect free space on %s", diskCheckDir), err)
 	}
 	report.FreeDiskBytes = freeBytes
-	existingDataBytes := allocatedBytesInDir(filepath.Join(limaHome, "_disks", DiskName(opts.InstanceName)))
-	if freeBytes+existingDataBytes < GuestDataDiskBytes {
+	required := HostDiskReserveBytes +
+		max(0, InstalledDataBytes-allocatedBytesInDir(filepath.Join(limaHome, "_disks", DiskName(opts.InstanceName)))) +
+		max(0, InstalledSystemBytes-allocatedBytesInDir(filepath.Join(limaHome, InstanceName(opts.InstanceName))))
+	report.RequiredGuestDiskBytes = required
+	if freeBytes < required {
 		return nil, NewRefusal(
 			RefusalHostDiskInsufficient,
-			fmt.Sprintf("free disk on %s is %.2f GiB; guest 48 GiB data disk requires at least 48 GiB free", diskCheckDir, float64(freeBytes)/float64(1<<30)),
+			fmt.Sprintf("%s has %.1f GiB free; the VM needs %.1f GiB (what it has yet to install, plus an %d GiB reserve)", diskCheckDir, float64(freeBytes)/float64(1<<30), float64(required)/float64(1<<30), HostDiskReserveBytes>>30),
 		)
 	}
 	report.Checks = append(report.Checks, DoctorCheck{

@@ -113,6 +113,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if err := ValidateConfig(cfg); err != nil {
 		return nil, fmt.Errorf("invalid emulator config: %w", err)
 	}
+	if stateDir != "" {
+		if err := RecoverInterruptedRestore(stateDir); err != nil {
+			return nil, err
+		}
+	}
 	provider, err := NewSubstrateProvider(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("selecting substrate provider: %w", err)
@@ -808,6 +813,12 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		Callers:         callerDescs,
 	}
 
+	if !isK3s {
+		if err := deleteRetainedAppPods(runCtx, directClient, cfg.Namespace); err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+	}
 	go func() {
 		_ = mgr.Start(runCtx)
 	}()
@@ -973,6 +984,10 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			_ = emu.Stop()
 			return nil, err
 		}
+	}
+
+	if emu.Kagent != nil && emu.Kagent.bridge != nil {
+		emu.Kagent.bridge.resumeGoldenWarmups()
 	}
 
 	emu.lifecycleMu.Lock()
@@ -1156,6 +1171,7 @@ func (e *Emulator) controlHandler() http.Handler {
 	mux.HandleFunc("GET /__emu/snapshot", e.handleListSnapshots)
 	mux.HandleFunc("POST /__emu/restore", e.handleRestoreSnapshot)
 	mux.HandleFunc("POST /__emu/backup/export", e.handleBackupExport)
+	mux.HandleFunc("POST "+backupStreamPath, e.handleBackupStream)
 	mux.HandleFunc("POST /__emu/faults", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Namespace string `json:"namespace"`

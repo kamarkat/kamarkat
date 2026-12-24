@@ -573,6 +573,7 @@ func newEmuFetchCmd() *cobra.Command {
 					"capability": "backup",
 					"restic":     bins.Restic,
 					"rclone":     bins.Rclone,
+					"pgClient":   bins.PGClientBin,
 				}, "", "  ")
 				fmt.Println(string(b))
 				return nil
@@ -837,6 +838,9 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 		return emulator.InstanceDescriptor{}, false, err
 	}
 	stateDir := filepath.Join(base, "data", name)
+	if err := emulator.RecoverInterruptedRestore(stateDir); err != nil {
+		return emulator.InstanceDescriptor{}, false, err
+	}
 	if fresh {
 		_ = os.RemoveAll(stateDir)
 	}
@@ -968,53 +972,61 @@ func newEmuBackupCmd() *cobra.Command {
 
 	var name, stateDir, repo, passwordFile, remoteRepo, rcloneConfig, snapshotID, oldPassFile, newPassFile string
 	var tags []string
-	var readData, useWorktree bool
+	var readData, useWorktree, restart bool
 
 	exportCmd := &cobra.Command{
 		Use:   "export",
 		Short: "Capture a coordinated recovery point into the local Restic repo and optionally copy remotely",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
+			desc, err := emulator.LoadDescriptor(resolvedName)
+			if err != nil || !emulator.IsAlive(cmd.Context(), desc) {
+				return fmt.Errorf("instance %q is not running; backup export captures a running instance", resolvedName)
+			}
 			opts := emulator.BackupExportOptions{
-				InstanceName:     resolvedName,
-				StateDir:         stateDir,
 				RepoPath:         repo,
 				PasswordFile:     passwordFile,
 				RemoteRepo:       remoteRepo,
 				RcloneConfigPath: rcloneConfig,
 				Tags:             tags,
 			}
-			if desc, err := emulator.LoadDescriptor(resolvedName); err == nil && emulator.IsAlive(cmd.Context(), desc) {
-				body, _ := json.Marshal(opts)
-				req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, desc.Endpoints.Control+"/__emu/backup/export", bytes.NewReader(body))
-				if err != nil {
+			// The daemon has its own working directory.
+			for _, p := range []*string{&opts.RepoPath, &opts.PasswordFile, &opts.RcloneConfigPath} {
+				if *p == "" {
+					continue
+				}
+				if *p, err = filepath.Abs(*p); err != nil {
 					return err
 				}
-				req.Header.Set("Content-Type", "application/json")
-				resp, err := (&http.Client{Timeout: 15 * time.Minute}).Do(req)
-				if err != nil {
-					return err
-				}
-				defer resp.Body.Close()
-				raw, _ := io.ReadAll(resp.Body)
-				if resp.StatusCode >= 300 {
-					return fmt.Errorf("backup export failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-				}
-				fmt.Println(strings.TrimSpace(string(raw)))
-				return nil
 			}
-			res, err := emulator.BackupExport(cmd.Context(), nil, opts)
+			body, err := json.Marshal(opts)
 			if err != nil {
 				return err
 			}
-			b, _ := json.MarshalIndent(res, "", "  ")
-			fmt.Println(string(b))
+			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, desc.Endpoints.Control+"/__emu/backup/export", bytes.NewReader(body))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			// No client timeout: a first remote copy can take hours.
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode >= 300 {
+				return fmt.Errorf("backup export failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			}
+			fmt.Println(strings.TrimSpace(string(raw)))
 			return nil
 		},
 	}
 	exportCmd.Flags().StringVar(&name, "name", "", "Instance name")
 	exportCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate instance name per git worktree")
-	exportCmd.Flags().StringVar(&stateDir, "state-dir", "", "Override emulator stateDir")
 	exportCmd.Flags().StringVar(&repo, "repo", "", "Host-managed local Restic repository path (required, outside stateDir)")
 	exportCmd.Flags().StringVar(&passwordFile, "password-file", "", "Path to Restic repository password file (required)")
 	exportCmd.Flags().StringVar(&remoteRepo, "remote-repo", "", "Optional remote Restic repository (e.g. rclone:drive:WaypointBackups)")
@@ -1028,8 +1040,15 @@ func newEmuBackupCmd() *cobra.Command {
 		Short: "Perform a staged, crash-safe restore from a local or remote Restic snapshot",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			if desc, err := emulator.LoadDescriptor(resolvedName); err == nil && emulator.IsAlive(cmd.Context(), desc) {
-				return fmt.Errorf("cannot restore while instance %q is running (run `kakt emu down --name %s` first)", resolvedName, resolvedName)
+			desc, err := emulator.LoadDescriptor(resolvedName)
+			running := err == nil && emulator.IsAlive(cmd.Context(), desc)
+			if running && !restart {
+				return fmt.Errorf("cannot restore while instance %q is running (run `kakt emu down --name %s` first, or pass --restart)", resolvedName, resolvedName)
+			}
+			if running {
+				if err := emulator.StopProcess(desc); err != nil {
+					return err
+				}
 			}
 			res, err := emulator.BackupRestore(cmd.Context(), emulator.BackupRestoreOptions{
 				InstanceName:     resolvedName,
@@ -1040,6 +1059,12 @@ func newEmuBackupCmd() *cobra.Command {
 				RemoteRepo:       remoteRepo,
 				RcloneConfigPath: rcloneConfig,
 			})
+			if running {
+				// The restore either fully replaced the data or left it alone, so start either way.
+				if _, _, upErr := ensureDaemon(cmd.Context(), resolvedName, desc.ConfigFile, desc.Mode, nil, false); upErr != nil {
+					return errors.Join(err, fmt.Errorf("starting instance %q again: %w", resolvedName, upErr))
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -1049,6 +1074,7 @@ func newEmuBackupCmd() *cobra.Command {
 		},
 	}
 	restoreCmd.Flags().StringVar(&name, "name", "", "Instance name")
+	restoreCmd.Flags().BoolVar(&restart, "restart", false, "Stop the instance if it is running, and start it again on the restored data")
 	restoreCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate instance name per git worktree")
 	restoreCmd.Flags().StringVar(&stateDir, "state-dir", "", "Override emulator stateDir")
 	restoreCmd.Flags().StringVar(&repo, "repo", "", "Local Restic repository path")
@@ -1100,13 +1126,14 @@ func newEmuBackupCmd() *cobra.Command {
 		Use:   "rotate-key",
 		Short: "Rotate the Restic repository key across local and optional remote repositories",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := emulator.BackupRotateKey(cmd.Context(), repo, oldPassFile, newPassFile, ""); err != nil {
+			if err := emulator.BackupRotateKey(cmd.Context(), emulator.BackupRotateKeyOptions{
+				Repo:             repo,
+				RemoteRepo:       remoteRepo,
+				OldPasswordFile:  oldPassFile,
+				NewPasswordFile:  newPassFile,
+				RcloneConfigPath: rcloneConfig,
+			}); err != nil {
 				return err
-			}
-			if strings.TrimSpace(remoteRepo) != "" {
-				if err := emulator.BackupRotateKey(cmd.Context(), remoteRepo, oldPassFile, newPassFile, rcloneConfig); err != nil {
-					return err
-				}
 			}
 			b, _ := json.MarshalIndent(map[string]any{"rotated": true, "repo": repo, "remoteRepo": remoteRepo}, "", "  ")
 			fmt.Println(string(b))

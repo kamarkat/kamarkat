@@ -12,8 +12,6 @@ var ErrBackupUnsupported = errors.New("backup/restore not supported by this envi
 
 // BackupExportOptions configures a coordinated backup export.
 type BackupExportOptions struct {
-	InstanceName     string   `json:"instanceName"`
-	StateDir         string   `json:"stateDir,omitempty"`
 	RepoPath         string   `json:"repoPath"`
 	PasswordFile     string   `json:"passwordFile"`
 	RemoteRepo       string   `json:"remoteRepo,omitempty"`

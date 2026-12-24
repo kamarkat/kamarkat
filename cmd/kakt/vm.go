@@ -24,6 +24,9 @@ func newVMCmd() *cobra.Command {
 		newVMDownCmd(),
 		newVMPurgeCmd(),
 		newVMGuestGateCmd(),
+		newVMBackupCmd(),
+		newVMGuestBackupCmd(),
+		newVMGuestRestoreCmd(),
 	)
 	return cmd
 }

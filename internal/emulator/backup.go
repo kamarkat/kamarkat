@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -56,11 +56,12 @@ type PGInventory struct {
 
 // Type aliases onto environment.Environment's shared backup contract.
 type (
-	BackupExportOptions   = environment.BackupExportOptions
-	BackupExportResult    = environment.BackupExportResult
-	BackupRestoreOptions  = environment.BackupRestoreOptions
-	BackupRestoreResult   = environment.BackupRestoreResult
-	BackupSnapshotSummary = environment.BackupSnapshotSummary
+	BackupExportOptions    = environment.BackupExportOptions
+	BackupExportResult     = environment.BackupExportResult
+	BackupRestoreOptions   = environment.BackupRestoreOptions
+	BackupRestoreResult    = environment.BackupRestoreResult
+	BackupSnapshotSummary  = environment.BackupSnapshotSummary
+	BackupRotateKeyOptions = environment.BackupRotateKeyOptions
 )
 
 // EmulatorBackupProvider implements environment.BackupProvider for local envtest/k3s emulators.
@@ -92,13 +93,7 @@ func (p *EmulatorBackupProvider) Check(ctx context.Context, opts environment.Bac
 }
 
 func (p *EmulatorBackupProvider) RotateKey(ctx context.Context, opts environment.BackupRotateKeyOptions) error {
-	if err := BackupRotateKey(ctx, opts.Repo, opts.OldPasswordFile, opts.NewPasswordFile, ""); err != nil {
-		return err
-	}
-	if strings.TrimSpace(opts.RemoteRepo) != "" {
-		return BackupRotateKey(ctx, opts.RemoteRepo, opts.OldPasswordFile, opts.NewPasswordFile, opts.RcloneConfigPath)
-	}
-	return nil
+	return BackupRotateKey(ctx, opts)
 }
 
 // validateHostRepoOutsideStateDir enforces ADR-125 §4: the host-managed local Restic
@@ -123,86 +118,70 @@ func validateHostRepoOutsideStateDir(repoPath, stateDir string) error {
 	return nil
 }
 
-// durableStateSubpaths lists the exact <stateDir> paths captured per ADR-125 §3.
-// Regeneratable paths (s3/secrets, pki, kubeconfig, k3s-kagent-secrets, state/openfga.token,
-// state/ports.json, state/modes.json, instance.json) and ephemeral paths (postgres, logs,
-// snapshots, oci, etcd) are intentionally excluded.
-var durableStateJSONFiles = []string{
-	"openfga.json",
-	"lakehouse-openfga.json",
-	"gateway.json",
-	"modelsets.json",
+// backupCaptureDir holds the PostgreSQL and etcd captures under stateDir while Restic reads it.
+// A fixed path lets Restic find the parent snapshot and stay incremental.
+const backupCaptureDir = "backup-capture"
+
+// durableStatePaths is the ADR-125 §3 durable inventory, relative to stateDir: what
+// an instance keeps across `down` and `up`. Everything absent from it is
+// regenerated at startup or is runtime scratch.
+var durableStatePaths = []string{
+	"s3/data",
+	"s3/sidecar",
+	"s3/versions",
+	"state/openfga.json",
+	"state/lakehouse-openfga.json",
+	"state/gateway.json",
+	"state/modelsets.json",
+	"state/modes.json",
+	// Agent definitions embed platform endpoints, so restored ports are preferred.
+	"state/ports.json",
+	"workspaces",
+	"github",
+	"npm",
+	"oci",
+	"analytics",
+	"kagent/ateapi",
+	"kagent/secrets",
+	"observability/store",
 }
 
-// StageDurableState copies only the ADR-125 §3 durable state from stateDir into dstInstanceDir.
-func StageDurableState(stateDir, dstInstanceDir string) ([]string, error) {
-	var captured []string
-
-	// 1. VersityGW durable directories (exclude s3/secrets).
-	for _, sub := range []string{"data", "sidecar", "versions"} {
-		src := filepath.Join(stateDir, "s3", sub)
-		if st, err := os.Stat(src); err == nil && st.IsDir() {
-			dst := filepath.Join(dstInstanceDir, "s3", sub)
-			if err := copyDir(src, dst); err != nil {
-				return nil, fmt.Errorf("copying s3/%s: %w", sub, err)
-			}
-			captured = append(captured, filepath.Join("s3", sub))
-		}
-	}
-
-	// 2. Durable runtime state JSONs under <stateDir>/state/.
-	for _, name := range durableStateJSONFiles {
-		src := filepath.Join(stateDir, "state", name)
-		if st, err := os.Stat(src); err == nil && !st.IsDir() {
-			dst := filepath.Join(dstInstanceDir, "state", name)
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return nil, err
-			}
-			if err := copySingleFile(src, dst); err != nil {
-				return nil, fmt.Errorf("copying state/%s: %w", name, err)
-			}
-			captured = append(captured, filepath.Join("state", name))
-		}
-	}
-
-	// 3. Workspaces and GitHub stand-in repositories.
-	for _, dirName := range []string{"workspaces", "github"} {
-		src := filepath.Join(stateDir, dirName)
-		if st, err := os.Stat(src); err == nil && st.IsDir() {
-			dst := filepath.Join(dstInstanceDir, dirName)
-			if err := copyDir(src, dst); err != nil {
-				return nil, fmt.Errorf("copying %s: %w", dirName, err)
-			}
-			captured = append(captured, dirName)
-		}
-	}
-
-	return captured, nil
+// durableStateExcludes are the regenerated parts inside durableStatePaths.
+var durableStateExcludes = []string{
+	"s3/data/.vgwlocks",
+	"github/shims",
+	"github/work",
+	"github/tokens",
+	"analytics/cube-app",
+	"analytics/cubestore",
+	"analytics/tokens",
+	"analytics/work",
+	"kagent/ateapi/golden/*/rootfs",
+	"observability/store/cache",
+	"observability/store/snapshots",
+	"observability/store/tmp",
+	"observability/store/flock.lock",
+	"observability/store/.vm_app_running",
 }
 
-func copySingleFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+// existingPaths returns the candidates present under stateDir.
+func existingPaths(stateDir string, candidates []string) ([]string, error) {
+	var out []string
+	for _, rel := range candidates {
+		_, err := os.Stat(filepath.Join(stateDir, rel))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rel)
 	}
-	defer in.Close()
-	st, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, st.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return out, nil
 }
 
 // DumpPostgresLogical captures globals, dynamic non-template DBs, and pg-inventory.json (ADR-125 §2).
-func DumpPostgresLogical(ctx context.Context, pgRoot, adminURL, outDir string) (PGInventory, error) {
+func DumpPostgresLogical(ctx context.Context, clientBin, adminURL, outDir string) (PGInventory, error) {
 	if err := os.MkdirAll(filepath.Join(outDir, "dbs"), 0o755); err != nil {
 		return PGInventory{}, err
 	}
@@ -219,7 +198,10 @@ func DumpPostgresLogical(ctx context.Context, pgRoot, adminURL, outDir string) (
 	if err := conn.QueryRow(ctx, "SHOW server_version_num").Scan(&srvVerNumStr); err != nil {
 		return PGInventory{}, fmt.Errorf("querying server_version_num: %w", err)
 	}
-	srvVerNum, _ := strconv.Atoi(strings.TrimSpace(srvVerNumStr))
+	srvVerNum, err := strconv.Atoi(strings.TrimSpace(srvVerNumStr))
+	if err != nil {
+		return PGInventory{}, fmt.Errorf("parsing server_version_num: %w", err)
+	}
 
 	inv := PGInventory{
 		ServerVersion:    strings.TrimSpace(srvVer),
@@ -245,7 +227,9 @@ func DumpPostgresLogical(ctx context.Context, pgRoot, adminURL, outDir string) (
 		}
 		inv.Tablespaces = append(inv.Tablespaces, ts)
 	}
-	tsRows.Close()
+	if err := tsRows.Err(); err != nil {
+		return PGInventory{}, err
+	}
 
 	dbRows, err := conn.Query(ctx, `
 		SELECT d.datname,
@@ -271,47 +255,60 @@ func DumpPostgresLogical(ctx context.Context, pgRoot, adminURL, outDir string) (
 		}
 		dbs = append(dbs, d)
 	}
-	dbRows.Close()
-
-	// Dump globals once.
-	globalsPath := filepath.Join(outDir, "globals.sql")
-	pgDumpAll := filepath.Join(pgRoot, "bin", "pg_dumpall")
-	if out, err := exec.CommandContext(ctx, pgDumpAll, "--globals-only", "--dbname", adminURL, "-f", globalsPath).CombinedOutput(); err != nil {
-		return PGInventory{}, fmt.Errorf("pg_dumpall --globals-only failed (%w): %s", err, RedactSecrets(string(out), adminURL))
+	if err := dbRows.Err(); err != nil {
+		return PGInventory{}, err
 	}
 
-	pgDump := filepath.Join(pgRoot, "bin", "pg_dump")
+	// Export one snapshot per database before dumping any, so every dump reads the
+	// same moment even if an in-cluster writer keeps committing (ADR-125 §2).
+	urls := make([]string, len(dbs))
+	snapshots := make([]string, len(dbs))
 	for i := range dbs {
-		dbCfg, err := pgx.ParseConfig(adminURL)
+		dbURL, err := replaceURLDatabase(adminURL, dbs[i].Name)
 		if err != nil {
 			return PGInventory{}, err
 		}
-		dbURL := fmt.Sprintf("postgres://%s@%s:%d/%s?sslmode=disable", dbCfg.User, dbCfg.Host, dbCfg.Port, dbs[i].Name)
 		dbConn, err := pgx.Connect(ctx, dbURL)
 		if err != nil {
-			return PGInventory{}, fmt.Errorf("connecting to database %q for extension inventory: %w", dbs[i].Name, err)
+			return PGInventory{}, fmt.Errorf("connecting to database %q: %w", dbs[i].Name, err)
 		}
-		extRows, eErr := dbConn.Query(ctx, `SELECT extname, extversion FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql' ORDER BY extname`)
-		if eErr != nil {
-			_ = dbConn.Close(ctx)
-			return PGInventory{}, fmt.Errorf("querying extensions in %q: %w", dbs[i].Name, eErr)
+		defer dbConn.Close(context.Background())
+		if _, err := dbConn.Exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+			return PGInventory{}, fmt.Errorf("opening snapshot in %q: %w", dbs[i].Name, err)
+		}
+		if err := dbConn.QueryRow(ctx, "SELECT pg_export_snapshot()").Scan(&snapshots[i]); err != nil {
+			return PGInventory{}, fmt.Errorf("exporting snapshot in %q: %w", dbs[i].Name, err)
+		}
+		urls[i] = dbURL
+		extRows, err := dbConn.Query(ctx, `SELECT extname, extversion FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql' ORDER BY extname`)
+		if err != nil {
+			return PGInventory{}, fmt.Errorf("querying extensions in %q: %w", dbs[i].Name, err)
 		}
 		for extRows.Next() {
 			var ext PGExtensionInfo
 			if err := extRows.Scan(&ext.Name, &ext.Version); err != nil {
 				extRows.Close()
-				_ = dbConn.Close(ctx)
 				return PGInventory{}, err
 			}
 			dbs[i].Extensions = append(dbs[i].Extensions, ext)
 		}
-		extRows.Close()
-		_ = dbConn.Close(ctx)
+		if err := extRows.Err(); err != nil {
+			return PGInventory{}, err
+		}
+	}
 
+	globalsPath := filepath.Join(outDir, "globals.sql")
+	if out, err := exec.CommandContext(ctx, filepath.Join(clientBin, "pg_dumpall"), "--globals-only", "--dbname", adminURL, "-f", globalsPath).CombinedOutput(); err != nil {
+		return PGInventory{}, fmt.Errorf("pg_dumpall --globals-only failed (%w): %s", err, RedactSecrets(string(out), adminURL))
+	}
+	for i := range dbs {
 		dumpRel := filepath.Join("dbs", dbs[i].Name+".dump")
-		dumpAbs := filepath.Join(outDir, dumpRel)
-		if out, err := exec.CommandContext(ctx, pgDump, "-Fc", "-f", dumpAbs, dbURL).CombinedOutput(); err != nil {
-			return PGInventory{}, fmt.Errorf("pg_dump %q failed (%w): %s", dbs[i].Name, err, RedactSecrets(string(out), dbURL))
+		// Fast compression bounds the disk a dump needs. Output is a stable stream per
+		// table, so Restic still deduplicates everything before the first changed row.
+		// The lock timeout covers a suspended writer that holds a table lock.
+		if out, err := exec.CommandContext(ctx, filepath.Join(clientBin, "pg_dump"), "-Fc", "--compress=zstd:1",
+			"--snapshot="+snapshots[i], "--lock-wait-timeout=60s", "-f", filepath.Join(outDir, dumpRel), urls[i]).CombinedOutput(); err != nil {
+			return PGInventory{}, fmt.Errorf("pg_dump %q failed (%w): %s", dbs[i].Name, err, RedactSecrets(string(out), urls[i]))
 		}
 		dbs[i].DumpFile = dumpRel
 	}
@@ -343,8 +340,11 @@ func ValidatePGInventory(ctx context.Context, targetAdminURL string, inv PGInven
 	if err := conn.QueryRow(ctx, "SHOW server_version_num").Scan(&targetVerNumStr); err != nil {
 		return err
 	}
-	targetVerNum, _ := strconv.Atoi(strings.TrimSpace(targetVerNumStr))
-	if inv.ServerVersionNum > 0 && targetVerNum/10000 < inv.ServerVersionNum/10000 {
+	targetVerNum, err := strconv.Atoi(strings.TrimSpace(targetVerNumStr))
+	if err != nil {
+		return fmt.Errorf("parsing target server_version_num: %w", err)
+	}
+	if targetVerNum/10000 < inv.ServerVersionNum/10000 {
 		return fmt.Errorf("target PostgreSQL major version (%d) is older than backup (%d / %s)", targetVerNum/10000, inv.ServerVersionNum/10000, inv.ServerVersion)
 	}
 
@@ -355,11 +355,15 @@ func ValidatePGInventory(ctx context.Context, targetAdminURL string, inv PGInven
 	}
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err == nil {
-			avail[name] = true
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
 		}
+		avail[name] = true
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	for _, db := range inv.Databases {
 		if db.Tablespace != "" && db.Tablespace != "pg_default" {
@@ -376,7 +380,7 @@ func ValidatePGInventory(ctx context.Context, targetAdminURL string, inv PGInven
 
 // RestorePostgresLogical initializes a clean PG cluster in stagePGDir, validates pg-inventory.json,
 // applies globals.sql, restores every non-template DB via pg_restore --create, and stops PG cleanly.
-func RestorePostgresLogical(ctx context.Context, pgRoot, stagePGDir string, port int, captureDir string) (PGInventory, error) {
+func RestorePostgresLogical(ctx context.Context, pgRoot, clientBin, stagePGDir string, port int, captureDir string) (PGInventory, error) {
 	rawInv, err := os.ReadFile(filepath.Join(captureDir, "pg-inventory.json"))
 	if err != nil {
 		return PGInventory{}, fmt.Errorf("reading pg-inventory.json: %w", err)
@@ -399,7 +403,7 @@ func RestorePostgresLogical(ctx context.Context, pgRoot, stagePGDir string, port
 	initCmd := exec.CommandContext(ctx, filepath.Join(pgRoot, "bin", "initdb"),
 		"-D", dataDir, "-U", "kakt", "--auth=trust", "--encoding=UTF8",
 	)
-	initCmd.Env = append(os.Environ(), "LC_ALL=C")
+	initCmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
 	if cred != nil {
 		initCmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 	}
@@ -424,19 +428,24 @@ func RestorePostgresLogical(ctx context.Context, pgRoot, stagePGDir string, port
 		return PGInventory{}, err
 	}
 
-	psqlBin := filepath.Join(pgRoot, "bin", "psql")
-	globalsPath := filepath.Join(captureDir, inv.GlobalsFile)
-	if out, err := exec.CommandContext(ctx, psqlBin, "-v", "ON_ERROR_STOP=0", "--dbname", sup.AdminURL, "-f", globalsPath).CombinedOutput(); err != nil {
+	// initdb already created the bootstrap superuser; every other statement must succeed.
+	globals, err := os.ReadFile(filepath.Join(captureDir, inv.GlobalsFile))
+	if err != nil {
+		return PGInventory{}, fmt.Errorf("reading %s: %w", inv.GlobalsFile, err)
+	}
+	psql := exec.CommandContext(ctx, filepath.Join(clientBin, "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", sup.AdminURL)
+	psql.Stdin = strings.NewReader(strings.Replace(string(globals), "CREATE ROLE kakt;\n", "", 1))
+	if out, err := psql.CombinedOutput(); err != nil {
 		return PGInventory{}, fmt.Errorf("restoring globals.sql failed (%w): %s", err, RedactSecrets(string(out), sup.AdminURL))
 	}
 
-	pgRestoreBin := filepath.Join(pgRoot, "bin", "pg_restore")
 	for _, db := range inv.Databases {
-		if db.Name == "postgres" {
-			continue
+		args := []string{"--exit-on-error", "--dbname", sup.AdminURL}
+		if db.Name != "postgres" { // initdb already created it
+			args = append(args, "--create")
 		}
-		dumpAbs := filepath.Join(captureDir, db.DumpFile)
-		if out, err := exec.CommandContext(ctx, pgRestoreBin, "--create", "--clean", "--if-exists", "--dbname", sup.AdminURL, dumpAbs).CombinedOutput(); err != nil {
+		args = append(args, filepath.Join(captureDir, db.DumpFile))
+		if out, err := exec.CommandContext(ctx, filepath.Join(clientBin, "pg_restore"), args...).CombinedOutput(); err != nil {
 			return PGInventory{}, fmt.Errorf("pg_restore %q failed (%w): %s", db.Name, err, RedactSecrets(string(out), sup.AdminURL))
 		}
 	}
@@ -444,162 +453,234 @@ func RestorePostgresLogical(ctx context.Context, pgRoot, stagePGDir string, port
 	return inv, nil
 }
 
-// quiesceWriters holds lifecycleMu and snapMu while stopping active workload pods during local capture (ADR-125 §1).
-func (e *Emulator) quiesceWriters() (resume func()) {
-	if e == nil {
-		return func() {}
-	}
-	e.lifecycleMu.Lock()
-	e.snapMu.Lock()
-	if e.PodRunner != nil {
-		e.PodRunner.StopAll()
-	}
-	return func() {
-		e.snapMu.Unlock()
-		e.lifecycleMu.Unlock()
-	}
+// Named refusals a consumer matches on (ADR-125 §4).
+var (
+	ErrBackupRepositoryNotFound = errors.New("BackupRepositoryNotFound")
+	ErrBackupWrongPassword      = errors.New("BackupWrongPassword")
+)
+
+// resticExitErrors maps Restic's documented exit codes to named refusals.
+var resticExitErrors = map[int]error{
+	10: ErrBackupRepositoryNotFound,
+	12: ErrBackupWrongPassword,
 }
 
-func runResticCmd(ctx context.Context, bins BackupBinaries, repo, passwordFile, rcloneConfigPath string, args ...string) ([]byte, error) {
-	allArgs := append([]string{"-r", repo, "--password-file", passwordFile}, args...)
-	cmd := exec.CommandContext(ctx, bins.Restic, allArgs...)
-	env := os.Environ()
-	if bins.Rclone != "" {
-		rcloneDir := filepath.Dir(bins.Rclone)
-		env = append(env, "PATH="+rcloneDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	}
+func resticCommand(ctx context.Context, bins BackupBinaries, repo, passwordFile, rcloneConfigPath string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bins.Restic, append([]string{"-r", repo, "--password-file", passwordFile}, args...)...)
+	cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(bins.Rclone)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if strings.TrimSpace(rcloneConfigPath) != "" {
-		env = append(env, "RCLONE_CONFIG="+rcloneConfigPath)
+		cmd.Env = append(cmd.Env, "RCLONE_CONFIG="+rcloneConfigPath)
 	}
-	cmd.Env = env
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	if err != nil {
-		return buf.Bytes(), fmt.Errorf("%w: %s", err, RedactSecrets(strings.TrimSpace(buf.String()), passwordFile, rcloneConfigPath))
-	}
-	return buf.Bytes(), nil
+	return cmd
 }
 
-func ensureResticRepoInitialized(ctx context.Context, bins BackupBinaries, repo, passwordFile, rcloneConfigPath string) error {
-	if _, err := runResticCmd(ctx, bins, repo, passwordFile, rcloneConfigPath, "snapshots", "--json"); err == nil {
+func runResticCmd(ctx context.Context, bins BackupBinaries, dir, repo, passwordFile, rcloneConfigPath string, args ...string) ([]byte, error) {
+	cmd := resticCommand(ctx, bins, repo, passwordFile, rcloneConfigPath, args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && resticExitErrors[exit.ExitCode()] != nil {
+			err = resticExitErrors[exit.ExitCode()]
+		}
+		return nil, fmt.Errorf("%w: %s", err, RedactSecrets(strings.TrimSpace(stderr.String()), passwordFile, rcloneConfigPath))
+	}
+	return stdout.Bytes(), nil
+}
+
+// ensureResticRepoInitialized creates repo only when Restic reports that none exists;
+// a wrong password or an unreachable remote is an error. chunkerArgs apply on creation.
+func ensureResticRepoInitialized(ctx context.Context, bins BackupBinaries, repo, passwordFile, rcloneConfigPath string, chunkerArgs ...string) error {
+	_, err := runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, "cat", "config")
+	if err == nil {
 		return nil
 	}
-	if _, err := runResticCmd(ctx, bins, repo, passwordFile, rcloneConfigPath, "init"); err != nil {
+	if !errors.Is(err, ErrBackupRepositoryNotFound) {
+		return fmt.Errorf("opening restic repo %q: %w", repo, err)
+	}
+	if _, err := runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, append([]string{"init"}, chunkerArgs...)...); err != nil {
 		return fmt.Errorf("initializing restic repo %q: %w", repo, err)
 	}
 	return nil
 }
 
-// BackupExport captures one coordinated application recovery point into the host-managed local Restic repo,
-// releases the quiescence barrier immediately, and optionally copies the snapshot via `restic copy`.
-func BackupExport(ctx context.Context, e *Emulator, opts BackupExportOptions) (BackupExportResult, error) {
-	bins, err := ResolveCachedBackupTools()
-	if err != nil {
-		return BackupExportResult{}, err
-	}
-	stateDir := strings.TrimSpace(opts.StateDir)
-	if stateDir == "" && e != nil {
-		stateDir = e.stateDir
-	}
-	if stateDir == "" {
-		stateDir, err = resolveInstanceStateDir(opts.InstanceName)
-		if err != nil {
-			return BackupExportResult{}, err
+// absolutePaths makes caller-supplied file paths independent of the working directory.
+func absolutePaths(paths ...*string) error {
+	for _, p := range paths {
+		if strings.TrimSpace(*p) == "" {
+			continue
 		}
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			return err
+		}
+		*p = abs
 	}
-	if err := validateHostRepoOutsideStateDir(opts.RepoPath, stateDir); err != nil {
-		return BackupExportResult{}, err
+	return nil
+}
+
+// BackupExport captures one coordinated recovery point of a running instance into the
+// host-managed local Restic repo, releases the write barrier, and then optionally
+// transfers the snapshot with `restic copy`.
+func BackupExport(ctx context.Context, e *Emulator, opts BackupExportOptions) (BackupExportResult, error) {
+	if e == nil {
+		return BackupExportResult{}, fmt.Errorf("backup export needs a running instance: PostgreSQL is captured from the live server")
+	}
+	if e.Postgres != nil && !e.Postgres.Managed {
+		return BackupExportResult{}, fmt.Errorf("backup export does not cover an external postgresUrl")
 	}
 	if strings.TrimSpace(opts.PasswordFile) == "" {
 		return BackupExportResult{}, fmt.Errorf("passwordFile is required")
 	}
-
-	stageCapture, err := os.MkdirTemp("", "kakt-backup-capture-*")
+	if err := absolutePaths(&opts.RepoPath, &opts.PasswordFile, &opts.RcloneConfigPath); err != nil {
+		return BackupExportResult{}, err
+	}
+	if err := validateHostRepoOutsideStateDir(opts.RepoPath, e.stateDir); err != nil {
+		return BackupExportResult{}, err
+	}
+	bins, err := ResolveCachedBackupTools()
 	if err != nil {
 		return BackupExportResult{}, err
 	}
-	defer os.RemoveAll(stageCapture)
+	if err := ensureResticRepoInitialized(ctx, bins, opts.RepoPath, opts.PasswordFile, ""); err != nil {
+		return BackupExportResult{}, err
+	}
 
+	res, err := e.captureSnapshot(ctx, bins, opts)
+	if err != nil {
+		return BackupExportResult{}, err
+	}
+	if strings.TrimSpace(opts.RemoteRepo) != "" {
+		res.RemoteRepo = opts.RemoteRepo
+		if res.RemoteSnapshotID, err = copySnapshotToRemote(ctx, bins, opts, res.SnapshotID); err != nil {
+			return res, fmt.Errorf("local snapshot %s is committed, but the remote copy failed: %w", res.SnapshotID, err)
+		}
+	}
+	return res, nil
+}
+
+// withCapture holds the write barrier while store saves the captured state. store
+// gets the paths to save, relative to stateDir.
+func (e *Emulator) withCapture(ctx context.Context, clientBin string, store func(paths []string) error) (PGInventory, error) {
+	resume, err := e.quiesceWriters(ctx)
+	defer resume()
+	if err != nil {
+		return PGInventory{}, err
+	}
+	if err := e.persistRuntimeState(ctx); err != nil {
+		return PGInventory{}, fmt.Errorf("flushing runtime state: %w", err)
+	}
+	if e.Analytics != nil {
+		if err := e.Analytics.PersistState(); err != nil {
+			return PGInventory{}, fmt.Errorf("flushing analytics state: %w", err)
+		}
+	}
+
+	capture := filepath.Join(e.stateDir, backupCaptureDir)
+	if err := os.RemoveAll(capture); err != nil {
+		return PGInventory{}, err
+	}
+	defer os.RemoveAll(capture)
+	isK3s := e.Config.EffectiveSubstrate() == SubstrateK3s
+	candidates := durableStatePaths
+	if isK3s {
+		candidates = append(append([]string(nil), durableStatePaths...), k3sDurableStatePaths...)
+	}
+	durable, err := existingPaths(e.stateDir, candidates)
+	if err != nil {
+		return PGInventory{}, err
+	}
+	if len(durable) == 0 {
+		return PGInventory{}, fmt.Errorf("no durable state found under %s", e.stateDir)
+	}
+	if err := os.MkdirAll(capture, 0o700); err != nil {
+		return PGInventory{}, err
+	}
+	// PostgreSQL first: its rows name objects, which are already held still.
 	var inv PGInventory
-	var durablePaths []string
+	if e.Postgres != nil {
+		if inv, err = DumpPostgresLogical(ctx, clientBin, e.Postgres.AdminURL, filepath.Join(capture, "pg")); err != nil {
+			return PGInventory{}, err
+		}
+	}
+	if isK3s {
+		err = captureK3sDatastore(ctx, filepath.Join(filepath.Dir(e.stateDir), k3sDataSubdir), filepath.Join(capture, k3sDataSubdir))
+	} else {
+		err = captureEtcd(filepath.Join(e.stateDir, "etcd"), filepath.Join(capture, "etcd"))
+	}
+	if err != nil {
+		return PGInventory{}, err
+	}
+	return inv, store(append([]string{backupCaptureDir}, durable...))
+}
+
+// captureSnapshot commits the local Restic snapshot under the write barrier.
+func (e *Emulator) captureSnapshot(ctx context.Context, bins BackupBinaries, opts BackupExportOptions) (BackupExportResult, error) {
 	var snapID string
-
-	// Quiesce writers -> flush runtime state -> PG logical dump + durable filesystem stage -> local restic commit -> resume writers.
-	func() {
-		resume := e.quiesceWriters()
-		defer resume()
-
-		if e != nil {
-			if pErr := e.persistRuntimeState(ctx); pErr != nil {
-				err = fmt.Errorf("flushing runtime state: %w", pErr)
-				return
-			}
-			if e.Postgres != nil && e.Postgres.Managed {
-				inv, err = DumpPostgresLogical(ctx, e.Postgres.pgRoot, e.Postgres.AdminURL, filepath.Join(stageCapture, "pg"))
-				if err != nil {
-					return
-				}
-			}
+	var saved []string
+	inv, err := e.withCapture(ctx, bins.PGClientBin, func(paths []string) error {
+		saved = paths[1:]
+		args := append([]string{"backup", "--json"}, paths...)
+		for _, ex := range durableStateExcludes {
+			args = append(args, "--exclude", filepath.Join(e.stateDir, ex))
 		}
-
-		durablePaths, err = StageDurableState(stateDir, filepath.Join(stageCapture, "fs"))
-		if err != nil {
-			return
-		}
-
-		if err = ensureResticRepoInitialized(ctx, bins, opts.RepoPath, opts.PasswordFile, ""); err != nil {
-			return
-		}
-
-		backupArgs := []string{"backup", "--json", stageCapture}
 		for _, tag := range opts.Tags {
 			if t := strings.TrimSpace(tag); t != "" {
-				backupArgs = append(backupArgs, "--tag", t)
+				args = append(args, "--tag", t)
 			}
 		}
-		out, bErr := runResticCmd(ctx, bins, opts.RepoPath, opts.PasswordFile, "", backupArgs...)
-		if bErr != nil {
-			err = fmt.Errorf("restic backup failed: %w", bErr)
-			return
+		out, err := runResticCmd(ctx, bins, e.stateDir, opts.RepoPath, opts.PasswordFile, "", args...)
+		if err != nil {
+			return fmt.Errorf("restic backup failed: %w", err)
 		}
-		snapID = parseResticSummarySnapshotID(out)
-	}()
-
+		if snapID = parseResticSummarySnapshotID(out); snapID == "" {
+			return fmt.Errorf("restic backup reported no snapshot id")
+		}
+		return nil
+	})
 	if err != nil {
 		return BackupExportResult{}, err
 	}
-
-	res := BackupExportResult{
+	return BackupExportResult{
 		SnapshotID:    snapID,
 		RepoPath:      opts.RepoPath,
-		RemoteRepo:    opts.RemoteRepo,
 		CommittedAt:   time.Now().UTC(),
 		DatabaseCount: len(inv.Databases),
-		DurablePaths:  durablePaths,
-	}
+		DurablePaths:  saved,
+	}, nil
+}
 
-	// Phase 2: Remote transfer after quiescence barrier is released (ADR-125 §4).
-	if strings.TrimSpace(opts.RemoteRepo) != "" {
-		if err := ensureResticRepoInitialized(ctx, bins, opts.RemoteRepo, opts.PasswordFile, opts.RcloneConfigPath); err != nil {
-			return res, err
-		}
-		copyArgs := []string{
-			"copy",
-			"--from-repo", opts.RepoPath,
-			"--from-password-file", opts.PasswordFile,
-		}
-		if snapID != "" {
-			copyArgs = append(copyArgs, snapID)
-		}
-		if _, err := runResticCmd(ctx, bins, opts.RemoteRepo, opts.PasswordFile, opts.RcloneConfigPath, copyArgs...); err != nil {
-			return res, fmt.Errorf("restic copy failed: %w", err)
-		}
-		res.RemoteSnapshotID = snapID
+// copySnapshotToRemote transfers one snapshot and returns its id in the remote
+// repository, which differs from the local id.
+func copySnapshotToRemote(ctx context.Context, bins BackupBinaries, opts BackupExportOptions, snapID string) (string, error) {
+	from := []string{"--from-repo", opts.RepoPath, "--from-password-file", opts.PasswordFile}
+	// Shared chunker parameters are what let the remote deduplicate copied data.
+	if err := ensureResticRepoInitialized(ctx, bins, opts.RemoteRepo, opts.PasswordFile, opts.RcloneConfigPath,
+		append([]string{"--copy-chunker-params"}, from...)...); err != nil {
+		return "", err
 	}
-
-	return res, nil
+	if _, err := runResticCmd(ctx, bins, "", opts.RemoteRepo, opts.PasswordFile, opts.RcloneConfigPath, append(append([]string{"copy"}, from...), snapID)...); err != nil {
+		return "", fmt.Errorf("restic copy failed: %w", err)
+	}
+	out, err := runResticCmd(ctx, bins, "", opts.RemoteRepo, opts.PasswordFile, opts.RcloneConfigPath, "snapshots", "--json")
+	if err != nil {
+		return "", err
+	}
+	var snaps []struct {
+		ID       string `json:"id"`
+		Original string `json:"original"`
+	}
+	if err := json.Unmarshal(out, &snaps); err != nil {
+		return "", fmt.Errorf("parsing remote snapshots: %w", err)
+	}
+	for _, sn := range snaps {
+		if sn.ID == snapID || sn.Original == snapID {
+			return sn.ID, nil
+		}
+	}
+	return "", fmt.Errorf("snapshot %s is not in the remote repository after copy", snapID)
 }
 
 func resolveInstanceStateDir(instanceName string) (string, error) {
@@ -627,6 +708,46 @@ func parseResticSummarySnapshotID(out []byte) string {
 	return ""
 }
 
+// finishStagedInstance turns an unpacked snapshot into a startable instance: it
+// rebuilds PostgreSQL from its capture and puts the cluster state in place.
+func finishStagedInstance(ctx context.Context, next, pgRoot, clientBin string) (int, error) {
+	durable, err := existingPaths(next, durableStatePaths)
+	if err != nil {
+		return 0, err
+	}
+	if len(durable) == 0 {
+		return 0, fmt.Errorf("the backup holds no emulator state")
+	}
+
+	var dbCount int
+	capture := filepath.Join(next, backupCaptureDir)
+	if _, sErr := os.Stat(filepath.Join(capture, "pg")); sErr == nil {
+		if pgRoot == "" {
+			if pgRoot, err = ResolveCachedPostgresDir(Config{}); err != nil {
+				return 0, fmt.Errorf("resolving postgres binaries for restore: %w", err)
+			}
+		}
+		port, err := allocFreePort()
+		if err != nil {
+			return 0, err
+		}
+		inv, err := RestorePostgresLogical(ctx, pgRoot, clientBin, filepath.Join(next, "postgres"), port, filepath.Join(capture, "pg"))
+		if err != nil {
+			return 0, err
+		}
+		dbCount = len(inv.Databases)
+	} else if !os.IsNotExist(sErr) {
+		return 0, sErr
+	}
+	if err := os.Rename(filepath.Join(capture, "etcd"), filepath.Join(next, "etcd")); err != nil && !os.IsNotExist(err) {
+		return 0, fmt.Errorf("staging etcd: %w", err)
+	}
+	if err := os.RemoveAll(capture); err != nil {
+		return 0, err
+	}
+	return dbCount, nil
+}
+
 // BackupRestore performs a staged, crash-safe restore into an isolated generation directory (ADR-125 §5).
 func BackupRestore(ctx context.Context, opts BackupRestoreOptions) (BackupRestoreResult, error) {
 	bins, err := ResolveCachedBackupTools()
@@ -639,6 +760,9 @@ func BackupRestore(ctx context.Context, opts BackupRestoreOptions) (BackupRestor
 		if err != nil {
 			return BackupRestoreResult{}, err
 		}
+	}
+	if err := absolutePaths(&opts.RepoPath, &opts.PasswordFile, &opts.RcloneConfigPath); err != nil {
+		return BackupRestoreResult{}, err
 	}
 	repo := strings.TrimSpace(opts.RepoPath)
 	rcloneCfg := ""
@@ -664,68 +788,23 @@ func BackupRestore(ctx context.Context, opts BackupRestoreOptions) (BackupRestor
 	}
 
 	stageBase := fmt.Sprintf("%s.restore-staging.%d", stateDir, time.Now().UnixNano())
-	restoreTarget := filepath.Join(stageBase, "restored")
-	nextInstanceDir := filepath.Join(stageBase, "instance")
-	if err := os.MkdirAll(restoreTarget, 0o755); err != nil {
+	next := filepath.Join(stageBase, "instance")
+	if err := os.MkdirAll(next, 0o755); err != nil {
 		return BackupRestoreResult{}, err
 	}
-	if err := os.MkdirAll(nextInstanceDir, 0o755); err != nil {
-		return BackupRestoreResult{}, err
-	}
-	cleanupStage := true
-	defer func() {
-		if cleanupStage {
-			_ = os.RemoveAll(stageBase)
-		}
-	}()
+	defer os.RemoveAll(stageBase)
 
-	if _, err := runResticCmd(ctx, bins, repo, opts.PasswordFile, rcloneCfg, "restore", snapID, "--target", restoreTarget); err != nil {
+	if _, err := runResticCmd(ctx, bins, "", repo, opts.PasswordFile, rcloneCfg, "restore", snapID, "--target", next); err != nil {
 		return BackupRestoreResult{}, fmt.Errorf("restic restore %q failed: %w", snapID, err)
 	}
-
-	// Locate extracted capture root (restic preserves absolute path hierarchy inside target).
-	captureRoot, err := findRestoredCaptureRoot(restoreTarget)
+	dbCount, err := finishStagedInstance(ctx, next, strings.TrimSpace(opts.PGRoot), bins.PGClientBin)
 	if err != nil {
 		return BackupRestoreResult{}, err
 	}
 
-	// Restore filesystem durable state (excluding s3/secrets so StartS3 regenerates fresh keys).
-	fsSrc := filepath.Join(captureRoot, "fs")
-	if st, sErr := os.Stat(fsSrc); sErr == nil && st.IsDir() {
-		if err := copyDir(fsSrc, nextInstanceDir); err != nil {
-			return BackupRestoreResult{}, fmt.Errorf("staging restored durable state: %w", err)
-		}
-	}
-	_ = os.RemoveAll(filepath.Join(nextInstanceDir, "s3", "secrets"))
-
-	// Restore PostgreSQL logically if pg capture exists.
-	var dbCount int
-	pgCaptureDir := filepath.Join(captureRoot, "pg")
-	if _, pErr := os.Stat(filepath.Join(pgCaptureDir, "pg-inventory.json")); pErr == nil {
-		pgRoot := strings.TrimSpace(opts.PGRoot)
-		if pgRoot == "" {
-			resolved, rErr := ResolveCachedPostgresDir(Config{})
-			if rErr != nil {
-				return BackupRestoreResult{}, fmt.Errorf("resolving postgres binaries for restore: %w", rErr)
-			}
-			pgRoot = resolved
-		}
-		port, pErr := allocFreePort()
-		if pErr != nil {
-			return BackupRestoreResult{}, pErr
-		}
-		inv, rErr := RestorePostgresLogical(ctx, pgRoot, filepath.Join(nextInstanceDir, "postgres"), port, pgCaptureDir)
-		if rErr != nil {
-			return BackupRestoreResult{}, rErr
-		}
-		dbCount = len(inv.Databases)
-	}
-
-	if err := PublishRestoredGeneration(stateDir, nextInstanceDir); err != nil {
+	if err := PublishRestoredGeneration(stateDir, next); err != nil {
 		return BackupRestoreResult{}, err
 	}
-	cleanupStage = false
-	_ = os.RemoveAll(stageBase)
 
 	return BackupRestoreResult{
 		SnapshotID:    snapID,
@@ -733,28 +812,6 @@ func BackupRestore(ctx context.Context, opts BackupRestoreOptions) (BackupRestor
 		RestoredAt:    time.Now().UTC(),
 		DatabaseCount: dbCount,
 	}, nil
-}
-
-func findRestoredCaptureRoot(restoreTarget string) (string, error) {
-	var found string
-	_ = filepath.WalkDir(restoreTarget, func(path string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
-			return nil
-		}
-		if _, statErr := os.Stat(filepath.Join(path, "fs")); statErr == nil {
-			found = path
-			return filepath.SkipAll
-		}
-		if _, statErr := os.Stat(filepath.Join(path, "pg", "pg-inventory.json")); statErr == nil {
-			found = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	if found == "" {
-		return "", fmt.Errorf("restored snapshot in %s does not contain expected pg/ or fs/ capture directories", restoreTarget)
-	}
-	return found, nil
 }
 
 // PublishRestoredGeneration atomically activates nextInstanceDir at stateDir, keeping the prior
@@ -768,6 +825,9 @@ func PublishRestoredGeneration(stateDir, nextInstanceDir string) error {
 	if err := os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o644); err != nil {
 		return err
 	}
+	// The staged PostgreSQL ran with fsync off, so flush everything before the
+	// previous generation can be removed.
+	syscall.Sync()
 	prevDir := fmt.Sprintf("%s.prev.%d", stateDir, time.Now().UnixNano())
 	hasPrev := false
 	if _, err := os.Stat(stateDir); err == nil {
@@ -843,7 +903,7 @@ func BackupSnapshots(ctx context.Context, repo, passwordFile, rcloneConfigPath s
 	if err != nil {
 		return nil, err
 	}
-	out, err := runResticCmd(ctx, bins, repo, passwordFile, rcloneConfigPath, "snapshots", "--json")
+	out, err := runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, "snapshots", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -864,22 +924,41 @@ func BackupCheck(ctx context.Context, repo, passwordFile, rcloneConfigPath strin
 	if readData {
 		args = append(args, "--read-data")
 	}
-	_, err = runResticCmd(ctx, bins, repo, passwordFile, rcloneConfigPath, args...)
+	_, err = runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, args...)
 	return err
 }
 
-// BackupRotateKey adds newPasswordFile and removes the previous key on the given repository.
-func BackupRotateKey(ctx context.Context, repo, oldPasswordFile, newPasswordFile, rcloneConfigPath string) error {
+// BackupRotateKey replaces the key on the local and optional remote repositories. The
+// new key is added everywhere before any old key is removed, and the local old key
+// goes last, so a failure part-way leaves the old password working on both.
+func BackupRotateKey(ctx context.Context, opts BackupRotateKeyOptions) error {
 	bins, err := ResolveCachedBackupTools()
 	if err != nil {
 		return err
 	}
-	if _, err := runResticCmd(ctx, bins, repo, oldPasswordFile, rcloneConfigPath, "key", "add", "--new-password-file", newPasswordFile); err != nil {
-		return fmt.Errorf("adding new restic key: %w", err)
+	type target struct{ repo, rclone string }
+	targets := []target{{repo: opts.Repo}}
+	if strings.TrimSpace(opts.RemoteRepo) != "" {
+		targets = append([]target{{repo: opts.RemoteRepo, rclone: opts.RcloneConfigPath}}, targets...)
 	}
-	out, err := runResticCmd(ctx, bins, repo, newPasswordFile, rcloneConfigPath, "key", "list", "--json")
+	for _, t := range targets {
+		if _, err := runResticCmd(ctx, bins, "", t.repo, opts.OldPasswordFile, t.rclone, "key", "add", "--new-password-file", opts.NewPasswordFile); err != nil {
+			return fmt.Errorf("adding new restic key to %q: %w", t.repo, err)
+		}
+	}
+	for _, t := range targets {
+		if err := removeOtherResticKeys(ctx, bins, t.repo, opts.NewPasswordFile, t.rclone); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeOtherResticKeys removes every key except the one passwordFile opens.
+func removeOtherResticKeys(ctx context.Context, bins BackupBinaries, repo, passwordFile, rcloneConfigPath string) error {
+	out, err := runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, "key", "list", "--json")
 	if err != nil {
-		return fmt.Errorf("listing restic keys after add: %w", err)
+		return fmt.Errorf("listing restic keys of %q: %w", repo, err)
 	}
 	var keys []struct {
 		ID      string `json:"id"`
@@ -889,10 +968,11 @@ func BackupRotateKey(ctx context.Context, repo, oldPasswordFile, newPasswordFile
 		return err
 	}
 	for _, k := range keys {
-		if !k.Current && k.ID != "" {
-			if _, rErr := runResticCmd(ctx, bins, repo, newPasswordFile, rcloneConfigPath, "key", "remove", k.ID); rErr != nil {
-				return fmt.Errorf("removing old restic key %s: %w", k.ID, rErr)
-			}
+		if k.Current {
+			continue
+		}
+		if _, err := runResticCmd(ctx, bins, "", repo, passwordFile, rcloneConfigPath, "key", "remove", k.ID); err != nil {
+			return fmt.Errorf("removing old restic key %s from %q: %w", k.ID, repo, err)
 		}
 	}
 	return nil

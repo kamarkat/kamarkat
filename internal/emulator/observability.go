@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -75,7 +76,7 @@ type obsProc struct {
 var observabilityStoreFlags = []string{
 	"-opentelemetry.usePrometheusNaming",
 	"-search.latencyOffset=0s",
-	"-retentionPeriod=1d",
+	"-retentionPeriod=15d", // the platform default (ADR-078)
 	"-loggerLevel=WARN",
 }
 
@@ -87,9 +88,6 @@ func StartObservability(ctx context.Context, cfg Config, stateDir string) (*Obse
 		return nil, err
 	}
 	dir := filepath.Join(stateDir, "observability")
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, err
-	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -189,6 +187,51 @@ func (s *ObservabilitySupervisor) start(ctx context.Context, name, bin string, a
 		time.Sleep(200 * time.Millisecond)
 	}
 	return fmt.Errorf("%s not ready at %s within 30s; logs:\n%s", name, readyURL, strings.TrimSpace(logs.String()))
+}
+
+// storeProcess returns the metrics store's process group.
+func (s *ObservabilitySupervisor) storeProcess() int {
+	for _, p := range s.procs {
+		if p.name == "victoria-metrics" {
+			return p.pgid
+		}
+	}
+	return 0
+}
+
+// flushStore writes samples the store still holds in memory to its data directory.
+// Creating a store snapshot is the documented operation that does so.
+func (s *ObservabilitySupervisor) flushStore(ctx context.Context) error {
+	call := func(path string) (string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.storeURL+path, nil)
+		if err != nil {
+			return "", err
+		}
+		res, err := s.client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer res.Body.Close()
+		var body struct {
+			Status   string `json:"status"`
+			Snapshot string `json:"snapshot"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+		if body.Status != "ok" {
+			return "", fmt.Errorf("%s: status %q", path, body.Status)
+		}
+		return body.Snapshot, nil
+	}
+	name, err := call("/snapshot/create")
+	if err != nil {
+		return fmt.Errorf("flushing the metrics store: %w", err)
+	}
+	if _, err := call("/snapshot/delete?snapshot=" + url.QueryEscape(name)); err != nil {
+		return fmt.Errorf("flushing the metrics store: %w", err)
+	}
+	return nil
 }
 
 // RegisterSender starts the OTLP receiver for one declaring workload and
@@ -443,7 +486,6 @@ func (s *ObservabilitySupervisor) Stop() {
 		}
 	}
 	s.procs = nil
-	_ = os.RemoveAll(s.dir)
 }
 
 func freeLoopbackPort() (int, error) {
