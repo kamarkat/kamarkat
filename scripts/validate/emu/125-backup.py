@@ -63,12 +63,17 @@ namespace: tenant-backup
 tenantId: local_tenant
 appId: backupapp
 mode: source
-capabilities: {{observability: true, platformMcp: false, s3: true, openfga: true, ociRegistry: true, github: true}}
+capabilities: {{observability: true, platformMcp: false, s3: true, openfga: true, ociRegistry: true, github: true, gitea: true}}
 s3: {{buckets: [files]}}
 databases: [{{key: main}}, {{key: second}}]
 github:
   repositories: [{{owner: acme, repo: shop, installationId: 1, defaultBranch: main}}]
-  tokens: [{{name: writer, installationId: 1, permissions: {{contents: write, pull_requests: write}}}}]
+  tokens: [{{name: writer, installationId: 1, permissions: {{contents: write, pull_requests: write, checks: write, actions: read}}}}]
+gitea:
+  users: [{{name: builder}}]
+  orgs: [{{name: acme, owners: [builder]}}]
+  repositories: [{{owner: acme, repo: shop, defaultBranch: main}}]
+  tokens: [{{name: builder, user: builder, scopes: ["write:repository"]}}]
 imageMap:
   # Only a pod launched outside the app's own start runs this.
   "{IMG}": {{command: ["sh", "-c", "touch {WORK}/relaunched; exit 1"]}}
@@ -170,8 +175,8 @@ def git_url(env):
     return f"http://x-access-token:{Path(env['KAKT_GITHUB_TOKEN_WRITER_FILE']).read_text().strip()}@{env['KAKT_GITHUB_WEB_URL'].removeprefix('http://')}/acme/shop.git"
 
 
-def pulls(env, body=None):
-    req = urllib.request.Request(f"{env['KAKT_GITHUB_API_URL']}/repos/acme/shop/pulls", data=json.dumps(body).encode() if body else None,
+def github(env, path, body=None):
+    req = urllib.request.Request(f"{env['KAKT_GITHUB_API_URL']}/repos/acme/shop{path}", data=json.dumps(body).encode() if body else None,
                                  headers={"Authorization": "Bearer " + Path(env["KAKT_GITHUB_TOKEN_WRITER_FILE"]).read_text().strip(), "Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(req))
 
@@ -187,7 +192,26 @@ git("clone", "-q", git_url(env), WORK / "shop")
 push("before.bin", "before the backup")
 git("tag", "v1", cwd=WORK / "shop")
 git("push", "-q", git_url(env), "v1", cwd=WORK / "shop")
-pulls(env, {"title": "before the backup", "head": "feature", "base": "main"})
+github(env, "/pulls", {"title": "before the backup", "head": "feature", "base": "main"})
+github(env, "/releases", {"tag_name": "v1", "name": "Release before the backup"})
+CHECKED = git("rev-parse", "HEAD", cwd=WORK / "shop")
+github(env, "/check-runs", {"name": "business", "head_sha": CHECKED, "status": "completed", "conclusion": "success"})
+
+# The same in Gitea, whose database and repositories are separate files.
+def gitea(env, method="GET", path="", body=None):
+    tok = Path(env["KAKT_GITEA_TOKEN_BUILDER_FILE"]).read_text().strip()
+    return json.loads(must(run("curl", "-sSf", "--cacert", env["KAKT_CA_BUNDLE"], "-X", method, "-H", f"Authorization: token {tok}", "-H", "Content-Type: application/json",
+                               *(["-d", json.dumps(body)] if body else []), env["KAKT_GITEA_URL"] + "/api/v1/repos/acme/shop" + path), f"gitea {method} {path}"))
+
+
+def gitea_git(env, *args, cwd=None):
+    tok = Path(env["KAKT_GITEA_TOKEN_BUILDER_FILE"]).read_text().strip()
+    remote = env["KAKT_GITEA_URL"].replace("https://", f"https://builder:{tok}@") + "/acme/shop.git"
+    return git("-c", f"http.sslCAInfo={env['KAKT_CA_BUNDLE']}", *[remote if a == "REMOTE" else a for a in args], cwd=cwd)
+
+
+gitea_git(env, "push", "-q", "REMOTE", "HEAD~1:refs/heads/main", "HEAD:refs/heads/feature", "v1", cwd=WORK / "shop")
+gitea(env, "POST", "/pulls", {"title": "before the backup", "head": "feature", "base": "main"})
 
 # A metric sample sent the moment before the export: it is still in the store's memory.
 def app_env(name):
@@ -221,14 +245,14 @@ after = wait_beat("source", beat("source")["n"] + 5, 20)
 check(after["pid"] == before["pid"] and time.time() - after["t"] < 5,
       "the application kept its process and carried on writing", f"writer before={before} after={after}")
 listing = must(restic(REPO, "ls", "latest"), "restic ls").splitlines()
-want = ["/backup-capture/pg/globals.sql", "/backup-capture/pg/pg-inventory.json", "/backup-capture/etcd/member", "/s3/data/files/latest.txt", "/state/openfga.json", "/state/gateway.json", "/oci/blobs", "/github/state.json"]
+want = ["/backup-capture/pg/globals.sql", "/backup-capture/pg/pg-inventory.json", "/backup-capture/etcd/member", "/s3/data/files/latest.txt", "/state/openfga.json", "/state/gateway.json", "/oci/blobs", "/github/state.json", "/gitea/data/gitea.db", "/gitea/data/secret-key"]
 check(all(w in listing for w in want), "the snapshot holds databases, objects, permissions, artefacts and repositories", f"missing: {[w for w in want if w not in listing]}")
 r = export()
 second = json.loads(must(r, "second export"))
 snap = [s for s in json.loads(must(restic(REPO, "snapshots", "--json"), "snapshots")) if s["id"] == second["snapshotId"]][0]
 added, total = snap["summary"]["data_added"], snap["summary"]["total_bytes_processed"]
 check(added < total / 4, f"a second backup stored {added >> 20} MiB of the {total >> 20} MiB it read", f"second backup stored {added} of {total} bytes")
-leaks = [l for l in listing if l.startswith(("/s3/secrets", "/pki", "/postgres", "/logs", "/github/tokens", "/github/work", "/github/shims", "/s3/data/.vgwlocks"))]
+leaks = [l for l in listing if l.startswith(("/s3/secrets", "/pki", "/postgres", "/logs", "/github/tokens", "/github/work", "/github/shims", "/gitea/secrets", "/gitea/conf", "/s3/data/.vgwlocks"))]
 check(not leaks, "no secrets, PGDATA or scratch in the snapshot", f"leaked: {leaks[:5]}")
 check(not (STATE / "data/source/backup-capture").exists(), "the capture directory is removed afterwards", "backup-capture was left behind")
 
@@ -248,7 +272,9 @@ check(r.returncode != 0 and "BackupRepositoryNotFound" in r.stderr and not list(
 r = export("--remote-repo", REMOTE_REPO, "--rclone-config", RCLONE)
 cloud = json.loads(must(r, "export with remote copy"))
 refs = git("ls-remote", git_url(env))
+gitea_refs = gitea_git(env, "ls-remote", "REMOTE")
 push("after.bin", "after the backup")
+gitea_git(env, "push", "-q", "REMOTE", "HEAD:refs/heads/feature", cwd=WORK / "shop")
 ids = [s["id"] for s in json.loads(must(kakt("backup", "snapshots", "--repo", REMOTE_REPO, "--password-file", PW, "--rclone-config", RCLONE), "remote snapshots"))]
 check(cloud["remoteSnapshotId"] in ids, "the remote copy is reported with the id it has in the remote", f"{cloud['remoteSnapshotId']} not in {ids}")
 must(kakt("backup", "check", "--repo", REMOTE_REPO, "--password-file", PW, "--rclone-config", RCLONE, "--read-data"), "remote check")
@@ -294,7 +320,14 @@ git("clone", "-q", "-b", "feature", git_url(env2), WORK / "shop2")
 git("fsck", "--full", cwd=WORK / "shop2")
 check((WORK / "shop2/before.bin").read_bytes() == (WORK / "shop/before.bin").read_bytes() and not (WORK / "shop2/after.bin").exists(),
       "a commit pushed before the backup survived, one pushed after did not", "the restored branch has the wrong content")
-check([p["title"] for p in pulls(env2)] == ["before the backup"], "a pull request opened just before the backup survived", f"pull requests: {pulls(env2)}")
+check([p["title"] for p in github(env2, "/pulls")] == ["before the backup"], "a pull request opened just before the backup survived", f"pull requests: {github(env2, '/pulls')}")
+check([x["name"] for x in github(env2, "/releases")] == ["Release before the backup"], "a release made just before the backup survived", f"releases: {github(env2, '/releases')}")
+runs = github(env2, f"/commits/{CHECKED}/check-runs")["check_runs"]
+check([(c["name"], c["conclusion"]) for c in runs] == [("business", "success")], "a check result recorded just before the backup survived", f"check runs: {runs}")
+check(gitea_git(env2, "ls-remote", "REMOTE") == gitea_refs and "refs/tags/v1" in gitea_refs, "Gitea's branches and tags are as they were at the backup", "Gitea's refs differ")
+check([p["title"] for p in gitea(env2, path="/pulls")] == ["before the backup"], "Gitea's pull request survived", f"Gitea pull requests: {gitea(env2, path='/pulls')}")
+gitea_git(env2, "push", "-q", "REMOTE", "HEAD:refs/heads/feature", cwd=WORK / "shop")
+ok("the restored Gitea accepts pushes")
 kc2 = ["kubectl", "--kubeconfig", env2["KAKT_KUBECONFIG"], "-n", "tenant-backup"]
 check(run(*kc2, "get", "configmap", "kept", "-o", "jsonpath={.data.v}").stdout == "42", "Kubernetes objects survived", "the ConfigMap was lost")
 check(metric("restored") == "42", "metrics history survived, including a sample sent just before the backup", f"metric: {metric('restored')}")

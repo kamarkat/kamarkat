@@ -45,6 +45,9 @@ type Endpoints struct {
 	GitHubSourceHost  string            `json:"githubSourceHost,omitempty"`
 	GitHubTokenFiles  map[string]string `json:"githubTokenFiles,omitempty"`
 	StandIns          map[string]string `json:"standIns,omitempty"`
+	Gitea             string            `json:"giteaUrl,omitempty"`
+	GiteaAdminFile    string            `json:"giteaAdminFile,omitempty"`
+	GiteaTokenFiles   map[string]string `json:"giteaTokenFiles,omitempty"`
 	OCIRegistry       string            `json:"ociRegistry,omitempty"`
 	S3Region          string `json:"s3Region,omitempty"`
 	S3CredentialsFile string `json:"s3CredentialsFile,omitempty"`
@@ -344,6 +347,13 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	}
 	for k, p := range desc.Endpoints.GitHubTokenFiles {
 		env[GitHubTokenBindingName(k)] = p
+	}
+	if desc.Endpoints.Gitea != "" {
+		env["KAKT_GITEA_URL"] = desc.Endpoints.Gitea
+		env["KAKT_GITEA_ADMIN_FILE"] = desc.Endpoints.GiteaAdminFile
+	}
+	for k, p := range desc.Endpoints.GiteaTokenFiles {
+		env[GiteaTokenBindingName(k)] = p
 	}
 	for k, u := range desc.Endpoints.StandIns {
 		env[StandInBindingName(k)] = u

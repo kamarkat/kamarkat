@@ -73,6 +73,7 @@ capabilities:
   lakehouse: false     # Set true to enable ADR-118 Iceberg lakehouse (requires two PG 18 DBs + JDK 25 & 17)
   analytics: false     # Set true with an analytics: declaration for ADR-123 analytics (dbt + Cube); see references/analytics.md
   github: false        # Set true with github: for local GitHub App/API, bare-git Actions runner, OCI release tar, and webhooks
+  gitea: false         # Set true to run a real Gitea (run `kakt emu fetch gitea` once); see gitea:
 
 # Consumer apps managed as tenant workloads via PodRunner (`kakt emu up --mode release|source`)
 # Supports typed variables: ${repo}, ${binding.<KAKT_NAME>}, ${app.<name>.port.<port>},
@@ -184,6 +185,24 @@ github:
       secretKey: token
   packageOverrides:          # Maps npm/npx package specs inside .github/workflows to local scripts
     "@example/cli": "${repo}/packages/cli/bin/cli.cjs"
+
+# Optional local Gitea when capabilities.gitea: true. It is separate from github: above.
+# What is declared is created when absent, on `up` and `apply`; nothing is ever deleted.
+gitea:
+  users: [{ name: builder }]             # Accounts your apps act as, through a token
+  orgs: [{ name: acme, owners: [builder] }]
+  repositories:
+    - owner: acme
+      repo: shop
+      defaultBranch: main
+      sourceRepo: "${repo}"              # Optional with ref: seeds a new repository
+      ref: HEAD
+  tokens:
+    - name: builder                      # KAKT_GITEA_TOKEN_BUILDER_FILE
+      user: builder
+      scopes: ["write:repository"]       # Gitea's own scope names
+      secretName: gitea-builder          # Optional with secretKey
+      secretKey: token
 
 # Optional generic HTTP Bearer-checking stand-ins (exposed as KAKT_STANDIN_<NAME>_URL)
 standIns:

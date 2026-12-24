@@ -57,6 +57,7 @@ type Config struct {
 	S3                 S3Config                     `yaml:"s3,omitempty" json:"s3,omitempty"`
 	Kagent             KagentConfig                 `yaml:"kagent,omitempty" json:"kagent,omitempty"`
 	GitHub             GitHubConfig                 `yaml:"github,omitempty" json:"github,omitempty"`
+	Gitea              GiteaConfig                  `yaml:"gitea,omitempty" json:"gitea,omitempty"`
 	StandIns           []HTTPStandInConfig          `yaml:"standIns,omitempty" json:"standIns,omitempty"`
 	Analytics          *analytics.Declaration       `yaml:"analytics,omitempty" json:"analytics,omitempty"` // ADR-123 §1; workloads are app names
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
@@ -257,6 +258,8 @@ type CapabilitiesConfig struct {
 	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
 	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
 	GitHub      bool `yaml:"github" json:"github"`
+	// Gitea runs a real Gitea beside, and independent of, the GitHub stand-in.
+	Gitea bool `yaml:"gitea" json:"gitea"`
 	S3          bool `yaml:"s3" json:"s3"`
 	OCIRegistry bool `yaml:"ociRegistry" json:"ociRegistry"`
 	Kagent      bool `yaml:"kagent" json:"kagent"`
@@ -505,6 +508,10 @@ func LoadConfig(path string) (Config, error) {
 	for i := range cfg.GitHub.Repositories {
 		cfg.GitHub.Repositories[i].SourceRepo = resolveRel(cfg.GitHub.Repositories[i].SourceRepo)
 	}
+	for i := range cfg.Gitea.Repositories {
+		cfg.Gitea.Repositories[i].SourceRepo = resolveRel(cfg.Gitea.Repositories[i].SourceRepo)
+	}
+	cfg.Gitea.OfflineCacheDir = resolveRel(cfg.Gitea.OfflineCacheDir)
 	cfg.S3.OfflineCacheDir = resolveRel(cfg.S3.OfflineCacheDir)
 	for k, mirror := range cfg.S3.ArtifactMirrors {
 		if mirror != "" && !strings.Contains(mirror, "://") {

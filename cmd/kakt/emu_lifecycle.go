@@ -406,6 +406,9 @@ func newEmuURLsCmd() *cobra.Command {
 				_, _ = fmt.Fprintf(tw, "GitHub Web\t%s\t\n", payload.Endpoints.GitHubWeb)
 				_, _ = fmt.Fprintf(tw, "GitHub API\t%s\t\n", payload.Endpoints.GitHubAPI)
 			}
+			if payload.Endpoints.Gitea != "" {
+				_, _ = fmt.Fprintf(tw, "Gitea\t%s\t(sign-in: %s)\n", payload.Endpoints.Gitea, payload.Endpoints.GiteaAdminFile)
+			}
 			if payload.Endpoints.PreviewHost != "" {
 				_, _ = fmt.Fprintf(tw, "Preview Host\t%s\t\n", payload.Endpoints.PreviewHost)
 			}

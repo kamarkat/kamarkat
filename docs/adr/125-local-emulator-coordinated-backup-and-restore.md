@@ -52,6 +52,7 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
   - `<stateDir>/state/ports.json` (stored agent definitions name platform endpoints by port, so a restored instance prefers the same ports)
   - `<stateDir>/workspaces/`
   - `<stateDir>/github/` (when `capabilities.github` is enabled), without its `tokens/`, `shims/` and `work/`
+  - `<stateDir>/gitea/data/` (when `capabilities.gitea` is enabled), copied while Gitea is suspended. It includes the key its database encrypts values with
   - `<stateDir>/oci/` and `<stateDir>/npm/`
   - `<stateDir>/analytics/`, without its `cube-app/`, `cubestore/`, `tokens/` and `work/`
   - `<stateDir>/kagent/ateapi/` and `<stateDir>/kagent/secrets/` (agent sessions and the identities they are bound to)
@@ -59,6 +60,7 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
   - `<stateDir>/observability/store/`, without its `cache/`, `snapshots/`, `tmp/` and lock files. The store keeps its data across restarts for the platform's default 15 days (ADR-078). Before capture it writes in-memory samples to disk and is suspended until the local snapshot commits. ADR-078's decision not to back up metrics applies to clusters, not to the emulator, which holds the only copy of a desktop user's history.
 - **Regeneratable (excluded from backup; recreated before workloads start):**
   - `<stateDir>/s3/secrets/` (`StartS3` regenerates fresh keys and re-wires every consumer secret before application workloads start)
+  - `<stateDir>/gitea/secrets/` and `<stateDir>/gitea/conf/` (access tokens and the administrator's password are issued again after a restore)
   - `<stateDir>/pki/`, `<stateDir>/kubeconfig`, `<stateDir>/k3s-kagent-secrets/`, `<stateDir>/state/openfga.token`, `<stateDir>/instance.json`
 - **Ephemeral runtime state (excluded from backup and not restored):**
   - `<stateDir>/postgres/` physical `PGDATA` (rebuilt cleanly via `initdb` and `pg_restore --create`)

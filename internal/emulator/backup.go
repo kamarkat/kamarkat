@@ -138,6 +138,7 @@ var durableStatePaths = []string{
 	"state/ports.json",
 	"workspaces",
 	"github",
+	"gitea/data",
 	"npm",
 	"oci",
 	"analytics",

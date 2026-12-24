@@ -65,7 +65,7 @@ func (e *Emulator) writerGroups() []int {
 
 // quiesceWriters holds the ADR-125 §1 write barrier. Writers are suspended with
 // SIGSTOP rather than stopped, so in-memory work survives the backup, and then
-// the metrics store and versitygw are suspended so their files hold still and writers the emulator does not own (in-cluster Actors
+// the metrics store, Gitea and versitygw are suspended so their files hold still and writers the emulator does not own (in-cluster Actors
 // on substrate: k3s) cannot change objects either. PostgreSQL keeps running.
 // The caller must always call resume.
 func (e *Emulator) quiesceWriters(ctx context.Context) (resume func(), err error) {
@@ -107,6 +107,11 @@ func (e *Emulator) quiesceWriters(ctx context.Context) (resume func(), err error
 			return resume, err
 		}
 		if err := suspend(o.storeProcess()); err != nil {
+			return resume, err
+		}
+	}
+	if pgid := e.Gitea.processGroup(); pgid != 0 {
+		if err := suspend(pgid); err != nil {
 			return resume, err
 		}
 	}

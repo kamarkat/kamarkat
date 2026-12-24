@@ -152,6 +152,13 @@ func CheckProjectWithConfig(ctx context.Context, dir, cfgPath string) ([]Compati
 					findings["github/config"] = CompatibilityFinding{Feature: "github/config", Status: "supported", Note: "Local GitHub stand-in (App, REST, GraphQL, Smart Git HTTP + branch protection hooks, Git Data, Actions runner, OCI release store, signed webhooks, and analytics provenance host trust)", File: resolvedCfgPath}
 				}
 			}
+			if cfg.Capabilities.Gitea {
+				f := CompatibilityFinding{Feature: "gitea/artifacts", Status: "supported", Note: "Supervised Gitea " + PinnedGiteaVersion + " (SQLite, HTTPS, no Actions runner)", File: resolvedCfgPath}
+				if _, gErr := ResolveCachedGitea(cfg.Gitea); gErr != nil {
+					f.Status, f.Note = "unsupported", gErr.Error()
+				}
+				findings["gitea/artifacts"] = f
+			}
 			if cfg.Capabilities.S3 && !cfg.Capabilities.Kagent {
 				if _, ok := ResolveCachedVersityGW(cfg.S3); !ok {
 					findings["s3/artifacts"] = CompatibilityFinding{Feature: "s3/artifacts", Status: "unsupported", Note: "versitygw v1.11.0 not cached (run `kakt emu fetch s3`)", File: resolvedCfgPath}

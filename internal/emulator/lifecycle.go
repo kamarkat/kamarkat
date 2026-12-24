@@ -448,6 +448,7 @@ func capabilitiesEqual(a, b Config) bool {
 		pgEnabled(a) == pgEnabled(b) &&
 		a.Capabilities.Lakehouse == b.Capabilities.Lakehouse &&
 		a.Capabilities.GitHub == b.Capabilities.GitHub &&
+		a.Capabilities.Gitea == b.Capabilities.Gitea &&
 		a.Capabilities.Analytics == b.Capabilities.Analytics
 }
 
@@ -543,6 +544,9 @@ func (e *Emulator) ApplyConfig(ctx context.Context, newCfg Config) (ApplyConfigR
 		newEndpoints.GitHubTokenFiles = e.GitHub.DeclaredTokenFiles(newCfg)
 	} else {
 		newEndpoints.GitHubTokenFiles = nil
+	}
+	if e.Gitea != nil {
+		newEndpoints.GiteaTokenFiles = e.Gitea.TokenFiles(newCfg.Gitea)
 	}
 	if e.StandIns != nil {
 		newEndpoints.StandIns = e.StandIns.URLs()
@@ -656,6 +660,11 @@ func (e *Emulator) ApplyConfig(ctx context.Context, newCfg Config) (ApplyConfigR
 		}
 		newEndpoints.GitHubTokenFiles = e.GitHub.TokenFiles()
 		newDesc.Endpoints.GitHubTokenFiles = newEndpoints.GitHubTokenFiles
+	}
+	if e.Gitea != nil {
+		if err := e.Gitea.Reconcile(ctx, newCfg, e.Clientset); err != nil {
+			return ApplyConfigResult{}, err
+		}
 	}
 	if e.StandIns != nil {
 		if err := e.StandIns.ApplyConfig(newCfg, newVC); err != nil {

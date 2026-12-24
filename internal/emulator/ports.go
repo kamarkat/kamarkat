@@ -39,6 +39,7 @@ type persistedPorts struct {
 	GitHubAPI     int             `json:"githubApi,omitempty"`
 	GitHubWeb     int             `json:"githubWeb,omitempty"`
 	GitHubProxy       int             `json:"githubProxy,omitempty"`
+	Gitea             int             `json:"gitea,omitempty"`
 	OCIRegistry       int             `json:"ociRegistry,omitempty"`
 	AnalyticsRegistry int             `json:"analyticsRegistry,omitempty"`
 	Kagent            int             `json:"kagent,omitempty"`
@@ -72,7 +73,7 @@ func (p persistedPorts) servicePortSet() map[int]bool {
 	for _, port := range []int{
 		p.Control, p.OIDC, p.Gateway, p.PreviewAppAPI, p.PreviewHost,
 		p.S3, p.WorkspaceSync, p.AgentVault, p.OTLP, p.Credits,
-		p.Billing, p.OpenFGA, p.GitHubAPI, p.GitHubWeb, p.GitHubProxy, p.OCIRegistry, p.AnalyticsRegistry, p.Kagent, p.Postgres,
+		p.Billing, p.OpenFGA, p.GitHubAPI, p.GitHubWeb, p.GitHubProxy, p.Gitea, p.OCIRegistry, p.AnalyticsRegistry, p.Kagent, p.Postgres,
 		p.KagentPorts.Controller, p.KagentPorts.IdP, p.KagentPorts.ControlVirtual,
 		p.KagentPorts.AteAPI, p.KagentPorts.Router, p.KagentPorts.CtrlKubeProxy,
 	} {

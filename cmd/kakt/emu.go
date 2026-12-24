@@ -485,7 +485,7 @@ func newEmuFetchCmd() *cobra.Command {
 	var skipSystemJDK bool
 	c := &cobra.Command{
 		Use:   "fetch <capability>",
-		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres | observability | analytics | s3 | kagent)",
+		Short: "Download and SHA-256 verify runtime artifacts for an optional emulator capability (lakehouse | postgres | observability | analytics | s3 | gitea | kagent | backup)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			capName := strings.ToLower(strings.TrimSpace(args[0]))
@@ -553,6 +553,17 @@ func newEmuFetchCmd() *cobra.Command {
 				}, "", "  ")
 				fmt.Println(string(b))
 				return nil
+			case "gitea":
+				if offlineDir != "" {
+					cfg.Gitea.OfflineCacheDir = offlineDir
+				}
+				bin, err := emulator.FetchGitea(cmd.Context(), cfg.Gitea)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(map[string]any{"capability": "gitea", "gitea": bin}, "", "  ")
+				fmt.Println(string(b))
+				return nil
 			case "kagent":
 				if offlineDir != "" {
 					cfg.Kagent.OfflineCacheDir = offlineDir
@@ -578,7 +589,7 @@ func newEmuFetchCmd() *cobra.Command {
 				fmt.Println(string(b))
 				return nil
 			default:
-				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics, s3, kagent, backup)", args[0])
+				return fmt.Errorf("unknown fetch capability %q (supported: lakehouse, postgres, observability, analytics, s3, gitea, kagent, backup)", args[0])
 			}
 		},
 	}

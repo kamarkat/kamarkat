@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,6 +60,8 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_GITHUB_WEB_URL":                "github",
 	"KAKT_GITHUB_PROXY_URL":              "github",
 	"KAKT_GITHUB_SOURCE_HOST":            "github",
+	"KAKT_GITEA_URL":                     "gitea",
+	"KAKT_GITEA_ADMIN_FILE":              "gitea",
 	"KAKT_OPENFGA_API_URL":               "openfga",
 	"KAKT_OPENFGA_API_TOKEN":             "openfga",
 	"KAKT_OPENFGA_MAX_TUPLES_PER_WRITE":  "openfga",
@@ -189,6 +192,9 @@ func ValidateConfig(cfg Config) error {
 		return err
 	}
 	if err := validateGitHubConfig(cfg); err != nil {
+		return err
+	}
+	if err := validateGiteaConfig(cfg); err != nil {
 		return err
 	}
 	mode := cfg.EffectiveMode()
@@ -531,6 +537,12 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 			if strings.HasPrefix(name, "KAKT_GITHUB_TOKEN_") && strings.HasSuffix(name, "_FILE") {
 				return fmt.Errorf("%s: unresolved reference %s (requires matching token name in github.tokens[])", ctxLabel, token)
 			}
+			if strings.HasPrefix(name, "KAKT_GITEA_TOKEN_") {
+				if cfg.Capabilities.Gitea && slices.ContainsFunc(cfg.Gitea.Tokens, func(t GiteaTokenConfig) bool { return GiteaTokenBindingName(t.Name) == name }) {
+					continue
+				}
+				return fmt.Errorf("%s: unresolved reference %s (requires capabilities.gitea and a matching name in gitea.tokens[])", ctxLabel, token)
+			}
 			for _, st := range cfg.StandIns {
 				if name == StandInBindingName(st.Name) {
 					name = ""
@@ -636,6 +648,8 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 		return cfg.Capabilities.Lakehouse
 	case "github":
 		return cfg.Capabilities.GitHub
+	case "gitea":
+		return cfg.Capabilities.Gitea
 	case "s3":
 		return cfg.Capabilities.S3 || cfg.Capabilities.Kagent
 	case "ociRegistry":

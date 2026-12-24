@@ -61,6 +61,7 @@ type Emulator struct {
 	GitHub        *GitHubServer        // Local GitHub stand-in (capabilities.github)
 	StandIns      *StandInSet          // Generic HTTP Bearer stand-ins (standIns[])
 	S3            *S3Supervisor        // Supervised versitygw v1.11.0 (capabilities.s3/kagent)
+	Gitea         *GiteaServer         // Supervised Gitea (capabilities.gitea)
 	OCIRegistry   *OCIRegistry         // Local OCI Distribution registry (capabilities.ociRegistry/kagent)
 	Kagent        *KagentSupervisor    // Supervised kagent + substrate stack (capabilities.kagent)
 	PodRunner     *PodRunner
@@ -153,6 +154,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	} else if cfg.Capabilities.S3 {
 		if _, ok := ResolveCachedVersityGW(cfg.S3); !ok {
 			return nil, fmt.Errorf("capabilities.s3 requires versitygw v1.11.0 in cache (run `kakt emu fetch s3`)")
+		}
+	}
+	if cfg.Capabilities.Gitea {
+		if _, err := ResolveCachedGitea(cfg.Gitea); err != nil {
+			return nil, err
 		}
 	}
 	if stateDir == "" {
@@ -381,6 +387,13 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		usedPorts[s3Port] = true
 		emu.servers = append(emu.servers, s3Srv)
 	}
+	if cfg.Capabilities.Gitea {
+		emu.Gitea, err = StartGitea(ctx, cfg, pki, stateDir, savedPorts.Gitea, usedPorts)
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+	}
 	if cfg.Capabilities.OCIRegistry || cfg.Capabilities.Kagent {
 		ociReg, rErr := NewOCIRegistry(stateDir)
 		if rErr != nil {
@@ -602,6 +615,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if emu.GitHub != nil {
 		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(emu.GitHub.APIURL), hostPortFromURL(emu.GitHub.WebURL))
 	}
+	if emu.Gitea != nil {
+		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(emu.Gitea.URL))
+	}
 	if emu.OCIRegistry != nil {
 		emu.platformAddrs = append(emu.platformAddrs, emu.OCIRegistry.Host())
 	}
@@ -749,6 +765,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		ep.GitHubSourceHost = emu.GitHub.sourceHost
 		ep.GitHubTokenFiles = emu.GitHub.TokenFiles()
 	}
+	if emu.Gitea != nil {
+		ep.Gitea = emu.Gitea.URL
+		ep.GiteaAdminFile = emu.Gitea.AdminFile
+		ep.GiteaTokenFiles = emu.Gitea.TokenFiles(cfg.Gitea)
+	}
 	if emu.StandIns != nil {
 		ep.StandIns = emu.StandIns.URLs()
 	}
@@ -756,6 +777,12 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
 		_ = emu.Stop()
 		return nil, fmt.Errorf("seeding baseline resources: %w", err)
+	}
+	if emu.Gitea != nil {
+		if err := emu.Gitea.Reconcile(ctx, cfg, clientset); err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
 	}
 	var gitProxy *gitproxy.Proxy
 	if emu.GitHub != nil {
@@ -1008,6 +1035,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		GitHubAPI:     urlPort(ep.GitHubAPI),
 		GitHubWeb:     urlPort(ep.GitHubWeb),
 		GitHubProxy:       urlPort(ep.GitHubProxy),
+		Gitea:             urlPort(ep.Gitea),
 		OCIRegistry:       urlPort("http://" + ep.OCIRegistry),
 		AnalyticsRegistry: urlPort(ep.AnalyticsSigning),
 		Kagent:            urlPort(ep.KagentAPI),
@@ -1046,6 +1074,7 @@ func (e *Emulator) Stop() error {
 	if e.Kagent != nil {
 		_ = e.Kagent.Stop()
 	}
+	e.Gitea.Stop()
 	if e.S3 != nil {
 		e.S3.Stop()
 	}

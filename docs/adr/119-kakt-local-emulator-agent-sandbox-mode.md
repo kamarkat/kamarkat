@@ -171,3 +171,13 @@ To support long-running product development and agent-loop testing cleanly witho
 4. **Declarative GitHub repos, App ACLs & local commit sync:** `github.repositories[]` seeds bare repos cleanly on startup/`apply` (from `sourceRepo` + `ref` when specified) with installation/repo-scoped App ACLs enforced on installation tokens and repo REST/Git endpoints; `kakt emu github access {list,grant,revoke}` (`/__emu/github/access*`) manages grants and emits signed webhooks; `kakt emu github status` and `sync` surface local vs emulated commit/dirty drift and advance stand-in branches to a chosen commit.
 5. **Read-only SQL inspection:** `kakt emu db list|tables|query|shell` connects over `pgx` inside `pgx.TxOptions{AccessMode: pgx.ReadOnly}` transactions against `Endpoints.Databases` so developers can inspect records safely without external `psql`.
 6. **Registry isolation, disambiguated teardown & stable ports:** Only `kakt emu serve` enables descriptor persistence (`SetPersistDescriptor(true)`), keeping in-process Go tests out of developer instance registries; `kakt emu down` fails fast naming existing instances when `default` is absent and no `--name` or `--all` is passed; `<stateDir>/state/ports.json` persists listener and app ports for reuse on resume and `kakt emu urls` exposes current URLs.
+
+---
+
+## Addendum (2026-12-25): Local Gitea (`capabilities.gitea`)
+
+`capabilities.gitea` runs a pinned upstream Gitea beside the GitHub stand-in, for consumers whose Git provider is Gitea. The two are independent, and Gitea is off by default.
+- **Runtime:** the released Gitea binary, verified by SHA-256 and cached by `kakt emu fetch gitea`. It uses SQLite and serves HTTPS on loopback with the instance's certificate. Its home directory is private to the instance, because Gitea writes to `~/.ssh`.
+- **Declared state:** `gitea:` declares users, organisations, repositories and access tokens. What is missing is created on `up` and `apply`; nothing is ever deleted. Tokens and the administrator's password are in `0600` files, and tokens stay valid across restarts.
+- **State:** `<stateDir>/gitea/data/` survives `down` and `up`, and is part of disk snapshots and backups (ADR-125 §3).
+- **Limits:** it has no Actions runner, and it is refused on `substrate: k3s`.

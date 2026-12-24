@@ -307,6 +307,12 @@ func (e *Emulator) SaveSnapshot(ctx context.Context, rawName string) (SnapshotMe
 		}
 		components = append(components, "github")
 	}
+	if e.Gitea != nil {
+		if err := e.Gitea.Snapshot(filepath.Join(tmpDir, "gitea")); err != nil {
+			return SnapshotMeta{}, err
+		}
+		components = append(components, "gitea")
+	}
 	if e.Analytics != nil {
 		if err := e.Analytics.Snapshot(filepath.Join(tmpDir, "analytics")); err != nil {
 			return SnapshotMeta{}, err
@@ -487,6 +493,14 @@ func (e *Emulator) RestoreSnapshot(ctx context.Context, rawName string) (bool, e
 		if e.GitHub != nil {
 			if err := e.GitHub.Restore(filepath.Join(snapDir, "github")); err != nil {
 				return false, fmt.Errorf("restoring github snapshot: %w", err)
+			}
+		}
+		if e.Gitea != nil {
+			if err := e.Gitea.Restore(ctx, filepath.Join(snapDir, "gitea")); err != nil {
+				return false, fmt.Errorf("restoring gitea snapshot: %w", err)
+			}
+			if err := e.Gitea.Reconcile(ctx, e.Config, e.Clientset); err != nil {
+				return false, err
 			}
 		}
 		if e.Gateway != nil {
