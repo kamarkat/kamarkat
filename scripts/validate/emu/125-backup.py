@@ -66,6 +66,9 @@ mode: source
 capabilities: {{observability: true, platformMcp: false, s3: true, openfga: true, ociRegistry: true, github: true}}
 s3: {{buckets: [files]}}
 databases: [{{key: main}}, {{key: second}}]
+github:
+  repositories: [{{owner: acme, repo: shop, installationId: 1, defaultBranch: main}}]
+  tokens: [{{name: writer, installationId: 1, permissions: {{contents: write, pull_requests: write}}}}]
 imageMap:
   # Only a pod launched outside the app's own start runs this.
   "{IMG}": {{command: ["sh", "-c", "touch {WORK}/relaunched; exit 1"]}}
@@ -158,6 +161,34 @@ must(run(*kc, "create", "configmap", "kept", "--from-literal=v=42"), "create con
 # Bulk rows that compress poorly, so what a second backup adds can be measured.
 sql(PGADMIN, "CREATE TABLE bulk AS SELECT i, (SELECT string_agg(md5(random()::text || i || j), '') FROM generate_series(1, 200) j) AS t FROM generate_series(1, 10000) i")
 
+# A pushed branch and tag, and a pull request, which the Git server holds in memory.
+def git(*args, cwd=None):
+    return must(run("git", *(["-C", cwd] if cwd else []), "-c", "user.name=v", "-c", "user.email=v@example.invalid", *args), f"git {args[0]}").strip()
+
+
+def git_url(env):
+    return f"http://x-access-token:{Path(env['KAKT_GITHUB_TOKEN_WRITER_FILE']).read_text().strip()}@{env['KAKT_GITHUB_WEB_URL'].removeprefix('http://')}/acme/shop.git"
+
+
+def pulls(env, body=None):
+    req = urllib.request.Request(f"{env['KAKT_GITHUB_API_URL']}/repos/acme/shop/pulls", data=json.dumps(body).encode() if body else None,
+                                 headers={"Authorization": "Bearer " + Path(env["KAKT_GITHUB_TOKEN_WRITER_FILE"]).read_text().strip(), "Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))
+
+
+def push(name, message):
+    (WORK / "shop" / name).write_bytes(os.urandom(100_000))
+    git("add", ".", cwd=WORK / "shop")
+    git("commit", "-qm", message, cwd=WORK / "shop")
+    git("push", "-q", git_url(env), "HEAD:refs/heads/feature", cwd=WORK / "shop")
+
+
+git("clone", "-q", git_url(env), WORK / "shop")
+push("before.bin", "before the backup")
+git("tag", "v1", cwd=WORK / "shop")
+git("push", "-q", git_url(env), "v1", cwd=WORK / "shop")
+pulls(env, {"title": "before the backup", "head": "feature", "base": "main"})
+
 # A metric sample sent the moment before the export: it is still in the store's memory.
 def app_env(name):
     return dict(l.split("=", 1) for l in (WORK / f"{name}.beat.env").read_text().splitlines() if "=" in l)
@@ -216,6 +247,8 @@ r = kakt("backup", "snapshots", "--repo", REMOTE_REPO, "--password-file", PW, "-
 check(r.returncode != 0 and "BackupRepositoryNotFound" in r.stderr and not list(REMOTE.iterdir()), "a remote without a backup is named as such and left untouched", f"empty remote: {r.stderr[:300]}")
 r = export("--remote-repo", REMOTE_REPO, "--rclone-config", RCLONE)
 cloud = json.loads(must(r, "export with remote copy"))
+refs = git("ls-remote", git_url(env))
+push("after.bin", "after the backup")
 ids = [s["id"] for s in json.loads(must(kakt("backup", "snapshots", "--repo", REMOTE_REPO, "--password-file", PW, "--rclone-config", RCLONE), "remote snapshots"))]
 check(cloud["remoteSnapshotId"] in ids, "the remote copy is reported with the id it has in the remote", f"{cloud['remoteSnapshotId']} not in {ids}")
 must(kakt("backup", "check", "--repo", REMOTE_REPO, "--password-file", PW, "--rclone-config", RCLONE, "--read-data"), "remote check")
@@ -256,6 +289,12 @@ check(sql(su2, "SELECT v FROM in_postgres") == "42" and sql(su2, "SELECT nextval
 check(sql(su2, "SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname='reporter'") == "t", "role passwords survived", "the role password was lost")
 with urllib.request.urlopen(f"http://{env2['KAKT_OCI_REGISTRY']}/v2/packs/demo/blobs/{digest}") as resp:
     check(resp.read() == b"release artefact", "the published OCI artefact survived", "the OCI artefact differs")
+check(git("ls-remote", git_url(env2)) == refs and "refs/tags/v1" in refs, "every Git branch and tag is as it was at the backup", f"refs differ: {git('ls-remote', git_url(env2))[:400]}")
+git("clone", "-q", "-b", "feature", git_url(env2), WORK / "shop2")
+git("fsck", "--full", cwd=WORK / "shop2")
+check((WORK / "shop2/before.bin").read_bytes() == (WORK / "shop/before.bin").read_bytes() and not (WORK / "shop2/after.bin").exists(),
+      "a commit pushed before the backup survived, one pushed after did not", "the restored branch has the wrong content")
+check([p["title"] for p in pulls(env2)] == ["before the backup"], "a pull request opened just before the backup survived", f"pull requests: {pulls(env2)}")
 kc2 = ["kubectl", "--kubeconfig", env2["KAKT_KUBECONFIG"], "-n", "tenant-backup"]
 check(run(*kc2, "get", "configmap", "kept", "-o", "jsonpath={.data.v}").stdout == "42", "Kubernetes objects survived", "the ConfigMap was lost")
 check(metric("restored") == "42", "metrics history survived, including a sample sent just before the backup", f"metric: {metric('restored')}")

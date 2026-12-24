@@ -874,6 +874,17 @@ func (g *GitHubServer) loadStateLocked() error {
 	return nil
 }
 
+// SaveState writes the metadata held in memory (pull requests, runs, checks, releases)
+// to disk. Git objects and refs are always there already.
+func (g *GitHubServer) SaveState() error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.saveStateLocked()
+}
+
 // Snapshot saves GitHub metadata, bare git repositories, and OCI layout directories to destDir.
 func (g *GitHubServer) Snapshot(destDir string) error {
 	if g == nil {

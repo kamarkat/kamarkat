@@ -132,8 +132,8 @@ func (e *Emulator) restoreModelSets(ctx context.Context, modelSets []map[string]
 	return nil
 }
 
-// persistRuntimeState flushes gateway, OpenFGA, and AnalyticsModelSet state to
-// <stateDir>/state/ so stopping and restarting kakt emu resumes with zero state loss.
+// persistRuntimeState flushes the state components hold in memory (gateway, OpenFGA,
+// GitHub, AnalyticsModelSets) to <stateDir> so stopping and restarting kakt emu resumes with zero state loss.
 func (e *Emulator) persistRuntimeState(ctx context.Context) error {
 	if e == nil || e.stateDir == "" {
 		return nil
@@ -167,6 +167,7 @@ func (e *Emulator) persistRuntimeState(ctx context.Context) error {
 		}
 		fail("lakehouse openfga", err)
 	}
+	fail("github", e.GitHub.SaveState())
 	modelSetsPath := filepath.Join(stateRoot, "modelsets.json")
 	modelSets, err := e.listModelSets(ctx)
 	switch {
