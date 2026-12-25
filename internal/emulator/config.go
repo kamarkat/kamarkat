@@ -337,6 +337,10 @@ type GitHubBranchProtectionRule struct {
 	AllowDeletion   bool     `yaml:"allowDeletion,omitempty" json:"allowDeletion,omitempty"`
 	PushPermissions string   `yaml:"pushPermissions,omitempty" json:"pushPermissions,omitempty"` // ""|"write"
 	AllowedApps     []string `yaml:"allowedApps,omitempty" json:"allowedApps,omitempty"`
+	// RequiredChecks and StrictChecks are GitHub's required status checks: the check names, and
+	// whether a pull request must be up to date with its base before it merges.
+	RequiredChecks []string `yaml:"requiredChecks,omitempty" json:"requiredChecks,omitempty"`
+	StrictChecks   bool     `yaml:"strictChecks,omitempty" json:"strictChecks,omitempty"`
 }
 
 // GitHubRepoConfig pre-declares a repository hosted by the local GitHub stand-in,

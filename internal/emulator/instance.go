@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -49,6 +50,7 @@ type Endpoints struct {
 	GiteaAdminFile    string            `json:"giteaAdminFile,omitempty"`
 	GiteaTokenFiles   map[string]string `json:"giteaTokenFiles,omitempty"`
 	OCIRegistry       string            `json:"ociRegistry,omitempty"`
+	NPMRegistry       string            `json:"npmRegistryUrl,omitempty"`
 	S3Region          string `json:"s3Region,omitempty"`
 	S3CredentialsFile string `json:"s3CredentialsFile,omitempty"`
 	KagentAPI         string `json:"kagentApiUrl,omitempty"`
@@ -258,18 +260,128 @@ func StopProcess(desc InstanceDescriptor) error {
 	deadline := time.Now().Add(waitTimeout)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(desc.PID, 0); err != nil {
+			if desc.PGID > 0 && desc.PGID != syscall.Getpgrp() {
+				_ = syscall.Kill(-desc.PGID, syscall.SIGKILL)
+			}
 			_ = RemoveDescriptor(desc.Name)
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	target := desc.PID
-	if desc.PGID > 0 {
+	if desc.PGID > 0 && desc.PGID != syscall.Getpgrp() {
 		target = -desc.PGID
 	}
 	_ = syscall.Kill(target, syscall.SIGKILL)
 	_ = RemoveDescriptor(desc.Name)
 	return nil
+}
+
+// DiscoverServeProcesses inspects running OS processes for `kakt emu serve` daemons
+// that may not have a saved descriptor (e.g. mid-startup or left behind by a failed up).
+func DiscoverServeProcesses() []InstanceDescriptor {
+	out, err := exec.Command("ps", "-eo", "pid=,pgid=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	var res []InstanceDescriptor
+	selfPID := os.Getpid()
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		pid, pErr := strconv.Atoi(fields[0])
+		pgid, gErr := strconv.Atoi(fields[1])
+		if pErr != nil || gErr != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		args := fields[2:]
+		hasEmu, hasServe := false, false
+		var name, stateDir, mode, cfgFile string
+		for i := 0; i < len(args); i++ {
+			if i+1 < len(args) && args[i] == "emu" && args[i+1] == "serve" {
+				hasEmu, hasServe = true, true
+			}
+			switch args[i] {
+			case "--name":
+				if i+1 < len(args) {
+					name = args[i+1]
+					i++
+				}
+			case "--state-dir":
+				if i+1 < len(args) {
+					stateDir = args[i+1]
+					i++
+				}
+			case "--mode":
+				if i+1 < len(args) {
+					mode = args[i+1]
+					i++
+				}
+			case "--config":
+				if i+1 < len(args) {
+					cfgFile = args[i+1]
+					i++
+				}
+			}
+		}
+		if !hasEmu || !hasServe || name == "" {
+			continue
+		}
+		res = append(res, InstanceDescriptor{
+			Name:       name,
+			PID:        pid,
+			PGID:       pgid,
+			StateDir:   stateDir,
+			Mode:       mode,
+			ConfigFile: cfgFile,
+		})
+	}
+	return res
+}
+
+// ListDescriptorsIncludingOrphans returns all saved descriptors plus any running
+// `kakt emu serve` processes that do not currently have a descriptor file.
+func ListDescriptorsIncludingOrphans() ([]InstanceDescriptor, error) {
+	list, err := ListDescriptors()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(list))
+	for _, d := range list {
+		seen[d.Name] = true
+	}
+	for _, orphan := range DiscoverServeProcesses() {
+		if !seen[orphan.Name] {
+			list = append(list, orphan)
+			seen[orphan.Name] = true
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list, nil
+}
+
+// LoadDescriptorOrOrphan loads the saved descriptor for name, or falls back to
+// a running `kakt emu serve --name <name>` process if no descriptor exists.
+func LoadDescriptorOrOrphan(name string) (InstanceDescriptor, error) {
+	desc, err := LoadDescriptor(name)
+	if err == nil {
+		return desc, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return InstanceDescriptor{}, err
+	}
+	for _, orphan := range DiscoverServeProcesses() {
+		if orphan.Name == name {
+			return orphan, nil
+		}
+	}
+	return InstanceDescriptor{}, err
 }
 
 // EnvMap produces platform-named bindings (KAKT_*) plus universal runtime bindings
@@ -360,6 +472,11 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	}
 	if desc.Endpoints.OCIRegistry != "" {
 		env["KAKT_OCI_REGISTRY"] = desc.Endpoints.OCIRegistry
+	}
+	if desc.Endpoints.NPMRegistry != "" {
+		env["KAKT_NPM_REGISTRY"] = desc.Endpoints.NPMRegistry
+		env["npm_config_registry"] = desc.Endpoints.NPMRegistry
+		env["NPM_CONFIG_REGISTRY"] = desc.Endpoints.NPMRegistry
 	}
 	if desc.Endpoints.S3CredentialsFile != "" {
 		env["KAKT_S3_CREDENTIALS_FILE"] = desc.Endpoints.S3CredentialsFile

@@ -38,13 +38,22 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() (bool, s
 }
 
 func TestEnvtestAndGitHubRepoTokensRetainedAcrossRestart(t *testing.T) {
+	// It checks that the kagent endpoints keep their ports too, so it needs the kagent stack.
+	if _, err := ResolveCachedKagentPaths(KagentConfig{}, S3Config{}); err != nil {
+		t.Skipf("kagent artifacts not cached (%v); run `kakt emu fetch kagent`", err)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	stateDir := filepath.Join(t.TempDir(), "emu-state")
 	cfg := DefaultConfig()
 	cfg.Name = "retain-test"
+	cfg.Capabilities.Kagent = true
+	cfg.Capabilities.S3 = true
+	cfg.Capabilities.OCIRegistry = true
 	cfg.Capabilities.GitHub = true
+	cfg.Kagent.WorkerPoolName = "default"
 	cfg.GitHub = GitHubConfig{
 		AppID: "app-1",
 		Orgs:  []GitHubOrgConfig{{Login: "acme-org", InstallationID: 1001}},

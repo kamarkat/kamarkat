@@ -80,6 +80,7 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_S3_CREDENTIALS_FILE":           "s3",
 	"KAKT_S3_FORCE_PATH_STYLE":           "s3",
 	"KAKT_OCI_REGISTRY":                  "ociRegistry",
+	"KAKT_NPM_REGISTRY":                  "npmRegistryUrl",
 	"KAKT_KAGENT_API_URL":                "kagent",
 	"KAKT_KAGENT_GATEWAY_URL":            "kagent",
 	"KAKT_KAGENT_ATEAPI_URL":             "kagent",

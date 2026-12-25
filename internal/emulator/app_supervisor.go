@@ -28,10 +28,11 @@ import (
 type AppProcessSupervisor struct {
 	Clientset     kubernetes.Interface
 	WorkRoot      string
-	CACertPath    string
-	AgentVaultURL string
-	WorkspaceSync string
-	NodeIP        string
+	CACertPath     string
+	AgentVaultURL  string
+	WorkspaceSync  string
+	NPMRegistryURL string
+	NodeIP         string
 
 	mu        sync.Mutex
 	procs     map[string]*k3sAppProc
@@ -214,6 +215,13 @@ func (s *AppProcessSupervisor) startSingleApp(ctx context.Context, cfg Config, a
 		"WORKSPACE_SYNC_URL=" + s.WorkspaceSync,
 		"NODE_EXTRA_CA_CERTS=" + s.CACertPath,
 		"SSL_CERT_FILE=" + sslCert,
+	}
+	if s.NPMRegistryURL != "" {
+		env = append(env,
+			"KAKT_NPM_REGISTRY="+s.NPMRegistryURL,
+			"npm_config_registry="+s.NPMRegistryURL,
+			"NPM_CONFIG_REGISTRY="+s.NPMRegistryURL,
+		)
 	}
 	if tokenFile != "" {
 		env = append(env, "KAKT_IDENTITY_TOKEN_FILE="+tokenFile)

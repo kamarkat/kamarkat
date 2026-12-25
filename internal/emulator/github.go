@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -70,14 +71,23 @@ type ghPullRequest struct {
 	RepoFull  string `json:"repo_full_name"`
 }
 
+type ghCheckAnnotation struct {
+	Path            string `json:"path"`
+	StartLine       int    `json:"start_line"`
+	EndLine         int    `json:"end_line"`
+	AnnotationLevel string `json:"annotation_level"`
+	Message         string `json:"message"`
+}
+
 type ghCheckRun struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	HeadSHA    string `json:"head_sha"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	DetailsURL string `json:"details_url,omitempty"`
-	HTMLURL    string `json:"html_url"`
+	ID          int64               `json:"id"`
+	Name        string              `json:"name"`
+	HeadSHA     string              `json:"head_sha"`
+	Status      string              `json:"status"`
+	Conclusion  string              `json:"conclusion,omitempty"`
+	DetailsURL  string              `json:"details_url,omitempty"`
+	HTMLURL     string              `json:"html_url"`
+	Annotations []ghCheckAnnotation `json:"-"`
 }
 
 type ghWorkflowRun struct {
@@ -103,6 +113,7 @@ type ghWorkflowJobRecord struct {
 	Name       string                 `json:"name"`
 	Status     string                 `json:"status"`
 	Conclusion string                 `json:"conclusion,omitempty"`
+	HTMLURL    string                 `json:"html_url,omitempty"`
 	Steps      []ghWorkflowStepRecord `json:"steps,omitempty"`
 	Log        string                 `json:"-"`
 }
@@ -210,9 +221,10 @@ type GitHubServer struct {
 	tokenFiles       map[string]string
 	repoTokenPoll    time.Duration
 
-	APIURL     string
-	WebURL     string
-	gatewayURL string
+	APIURL         string
+	WebURL         string
+	npmRegistryURL string
+	gatewayURL     string
 	events     *EventLog
 
 	nextSeq       int64
@@ -956,7 +968,8 @@ func (g *GitHubServer) nextID() int64 {
 	return g.nextIDLocked()
 }
 
-// WebHandler serves GITHUB_WEB_URL OAuth / App installation flows and Smart Git HTTP.
+// WebHandler serves GITHUB_WEB_URL OAuth / App installation flows, Smart Git HTTP,
+// and browsable HTML pages for repositories, pull requests, commits, runs, and releases.
 func (g *GitHubServer) WebHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /login/oauth/authorize", g.handleOAuthAuthorize)
@@ -965,7 +978,30 @@ func (g *GitHubServer) WebHandler() http.Handler {
 	mux.HandleFunc("GET /{owner}/{repo}/info/refs", g.handleSmartGitHTTP)
 	mux.HandleFunc("POST /{owner}/{repo}/git-upload-pack", g.handleSmartGitHTTP)
 	mux.HandleFunc("POST /{owner}/{repo}/git-receive-pack", g.handleSmartGitHTTP)
+	mux.HandleFunc("GET /{owner}/{repo}", g.handleWebRepo)
+	mux.HandleFunc("GET /{owner}/{repo}/pull/{number}", g.handleWebPull)
+	mux.HandleFunc("GET /{owner}/{repo}/commit/{sha}", g.handleWebCommit)
+	mux.HandleFunc("GET /{owner}/{repo}/actions/runs/{runId}", g.handleWebWorkflowRun)
+	mux.HandleFunc("GET /{owner}/{repo}/actions/runs/{runId}/jobs/{jobId}", g.handleWebWorkflowRun)
+	mux.HandleFunc("GET /{owner}/{repo}/releases", g.handleWebReleases)
+	mux.HandleFunc("GET /{owner}/{repo}/releases/tag/{tag}", g.handleWebReleaseTag)
+	mux.HandleFunc("GET /{owner}/{repo}/releases/assets/{assetId}", g.handleWebDownloadReleaseAsset)
+	mux.HandleFunc("GET /{owner}/{repo}/runs/{checkRunId}", g.handleWebCheckRun)
 	return mux
+}
+
+func (g *GitHubServer) webBaseURL() string {
+	if strings.TrimSpace(g.WebURL) != "" {
+		return strings.TrimRight(g.WebURL, "/")
+	}
+	return "https://" + g.sourceHost
+}
+
+func (g *GitHubServer) webURL(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return g.webBaseURL() + p
 }
 
 func (g *GitHubServer) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -1133,6 +1169,7 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/git/refs/heads/{branch...}", g.handleUpdateBranchRef)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/git/refs", g.handleCreateRef)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/git/commits/{sha}", g.handleGetGitCommit)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/compare/{basehead...}", g.handleCompareCommits)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/git/commits", g.handleCreateGitCommit)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/git/trees/{sha}", g.handleGetGitTree)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/git/trees", g.handleCreateGitTree)
@@ -1142,14 +1179,18 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", g.handleGetPull)
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/pulls/{number}", g.handlePatchPull)
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/pulls/{number}/merge", g.handleMergePull)
+	mux.HandleFunc("POST /repos/{owner}/{repo}/merges", g.handleMergeBranch)
 	mux.HandleFunc("POST /graphql", g.handleGraphQL)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/check-runs", g.handleCreateCheckRun)
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/check-runs/{checkRunId}", g.handleUpdateCheckRun)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/check-runs/{checkRunId}/annotations", g.handleListCheckRunAnnotations)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs", g.handleListWorkflowRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}", g.handleGetWorkflowRun)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", g.handleListCommitCheckRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}/commits", g.handleListPullCommits)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/jobs", g.handleListWorkflowRunJobs)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/jobs/{jobId}/logs", g.handleGetWorkflowJobLogs)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/logs", g.handleDownloadWorkflowRunLogs)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/artifacts", g.handleListRunArtifacts)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/artifacts/{artifactId}/zip", g.handleDownloadArtifactZip)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/releases", g.handleListReleases)
@@ -1532,20 +1573,20 @@ func (g *GitHubServer) handleListInstallationRepos(w http.ResponseWriter, r *htt
 		if !g.isRepoAllowedForAppLocked(rec.AppID, repo) {
 			continue
 		}
-		list = append(list, repoJSON(repo))
+		list = append(list, g.repoJSON(repo))
 	}
 	g.mu.RUnlock()
 	sort.Slice(list, func(i, j int) bool { return list[i]["id"].(int64) < list[j]["id"].(int64) })
 	writeJSONResp(w, http.StatusOK, map[string]any{"total_count": len(list), "repositories": list})
 }
 
-func repoJSON(repo *ghRepository) map[string]any {
+func (g *GitHubServer) repoJSON(repo *ghRepository) map[string]any {
 	return map[string]any{
 		"id":             repo.ID,
 		"node_id":        repo.NodeID,
 		"name":           repo.Name,
 		"full_name":      repo.FullName,
-		"html_url":       repo.HTMLURL,
+		"html_url":       g.webURL("/" + repo.FullName),
 		"default_branch": repo.DefaultBranch,
 		"private":        repo.Private,
 	}
@@ -1621,7 +1662,7 @@ func (g *GitHubServer) handleCreateOrgRepo(w http.ResponseWriter, r *http.Reques
 		NodeID:         fmt.Sprintf("R_kakt%d", id),
 		Name:           name,
 		FullName:       fullName,
-		HTMLURL:        fmt.Sprintf("https://%s/%s", g.sourceHost, fullName),
+		HTMLURL:        g.webURL("/" + fullName),
 		DefaultBranch:  "main",
 		Private:        body.Private,
 		Description:    body.Description,
@@ -1636,7 +1677,7 @@ func (g *GitHubServer) handleCreateOrgRepo(w http.ResponseWriter, r *http.Reques
 	_ = g.saveStateLocked()
 	g.mu.Unlock()
 
-	writeJSONResp(w, http.StatusCreated, repoJSON(repo))
+	writeJSONResp(w, http.StatusCreated, g.repoJSON(repo))
 }
 
 func (g *GitHubServer) handleGetRepo(w http.ResponseWriter, r *http.Request) {
@@ -1649,7 +1690,7 @@ func (g *GitHubServer) handleGetRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, repoJSON(repo))
+	writeJSONResp(w, http.StatusOK, g.repoJSON(repo))
 }
 
 func (g *GitHubServer) handleImmutableReleases(w http.ResponseWriter, r *http.Request) {
@@ -1690,7 +1731,11 @@ func (g *GitHubServer) handleBranchProtection(w http.ResponseWriter, r *http.Req
 		Restrictions     *struct {
 			Apps []string `json:"apps"`
 		} `json:"restrictions"`
-		AllowedApps []string `json:"allowed_apps"`
+		AllowedApps          []string `json:"allowed_apps"`
+		RequiredStatusChecks *struct {
+			Strict   bool     `json:"strict"`
+			Contexts []string `json:"contexts"`
+		} `json:"required_status_checks"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	var allowedApps []string
@@ -1705,6 +1750,10 @@ func (g *GitHubServer) handleBranchProtection(w http.ResponseWriter, r *http.Req
 		AllowDeletion:   body.AllowDeletions != nil && *body.AllowDeletions,
 		PushPermissions: "write",
 		AllowedApps:     allowedApps,
+	}
+	if body.RequiredStatusChecks != nil {
+		rule.StrictChecks = body.RequiredStatusChecks.Strict
+		rule.RequiredChecks = append([]string{}, body.RequiredStatusChecks.Contexts...)
 	}
 	if body.LockBranch != nil && *body.LockBranch {
 		rule.PushPermissions = "__locked__"
@@ -1735,7 +1784,14 @@ func (g *GitHubServer) handleBranchProtection(w http.ResponseWriter, r *http.Req
 	if len(rule.AllowedApps) > 0 {
 		resp["restrictions"] = map[string]any{"apps": rule.AllowedApps}
 	}
+	addRequiredStatusChecks(resp, rule)
 	writeJSONResp(w, http.StatusOK, resp)
+}
+
+func addRequiredStatusChecks(resp map[string]any, rule GitHubBranchProtectionRule) {
+	if rule.StrictChecks || len(rule.RequiredChecks) > 0 {
+		resp["required_status_checks"] = map[string]any{"strict": rule.StrictChecks, "contexts": rule.RequiredChecks}
+	}
 }
 
 func (g *GitHubServer) handleGetBranchProtection(w http.ResponseWriter, r *http.Request) {
@@ -1772,6 +1828,7 @@ func (g *GitHubServer) handleGetBranchProtection(w http.ResponseWriter, r *http.
 	if len(found.AllowedApps) > 0 {
 		resp["restrictions"] = map[string]any{"apps": found.AllowedApps}
 	}
+	addRequiredStatusChecks(resp, *found)
 	writeJSONResp(w, http.StatusOK, resp)
 }
 
@@ -2020,16 +2077,25 @@ func (g *GitHubServer) handleUpdateBranchRef(w http.ResponseWriter, r *http.Requ
 		g.mu.Lock()
 		pr.HeadSHA = body.SHA
 		g.mu.Unlock()
-		baseSHA, _ := g.gitStdout(repo.BareDir, "rev-parse", "refs/heads/"+pr.BaseRef)
+		baseSHAOut, _ := g.gitStdout(repo.BareDir, "rev-parse", "refs/heads/"+pr.BaseRef)
+		baseSHA := strings.TrimSpace(baseSHAOut)
+		mergeSHA, mergeable, mErr := g.computePullRequestMergeCommit(repo.BareDir, pr.Number, baseSHA, pr.HeadSHA)
+		g.mu.Lock()
+		mCopy := mergeable
+		pr.Mergeable = &mCopy
+		g.mu.Unlock()
 		g.emitPullRequestWebhook("synchronize", repo, pr)
-		g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
-			EventName: "pull_request",
-			HeadSHA:   pr.HeadSHA,
-			BaseSHA:   strings.TrimSpace(baseSHA),
-			PRNumber:  pr.Number,
-			PRBranch:  pr.HeadRef,
-			RefName:   pr.BaseRef,
-		})
+		if mErr == nil && mergeable && mergeSHA != "" {
+			g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
+				EventName: "pull_request",
+				HeadSHA:   pr.HeadSHA,
+				MergeSHA:  mergeSHA,
+				BaseSHA:   baseSHA,
+				PRNumber:  pr.Number,
+				PRBranch:  pr.HeadRef,
+				RefName:   pr.BaseRef,
+			})
+		}
 	}
 	if branch == repo.DefaultBranch {
 		g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
@@ -2063,8 +2129,60 @@ func (g *GitHubServer) handleGetGitCommit(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSONResp(w, http.StatusOK, map[string]any{
-		"sha":  sha,
-		"tree": map[string]string{"sha": strings.TrimSpace(treeOut)},
+		"sha":      sha,
+		"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, sha)),
+		"tree":     map[string]string{"sha": strings.TrimSpace(treeOut)},
+	})
+}
+
+// handleCompareCommits is GitHub's "Compare two commits" (`<base>...<head>`): where the two parted, and
+// how many commits each holds that the other lacks.
+func (g *GitHubServer) handleCompareCommits(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	notFound := func() { writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"}) }
+	base, head, ok := strings.Cut(r.PathValue("basehead"), "...")
+	if !ok || base == "" || head == "" || strings.HasPrefix(base, "-") || strings.HasPrefix(head, "-") {
+		notFound()
+		return
+	}
+	mergeBase, err := g.gitStdout(repo.BareDir, "merge-base", base, head)
+	if err != nil {
+		notFound()
+		return
+	}
+	counts, err := g.gitStdout(repo.BareDir, "rev-list", "--left-right", "--count", base+"..."+head)
+	if err != nil {
+		notFound()
+		return
+	}
+	var behind, ahead int
+	if _, err := fmt.Sscan(counts, &behind, &ahead); err != nil {
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	status := "identical"
+	switch {
+	case ahead > 0 && behind > 0:
+		status = "diverged"
+	case ahead > 0:
+		status = "ahead"
+	case behind > 0:
+		status = "behind"
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"status":            status,
+		"ahead_by":          ahead,
+		"behind_by":         behind,
+		"total_commits":     ahead,
+		"merge_base_commit": map[string]any{"sha": strings.TrimSpace(mergeBase)},
 	})
 }
 
@@ -2274,7 +2392,7 @@ func (g *GitHubServer) handleListPulls(w http.ResponseWriter, r *http.Request) {
 		if headFilter != "" && pr.HeadRef != headFilter {
 			continue
 		}
-		out = append(out, pullRequestJSON(pr))
+		out = append(out, g.pullRequestJSON(pr))
 	}
 	g.mu.RUnlock()
 	if out == nil {
@@ -2283,7 +2401,7 @@ func (g *GitHubServer) handleListPulls(w http.ResponseWriter, r *http.Request) {
 	writeJSONResp(w, http.StatusOK, out)
 }
 
-func pullRequestJSON(pr *ghPullRequest) map[string]any {
+func (g *GitHubServer) pullRequestJSON(pr *ghPullRequest) map[string]any {
 	return map[string]any{
 		"number":    pr.Number,
 		"node_id":   pr.NodeID,
@@ -2293,7 +2411,7 @@ func pullRequestJSON(pr *ghPullRequest) map[string]any {
 		"draft":     pr.Draft,
 		"merged":    pr.Merged,
 		"mergeable": pr.Mergeable,
-		"html_url":  pr.HTMLURL,
+		"html_url":  g.webURL(fmt.Sprintf("/%s/pull/%d", pr.RepoFull, pr.Number)),
 		"head":      map[string]any{"sha": pr.HeadSHA, "ref": pr.HeadRef},
 		"base":      map[string]any{"ref": pr.BaseRef},
 	}
@@ -2353,24 +2471,34 @@ func (g *GitHubServer) handleCreatePull(w http.ResponseWriter, r *http.Request) 
 		HeadRef:   body.Head,
 		HeadSHA:   strings.TrimSpace(headSHA),
 		BaseRef:   body.Base,
-		HTMLURL:   fmt.Sprintf("https://%s/%s/pull/%d", g.sourceHost, repo.FullName, num),
+		HTMLURL:   g.webURL(fmt.Sprintf("/%s/pull/%d", repo.FullName, num)),
 		RepoFull:  repo.FullName,
 	}
 	g.pulls[repoKey][num] = pr
 	g.prByNodeID[nodeID] = pr
 	g.mu.Unlock()
 
-	g.emitPullRequestWebhook("opened", repo, pr)
-	g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
-		EventName: "pull_request",
-		HeadSHA:   pr.HeadSHA,
-		BaseSHA:   strings.TrimSpace(baseSHA),
-		PRNumber:  pr.Number,
-		PRBranch:  pr.HeadRef,
-		RefName:   pr.BaseRef,
-	})
+	baseSHATrimmed := strings.TrimSpace(baseSHA)
+	mergeSHA, mergeable, mErr := g.computePullRequestMergeCommit(repo.BareDir, pr.Number, baseSHATrimmed, pr.HeadSHA)
+	g.mu.Lock()
+	mCopy := mergeable
+	pr.Mergeable = &mCopy
+	g.mu.Unlock()
 
-	writeJSONResp(w, http.StatusCreated, pullRequestJSON(pr))
+	g.emitPullRequestWebhook("opened", repo, pr)
+	if mErr == nil && mergeable && mergeSHA != "" {
+		g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
+			EventName: "pull_request",
+			HeadSHA:   pr.HeadSHA,
+			MergeSHA:  mergeSHA,
+			BaseSHA:   baseSHATrimmed,
+			PRNumber:  pr.Number,
+			PRBranch:  pr.HeadRef,
+			RefName:   pr.BaseRef,
+		})
+	}
+
+	writeJSONResp(w, http.StatusCreated, g.pullRequestJSON(pr))
 }
 
 func (g *GitHubServer) handleGetPull(w http.ResponseWriter, r *http.Request) {
@@ -2391,7 +2519,7 @@ func (g *GitHubServer) handleGetPull(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, pullRequestJSON(pr))
+	writeJSONResp(w, http.StatusOK, g.pullRequestJSON(pr))
 }
 
 func (g *GitHubServer) handlePatchPull(w http.ResponseWriter, r *http.Request) {
@@ -2435,7 +2563,7 @@ func (g *GitHubServer) handlePatchPull(w http.ResponseWriter, r *http.Request) {
 	if closedNow {
 		g.emitPullRequestWebhook("closed", repo, pr)
 	}
-	writeJSONResp(w, http.StatusOK, pullRequestJSON(pr))
+	writeJSONResp(w, http.StatusOK, g.pullRequestJSON(pr))
 }
 
 func (g *GitHubServer) handleMergePull(w http.ResponseWriter, r *http.Request) {
@@ -2521,6 +2649,100 @@ func (g *GitHubServer) handleMergePull(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleMergeBranch is GitHub's "Merge a branch" (POST /repos/{owner}/{repo}/merges): a three-way merge of head into
+// base as a merge commit on base. 201 with the commit when merged, 204 when base already contains head, 409 on a
+// conflict (base unchanged), 404 when either branch does not exist.
+func (g *GitHubServer) handleMergeBranch(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	var body struct {
+		Base          string `json:"base"`
+		Head          string `json:"head"`
+		CommitMessage string `json:"commit_message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Base == "" || body.Head == "" {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "base and head are required"})
+		return
+	}
+
+	g.mu.Lock()
+	baseOut, err := g.gitStdout(repo.BareDir, "rev-parse", "--verify", "refs/heads/"+body.Base)
+	if err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Base does not exist"})
+		return
+	}
+	headOut, err := g.gitStdout(repo.BareDir, "rev-parse", "--verify", body.Head+"^{commit}")
+	if err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Head does not exist"})
+		return
+	}
+	baseSHA, headSHA := strings.TrimSpace(baseOut), strings.TrimSpace(headOut)
+
+	// Nothing to merge: base already contains head.
+	contained, err := g.gitExit(repo.BareDir, "merge-base", "--is-ancestor", headSHA, baseSHA)
+	if err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	if contained == 0 {
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	treeOut, code, err := g.gitOutExit(repo.BareDir, "merge-tree", "--write-tree", "--no-messages", baseSHA, headSHA)
+	if err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	if code == 1 {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusConflict, map[string]string{"message": "Merge conflict"})
+		return
+	}
+	tree := strings.TrimSpace(strings.SplitN(treeOut, "\n", 2)[0])
+	msg := body.CommitMessage
+	if msg == "" {
+		msg = fmt.Sprintf("Merge %s into %s", body.Head, body.Base)
+	}
+	mergeOut, err := g.gitStdout(repo.BareDir, "commit-tree", tree, "-p", baseSHA, "-p", headSHA, "-m", msg)
+	if err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	mergeSHA := strings.TrimSpace(mergeOut)
+	if _, err := g.gitStdout(repo.BareDir, "update-ref", "refs/heads/"+body.Base, mergeSHA, baseSHA); err != nil {
+		g.mu.Unlock()
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	g.mu.Unlock()
+
+	g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{
+		EventName: "push",
+		HeadSHA:   mergeSHA,
+		BeforeSHA: baseSHA,
+		RefName:   body.Base,
+	})
+	writeJSONResp(w, http.StatusCreated, map[string]any{
+		"sha":     mergeSHA,
+		"commit":  map[string]any{"message": msg},
+		"parents": []map[string]string{{"sha": baseSHA}, {"sha": headSHA}},
+	})
+}
+
 func (g *GitHubServer) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 	if _, authOK := g.authorizeToken(r, nil); !authOK {
 		writeJSONResp(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
@@ -2596,7 +2818,7 @@ func (g *GitHubServer) handleCreateCheckRun(w http.ResponseWriter, r *http.Reque
 		Status:     body.Status,
 		Conclusion: body.Conclusion,
 		DetailsURL: body.DetailsURL,
-		HTMLURL:    fmt.Sprintf("https://%s/%s/runs/%d", g.sourceHost, repo.FullName, id),
+		HTMLURL:    g.webURL(fmt.Sprintf("/%s/runs/%d", repo.FullName, id)),
 	}
 	g.checkRuns[repoKey][id] = cr
 	g.mu.Unlock()
@@ -2640,6 +2862,34 @@ func (g *GitHubServer) handleUpdateCheckRun(w http.ResponseWriter, r *http.Reque
 	writeJSONResp(w, http.StatusOK, cr)
 }
 
+func (g *GitHubServer) handleListCheckRunAnnotations(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("checkRunId"), 10, 64)
+	g.mu.RLock()
+	cr := g.checkRuns[strings.ToLower(repo.FullName)][id]
+	var out []ghCheckAnnotation
+	if cr != nil {
+		out = append([]ghCheckAnnotation(nil), cr.Annotations...)
+	}
+	g.mu.RUnlock()
+	if cr == nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if out == nil {
+		out = []ghCheckAnnotation{}
+	}
+	writeJSONResp(w, http.StatusOK, out)
+}
+
 func (g *GitHubServer) handleGetWorkflowRun(w http.ResponseWriter, r *http.Request) {
 	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
 	if !ok {
@@ -2658,7 +2908,7 @@ func (g *GitHubServer) handleGetWorkflowRun(w http.ResponseWriter, r *http.Reque
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, workflowRunJSON(run))
+	writeJSONResp(w, http.StatusOK, g.workflowRunJSON(run))
 }
 
 func (g *GitHubServer) handleListWorkflowRunJobs(w http.ResponseWriter, r *http.Request) {
@@ -2676,7 +2926,12 @@ func (g *GitHubServer) handleListWorkflowRunJobs(w http.ResponseWriter, r *http.
 	run := g.runs[runID]
 	jobs := []ghWorkflowJobRecord{}
 	if run != nil && strings.EqualFold(run.RepoFull, repo.FullName) {
-		jobs = append([]ghWorkflowJobRecord(nil), run.Jobs...)
+		for _, j := range run.Jobs {
+			if j.HTMLURL == "" {
+				j.HTMLURL = g.webURL(fmt.Sprintf("/%s/actions/runs/%d/jobs/%d", repo.FullName, run.ID, j.ID))
+			}
+			jobs = append(jobs, j)
+		}
 	}
 	g.mu.RUnlock()
 	if jobs == nil {
@@ -2750,7 +3005,11 @@ func (g *GitHubServer) handleListReleases(w http.ResponseWriter, r *http.Request
 	if list == nil {
 		list = []*ghRelease{}
 	}
-	writeJSONResp(w, http.StatusOK, list)
+	out := make([]*ghRelease, 0, len(list))
+	for _, rel := range list {
+		out = append(out, g.releaseWithWebURL(rel))
+	}
+	writeJSONResp(w, http.StatusOK, out)
 }
 
 func (g *GitHubServer) handleCreateRelease(w http.ResponseWriter, r *http.Request) {
@@ -2785,7 +3044,7 @@ func (g *GitHubServer) handleCreateRelease(w http.ResponseWriter, r *http.Reques
 		Body:            body.Body,
 		Draft:           body.Draft,
 		Prerelease:      body.Prerelease,
-		HTMLURL:         fmt.Sprintf("https://%s/%s/releases/tag/%s", g.sourceHost, repo.FullName, body.TagName),
+		HTMLURL:         g.webURL(fmt.Sprintf("/%s/releases/tag/%s", repo.FullName, body.TagName)),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		RepoFull:        repo.FullName,
 		Assets:          []ghReleaseAsset{},
@@ -2802,7 +3061,7 @@ func (g *GitHubServer) handleCreateRelease(w http.ResponseWriter, r *http.Reques
 	if shouldPublish {
 		g.emitReleaseWebhook("published", repo, rel)
 	}
-	writeJSONResp(w, http.StatusCreated, rel)
+	writeJSONResp(w, http.StatusCreated, g.releaseWithWebURL(rel))
 }
 
 func (g *GitHubServer) handlePatchRelease(w http.ResponseWriter, r *http.Request) {
@@ -2866,7 +3125,7 @@ func (g *GitHubServer) handleGetReleaseByTag(w http.ResponseWriter, r *http.Requ
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, found)
+	writeJSONResp(w, http.StatusOK, g.releaseWithWebURL(found))
 }
 
 func (g *GitHubServer) handleUploadReleaseAsset(w http.ResponseWriter, r *http.Request) {
@@ -2928,7 +3187,7 @@ func (g *GitHubServer) handleDownloadReleaseAsset(w http.ResponseWriter, r *http
 	_, _ = w.Write(asset.Data)
 }
 
-func workflowRunJSON(run *ghWorkflowRun) map[string]any {
+func (g *GitHubServer) workflowRunJSON(run *ghWorkflowRun) map[string]any {
 	out := map[string]any{
 		"id":             run.ID,
 		"run_number":     run.RunNumber,
@@ -2939,7 +3198,7 @@ func workflowRunJSON(run *ghWorkflowRun) map[string]any {
 		"run_started_at": run.StartedAt,
 		"created_at":     run.CreatedAt,
 		"updated_at":     run.UpdatedAt,
-		"html_url":       run.HTMLURL,
+		"html_url":       g.webURL(fmt.Sprintf("/%s/actions/runs/%d", run.RepoFull, run.ID)),
 	}
 	if run.Conclusion != "" {
 		out["conclusion"] = run.Conclusion
@@ -2957,8 +3216,8 @@ func workflowRunJSON(run *ghWorkflowRun) map[string]any {
 func (g *GitHubServer) emitPullRequestWebhook(action string, repo *ghRepository, pr *ghPullRequest) {
 	g.emitWebhook("pull_request", map[string]any{
 		"action":       action,
-		"repository":   repoJSON(repo),
-		"pull_request": pullRequestJSON(pr),
+		"repository":   g.repoJSON(repo),
+		"pull_request": g.pullRequestJSON(pr),
 		"installation": map[string]int64{"id": repo.InstallationID},
 	})
 }
@@ -2966,8 +3225,8 @@ func (g *GitHubServer) emitPullRequestWebhook(action string, repo *ghRepository,
 func (g *GitHubServer) emitWorkflowWebhook(action string, repo *ghRepository, run *ghWorkflowRun) {
 	g.emitWebhook("workflow_run", map[string]any{
 		"action":       action,
-		"repository":   repoJSON(repo),
-		"workflow_run": workflowRunJSON(run),
+		"repository":   g.repoJSON(repo),
+		"workflow_run": g.workflowRunJSON(run),
 		"installation": map[string]int64{"id": repo.InstallationID},
 	})
 }
@@ -2975,8 +3234,8 @@ func (g *GitHubServer) emitWorkflowWebhook(action string, repo *ghRepository, ru
 func (g *GitHubServer) emitReleaseWebhook(action string, repo *ghRepository, rel *ghRelease) {
 	g.emitWebhook("release", map[string]any{
 		"action":       action,
-		"repository":   repoJSON(repo),
-		"release":      rel,
+		"repository":   g.repoJSON(repo),
+		"release":      g.releaseWithWebURL(rel),
 		"installation": map[string]int64{"id": repo.InstallationID},
 	})
 }
@@ -3026,6 +3285,32 @@ func (g *GitHubServer) emitWebhook(event string, payload any) {
 
 func (g *GitHubServer) gitStdout(repoDir string, args ...string) (string, error) {
 	return g.gitWithEnv(repoDir, nil, "", args...)
+}
+
+// gitOutExit runs git and returns its stdout and exit code; err only when git could not run or exited above 1.
+func (g *GitHubServer) gitOutExit(repoDir string, args ...string) (string, int, error) {
+	cmd := exec.CommandContext(g.ctx, "git", args...)
+	if repoDir != "" {
+		cmd.Dir = repoDir
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return stdout.String(), 1, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("git %v: %w (%s)", args, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), 0, nil
+}
+
+// gitExit runs git for its exit code (0 or 1); err when git could not run or exited above 1.
+func (g *GitHubServer) gitExit(repoDir string, args ...string) (int, error) {
+	_, code, err := g.gitOutExit(repoDir, args...)
+	return code, err
 }
 
 func (g *GitHubServer) gitStdoutRaw(repoDir string, args ...string) ([]byte, error) {
@@ -3158,7 +3443,7 @@ func (g *GitHubServer) handleListWorkflowRuns(w http.ResponseWriter, r *http.Req
 	perPage, page := pageOf(r)
 	runs := []map[string]any{}
 	for i := (page - 1) * perPage; i < len(matched) && i < page*perPage; i++ {
-		runs = append(runs, workflowRunJSON(matched[i]))
+		runs = append(runs, g.workflowRunJSON(matched[i]))
 	}
 	g.mu.RUnlock()
 	writeJSONResp(w, http.StatusOK, map[string]any{"total_count": len(matched), "workflow_runs": runs})
@@ -3232,7 +3517,11 @@ func (g *GitHubServer) handleListPullCommits(w http.ResponseWriter, r *http.Requ
 			writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
 			return
 		}
-		commits = append(commits, map[string]any{"sha": shas[i], "commit": map[string]any{"tree": map[string]string{"sha": strings.TrimSpace(tree)}}})
+		commits = append(commits, map[string]any{
+			"sha":      shas[i],
+			"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, shas[i])),
+			"commit":   map[string]any{"tree": map[string]string{"sha": strings.TrimSpace(tree)}},
+		})
 	}
 	writeJSONResp(w, http.StatusOK, commits)
 }
@@ -3381,7 +3670,7 @@ func (g *GitHubServer) reconcileConfigLocked(cfg Config, vc VarContext) error {
 			NodeID:         fmt.Sprintf("R_kakt%d", id),
 			Name:           repoName,
 			FullName:       fullName,
-			HTMLURL:        fmt.Sprintf("https://%s/%s", g.sourceHost, fullName),
+			HTMLURL:        g.webURL("/" + fullName),
 			DefaultBranch:  defBranch,
 			Private:        rc.Private,
 			Description:    rc.Description,
@@ -3648,7 +3937,7 @@ func (g *GitHubServer) GrantRepoAccess(appID, fullRepo string, instID int64) (Gi
 		g.emitWebhook("installation_repositories", map[string]any{
 			"action":               "added",
 			"repository_selection": "selected",
-			"repositories_added":   []map[string]any{repoJSON(targetRepo)},
+			"repositories_added":   []map[string]any{g.repoJSON(targetRepo)},
 			"repositories_removed": []any{},
 			"installation": map[string]any{
 				"id":      instObj.ID,
@@ -3751,7 +4040,7 @@ func (g *GitHubServer) RevokeRepoAccess(appID, fullRepo string, instID int64) (G
 			"action":               "removed",
 			"repository_selection": "selected",
 			"repositories_added":   []any{},
-			"repositories_removed": []map[string]any{repoJSON(targetRepo)},
+			"repositories_removed": []map[string]any{g.repoJSON(targetRepo)},
 			"installation": map[string]any{
 				"id":      instObj.ID,
 				"account": map[string]string{"login": instObj.Login, "type": instObj.Type},

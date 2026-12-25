@@ -285,7 +285,7 @@ github:
 	if st != http.StatusCreated {
 		t.Fatalf("create repo failed: status=%d body=%v", st, repoResp)
 	}
-	if repoResp["html_url"] != "https://github.local/acme-org/biz-repo" {
+	if repoResp["html_url"] != emu.Descriptor.Endpoints.GitHubWeb+"/acme-org/biz-repo" {
 		t.Fatalf("unexpected repo html_url: %v", repoResp["html_url"])
 	}
 	if st, _ = doJSON(http.MethodPut, apiURL+"/repos/acme-org/biz-repo/immutable-releases", instTok, nil); st >= 300 {
@@ -293,6 +293,18 @@ github:
 	}
 	if st, _ = doJSON(http.MethodPut, apiURL+"/repos/acme-org/biz-repo/branches/main/protection", instTok, map[string]any{}); st >= 300 {
 		t.Fatalf("branch protection failed: %d", st)
+	}
+	protURL := apiURL + "/repos/acme-org/biz-repo/branches/main/protection"
+	if st, _ = doJSON(http.MethodPut, protURL, instTok, map[string]any{"required_status_checks": map[string]any{"strict": true, "contexts": []string{"check"}}}); st >= 300 {
+		t.Fatalf("branch protection with required checks failed: %d", st)
+	}
+	st, prot := doJSON(http.MethodGet, protURL, instTok, nil)
+	if checks, _ := prot["required_status_checks"].(map[string]any); st != http.StatusOK || checks["strict"] != true || fmt.Sprint(checks["contexts"]) != "[check]" {
+		t.Fatalf("required checks not returned: status=%d body=%v", st, prot)
+	}
+	st, cmp := doJSON(http.MethodGet, apiURL+"/repos/acme-org/biz-repo/compare/main...main", instTok, nil)
+	if st != http.StatusOK || cmp["status"] != "identical" || cmp["behind_by"] != float64(0) {
+		t.Fatalf("compare failed: status=%d body=%v", st, cmp)
 	}
 
 	// 4. Commit release workflow on main (does NOT match paths filter, so 0 runs triggered).

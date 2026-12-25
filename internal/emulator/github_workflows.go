@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -52,12 +53,59 @@ type ghTriggerSpec struct {
 type ghRunTriggerEvent struct {
 	EventName  string
 	HeadSHA    string
+	MergeSHA   string
 	BaseSHA    string
 	BeforeSHA  string
 	RefName    string
 	PRNumber   int
 	PRBranch   string
 	ActorLogin string
+}
+
+func (ev ghRunTriggerEvent) checkoutSHA() string {
+	if ev.EventName == "pull_request" && ev.MergeSHA != "" {
+		return ev.MergeSHA
+	}
+	return ev.HeadSHA
+}
+
+func (g *GitHubServer) computePullRequestMergeCommit(bareDir string, prNumber int, baseSHA, headSHA string) (string, bool, error) {
+	baseSHA = strings.TrimSpace(baseSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if baseSHA == "" || headSHA == "" {
+		return "", false, fmt.Errorf("missing base or head SHA")
+	}
+	cmd := exec.Command("git", "-C", bareDir, "merge-tree", "--write-tree", baseSHA, headSHA)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("git merge-tree: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return "", false, fmt.Errorf("git merge-tree returned empty tree")
+	}
+	treeSHA := strings.TrimSpace(lines[0])
+
+	commitCmd := exec.Command("git", "-C", bareDir, "commit-tree", treeSHA, "-p", baseSHA, "-p", headSHA, "-m", fmt.Sprintf("Merge %s into %s", headSHA, baseSHA))
+	commitCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=GitHub",
+		"GIT_AUTHOR_EMAIL=noreply@github.com",
+		"GIT_COMMITTER_NAME=GitHub",
+		"GIT_COMMITTER_EMAIL=noreply@github.com",
+	)
+	commitOut, err := commitCmd.CombinedOutput()
+	if err != nil {
+		return "", false, fmt.Errorf("git commit-tree: %w (%s)", err, strings.TrimSpace(string(commitOut)))
+	}
+	mergeSHA := strings.TrimSpace(string(commitOut))
+	if _, err := g.gitStdout(bareDir, "update-ref", fmt.Sprintf("refs/pull/%d/merge", prNumber), mergeSHA); err != nil {
+		return "", false, fmt.Errorf("updating refs/pull/%d/merge: %w", prNumber, err)
+	}
+	return mergeSHA, true, nil
 }
 
 var ghExprRe = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
@@ -159,7 +207,8 @@ func (g *GitHubServer) maybeTriggerWorkflows(repo *ghRepository, ev ghRunTrigger
 	if repo == nil {
 		return
 	}
-	treeOutput, err := g.gitStdout(repo.BareDir, "ls-tree", "-r", "--name-only", ev.HeadSHA)
+	targetSHA := ev.checkoutSHA()
+	treeOutput, err := g.gitStdout(repo.BareDir, "ls-tree", "-r", "--name-only", targetSHA)
 	if err != nil {
 		return
 	}
@@ -180,7 +229,7 @@ func (g *GitHubServer) maybeTriggerWorkflows(repo *ghRepository, ev ghRunTrigger
 		compareBase = ev.BaseSHA
 	}
 	if compareBase != "" && !strings.HasPrefix(compareBase, "000000") {
-		if diffOut, dErr := g.gitStdout(repo.BareDir, "diff-tree", "--no-commit-id", "--name-only", "-r", compareBase, ev.HeadSHA); dErr == nil {
+		if diffOut, dErr := g.gitStdout(repo.BareDir, "diff-tree", "--no-commit-id", "--name-only", "-r", compareBase, targetSHA); dErr == nil {
 			for _, f := range strings.Split(strings.TrimSpace(diffOut), "\n") {
 				if strings.TrimSpace(f) != "" {
 					changedFiles = append(changedFiles, strings.TrimSpace(f))
@@ -196,7 +245,7 @@ func (g *GitHubServer) maybeTriggerWorkflows(repo *ghRepository, ev ghRunTrigger
 	}
 
 	for _, wfPath := range wfPaths {
-		raw, err := g.gitStdout(repo.BareDir, "show", ev.HeadSHA+":"+wfPath)
+		raw, err := g.gitStdout(repo.BareDir, "show", targetSHA+":"+wfPath)
 		if err != nil {
 			continue
 		}
@@ -241,7 +290,7 @@ func (g *GitHubServer) launchWorkflowRun(repo *ghRepository, wfPath string, wf g
 		CreatedAt: now,
 		UpdatedAt: now,
 		StartedAt: now,
-		HTMLURL:   fmt.Sprintf("https://%s/%s/actions/runs/%d", g.sourceHost, repo.FullName, runID),
+		HTMLURL:   g.webURL(fmt.Sprintf("/%s/actions/runs/%d", repo.FullName, runID)),
 		RepoFull:  repo.FullName,
 	}
 	g.runs[runID] = run
@@ -262,6 +311,24 @@ func (g *GitHubServer) launchWorkflowRun(repo *ghRepository, wfPath string, wf g
 		run.Conclusion = conclusion
 		run.UpdatedAt = doneAt
 		run.Jobs = jobs
+		repoKey := strings.ToLower(repo.FullName)
+		if g.checkRuns[repoKey] == nil {
+			g.checkRuns[repoKey] = map[int64]*ghCheckRun{}
+		}
+		for _, j := range jobs {
+			crID := g.nextIDLocked()
+			anns := parseCheckAnnotationsFromLog(j.Log)
+			g.checkRuns[repoKey][crID] = &ghCheckRun{
+				ID:          crID,
+				Name:        j.Name,
+				HeadSHA:     ev.HeadSHA,
+				Status:      "completed",
+				Conclusion:  j.Conclusion,
+				DetailsURL:  j.HTMLURL,
+				HTMLURL:     g.webURL(fmt.Sprintf("/%s/runs/%d", repo.FullName, crID)),
+				Annotations: anns,
+			}
+		}
 		g.mu.Unlock()
 
 		g.emitWorkflowWebhook("completed", repo, run)
@@ -330,19 +397,23 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 		eventFile := filepath.Join(metaDir, "event.json")
 		_ = os.WriteFile(eventFile, eventPayload, 0o600)
 
+		checkoutSHA := ev.checkoutSHA()
 		refName := ev.RefName
 		fullRef := ""
-		if refName != "" {
+		if ev.EventName == "pull_request" && ev.PRNumber > 0 {
+			fullRef = fmt.Sprintf("refs/pull/%d/merge", ev.PRNumber)
+			refName = fmt.Sprintf("%d/merge", ev.PRNumber)
+		} else if refName != "" {
 			fullRef = "refs/heads/" + refName
 		}
 		evalCtx := ghExprContext{
 			Workspace:   wsDir,
-			SHA:         ev.HeadSHA,
+			SHA:         checkoutSHA,
 			Ref:         fullRef,
 			RefName:     refName,
 			Repository:  repo.FullName,
 			Actor:       actor,
-			ServerURL:   fmt.Sprintf("https://%s", g.sourceHost),
+			ServerURL:   g.webBaseURL(),
 			EventName:   ev.EventName,
 			RunNumber:   strconv.Itoa(run.RunNumber),
 			BaseSHA:     ev.BaseSHA,
@@ -352,27 +423,19 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 		}
 
 		if strings.TrimSpace(jobSpec.If) != "" && !evalConditionExpr(jobSpec.If, evalCtx) {
-			jobRecords = append(jobRecords, ghWorkflowJobRecord{
-				ID:         g.nextID(),
-				Name:       jobName,
-				Status:     "completed",
-				Conclusion: "skipped",
-			})
+			jobRecords = append(jobRecords, ghWorkflowJobRecord{ID: g.nextID(), Name: jobName, Status: "completed", Conclusion: "skipped"})
 			continue
 		}
 		if !overallSuccess {
-			jobRecords = append(jobRecords, ghWorkflowJobRecord{
-				ID:         g.nextID(),
-				Name:       jobName,
-				Status:     "completed",
-				Conclusion: "skipped",
-			})
+			jobRecords = append(jobRecords, ghWorkflowJobRecord{ID: g.nextID(), Name: jobName, Status: "completed", Conclusion: "skipped"})
 			continue
 		}
 
 		jobEnv := map[string]string{
 			"GITHUB_WORKSPACE":              wsDir,
-			"GITHUB_SHA":                    ev.HeadSHA,
+			"GITHUB_SHA":                    checkoutSHA,
+			"GITHUB_REF":                    fullRef,
+			"GITHUB_REF_NAME":               refName,
 			"GITHUB_REPOSITORY":             repo.FullName,
 			"GITHUB_ACTOR":                  actor,
 			"GITHUB_EVENT_NAME":             ev.EventName,
@@ -383,6 +446,11 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 			"GITHUB_API_URL":                g.APIURL,
 			"KAKT_GITHUB_OCI_DIR":           g.ociDir,
 			"KAKT_GITHUB_PACKAGE_OVERRIDES": g.overridesFile,
+		}
+		if g.npmRegistryURL != "" {
+			jobEnv["KAKT_NPM_REGISTRY"] = g.npmRegistryURL
+			jobEnv["npm_config_registry"] = g.npmRegistryURL
+			jobEnv["NPM_CONFIG_REGISTRY"] = g.npmRegistryURL
 		}
 		for k, v := range wf.Env {
 			jobEnv[k] = expandGHExpr(v, evalCtx)
@@ -630,17 +698,78 @@ func (g *GitHubServer) runShellStep(ctx context.Context, wsDir string, env map[s
 	return err
 }
 
+func parseCheckAnnotationsFromLog(logText string) []ghCheckAnnotation {
+	var out []ghCheckAnnotation
+	for _, rawLine := range strings.Split(logText, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		level := ""
+		rest := ""
+		switch {
+		case strings.HasPrefix(line, "::error"):
+			level = "failure"
+			rest = strings.TrimPrefix(line, "::error")
+		case strings.HasPrefix(line, "::warning"):
+			level = "warning"
+			rest = strings.TrimPrefix(line, "::warning")
+		default:
+			continue
+		}
+		metaPart, msg, ok := strings.Cut(rest, "::")
+		if !ok {
+			continue
+		}
+		ann := ghCheckAnnotation{
+			Path:            ".github/workflows/business-release.yml",
+			StartLine:       1,
+			EndLine:         1,
+			AnnotationLevel: level,
+			Message:         strings.TrimSpace(msg),
+		}
+		metaPart = strings.TrimSpace(metaPart)
+		if metaPart != "" {
+			for _, kv := range strings.Split(metaPart, ",") {
+				k, v, hasEq := strings.Cut(strings.TrimSpace(kv), "=")
+				if !hasEq {
+					continue
+				}
+				switch strings.TrimSpace(k) {
+				case "file":
+					if p := strings.TrimSpace(v); p != "" {
+						ann.Path = p
+					}
+				case "line":
+					if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+						ann.StartLine = n
+						ann.EndLine = n
+					}
+				case "endLine":
+					if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+						ann.EndLine = n
+					}
+				}
+			}
+		}
+		out = append(out, ann)
+	}
+	return out
+}
+
 func buildEventPayloadJSON(ev ghRunTriggerEvent) []byte {
+	fullRef := "refs/heads/" + ev.RefName
+	if ev.EventName == "pull_request" && ev.PRNumber > 0 {
+		fullRef = fmt.Sprintf("refs/pull/%d/merge", ev.PRNumber)
+	}
 	payload := map[string]any{
 		"before": ev.BeforeSHA,
 		"after":  ev.HeadSHA,
-		"ref":    "refs/heads/" + ev.RefName,
+		"ref":    fullRef,
 	}
 	if ev.EventName == "pull_request" {
 		payload["pull_request"] = map[string]any{
-			"number": ev.PRNumber,
-			"head":   map[string]any{"sha": ev.HeadSHA, "ref": ev.PRBranch},
-			"base":   map[string]any{"sha": ev.BaseSHA, "ref": ev.RefName},
+			"number":           ev.PRNumber,
+			"merge_commit_sha": ev.MergeSHA,
+			"head":             map[string]any{"sha": ev.HeadSHA, "ref": ev.PRBranch},
+			"base":             map[string]any{"sha": ev.BaseSHA, "ref": ev.RefName},
 		}
 	}
 	b, _ := json.Marshal(payload)

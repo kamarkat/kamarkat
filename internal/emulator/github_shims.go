@@ -55,6 +55,27 @@ if (overridesPath && fs.existsSync(overridesPath)) {
 const pkgName = stripVersion(pkgSpec) || cmdName;
 const target = overrides[pkgName];
 if (!target) {
+  const npmRegistry = process.env.KAKT_NPM_REGISTRY || process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY;
+  if (npmRegistry) {
+    const shimDir = path.resolve(path.dirname(process.argv[1]));
+    const filteredPath = (process.env.PATH || '').split(path.delimiter).filter((d) => d && path.resolve(d) !== shimDir).join(path.delimiter);
+    let realNpx = '';
+    for (const dir of filteredPath.split(path.delimiter)) {
+      const cand = path.join(dir, 'npx');
+      try {
+        fs.accessSync(cand, fs.constants.X_OK);
+        realNpx = cand;
+        break;
+      } catch {}
+    }
+    if (realNpx) {
+      const res = spawnSync(realNpx, process.argv.slice(2), {
+        stdio: 'inherit',
+        env: { ...process.env, PATH: filteredPath, npm_config_registry: npmRegistry, NPM_CONFIG_REGISTRY: npmRegistry },
+      });
+      process.exit(res.status === null ? 1 : res.status);
+    }
+  }
   console.error('kakt npx shim: offline npm disabled; declare "' + pkgName + '" under github.packageOverrides in kamarkat-emu.yaml');
   process.exit(1);
 }

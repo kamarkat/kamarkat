@@ -155,7 +155,7 @@ func newEmuRestartCmd() *cobra.Command {
 		Short: "Stop a running kakt emu process (retaining state) and start it again",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, err := emulator.LoadDescriptor(resolvedName)
+			desc, err := emulator.LoadDescriptorOrOrphan(resolvedName)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					if !cmd.Flags().Changed("name") && !useWorktree && resolvedName == "default" {
@@ -253,7 +253,7 @@ func newEmuDownCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			base, _ := emulator.BaseStateDir()
 			if all {
-				list, err := emulator.ListDescriptors()
+				list, err := emulator.ListDescriptorsIncludingOrphans()
 				if err != nil {
 					return err
 				}
@@ -270,7 +270,7 @@ func newEmuDownCmd() *cobra.Command {
 				return nil
 			}
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, err := emulator.LoadDescriptor(resolvedName)
+			desc, err := emulator.LoadDescriptorOrOrphan(resolvedName)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					if !cmd.Flags().Changed("name") && !useWorktree && resolvedName == "default" {
@@ -368,7 +368,7 @@ func newEmuStatusCmd() *cobra.Command {
 		Use:   "status",
 		Short: "List running kakt emu instances and their endpoints",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			list, err := emulator.ListDescriptors()
+			list, err := emulator.ListDescriptorsIncludingOrphans()
 			if err != nil {
 				return err
 			}
@@ -402,7 +402,7 @@ func newEmuEnvCmd() *cobra.Command {
 		Short: "Print shell export statements for attaching to an existing kakt emu instance",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, err := emulator.LoadDescriptor(resolvedName)
+			desc, err := emulator.LoadDescriptorOrOrphan(resolvedName)
 			if err != nil {
 				return fmt.Errorf("loading instance %q: %w", resolvedName, err)
 			}
@@ -446,6 +446,26 @@ func newEmuServeCmd() *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
+
+			pgid, _ := syscall.Getpgid(0)
+			initDesc := emulator.InstanceDescriptor{
+				Name:       cfg.Name,
+				PID:        os.Getpid(),
+				PGID:       pgid,
+				StateDir:   stateDir,
+				Mode:       cfg.EffectiveMode(),
+				ConfigHash: cfg.CanonicalHash(),
+				StartedAt:  time.Now().UTC(),
+			}
+			if cfgPath != "" {
+				if abs, aErr := filepath.Abs(cfgPath); aErr == nil {
+					initDesc.ConfigFile = abs
+				}
+			}
+			_ = emulator.SaveDescriptor(initDesc)
+			defer func() {
+				_ = emulator.RemoveDescriptor(cfg.Name)
+			}()
 
 			emu, err := emulator.Start(ctx, cfg, stateDir)
 			if err != nil {
@@ -608,7 +628,7 @@ func newEmuWebhookCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedName := resolveInstanceName(cmd, name, useWorktree)
-			desc, err := emulator.LoadDescriptor(resolvedName)
+			desc, err := emulator.LoadDescriptorOrOrphan(resolvedName)
 			if err != nil {
 				return fmt.Errorf("loading instance %q: %w", resolvedName, err)
 			}
@@ -896,6 +916,19 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 	if cfg.Capabilities.Lakehouse {
 		timeout = 240 * time.Second
 	}
+	stopChild := func() {
+		if child.Process != nil && child.Process.Pid > 0 {
+			_ = emulator.StopProcess(emulator.InstanceDescriptor{
+				Name: name,
+				PID:  child.Process.Pid,
+				PGID: child.Process.Pid,
+			})
+		}
+		select {
+		case <-waitCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if d, err := emulator.LoadDescriptor(name); err == nil && emulator.IsAlive(ctx, d) {
@@ -906,10 +939,12 @@ func ensureDaemon(ctx context.Context, name, cfgPath, mode string, portSpecs []s
 			logTail, _ := os.ReadFile(filepath.Join(logDir, name+".log"))
 			return emulator.InstanceDescriptor{}, false, fmt.Errorf("kakt emu %q exited before becoming ready (%v); logs:\n%s", name, wErr, strings.TrimSpace(string(logTail)))
 		case <-ctx.Done():
+			stopChild()
 			return emulator.InstanceDescriptor{}, false, ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+	stopChild()
 	logTail, _ := os.ReadFile(filepath.Join(logDir, name+".log"))
 	return emulator.InstanceDescriptor{}, false, fmt.Errorf("timed out waiting for kakt emu %q; logs:\n%s", name, strings.TrimSpace(string(logTail)))
 }

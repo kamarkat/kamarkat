@@ -63,6 +63,7 @@ type Emulator struct {
 	S3            *S3Supervisor        // Supervised versitygw v1.11.0 (capabilities.s3/kagent)
 	Gitea         *GiteaServer         // Supervised Gitea (capabilities.gitea)
 	OCIRegistry   *OCIRegistry         // Local OCI Distribution registry (capabilities.ociRegistry/kagent)
+	NPMRegistry   *NPMRegistry         // Local npm registry with npmjs fallback
 	Kagent        *KagentSupervisor    // Supervised kagent + substrate stack (capabilities.kagent)
 	PodRunner     *PodRunner
 	Apps          *AppProcessSupervisor // Supervised apps[] in substrate: k3s mode
@@ -410,6 +411,20 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.OCIRegistry = ociReg
 		emu.servers = append(emu.servers, ociSrv)
 	}
+	npmReg, nErr := NewNPMRegistry(stateDir)
+	if nErr != nil {
+		_ = emu.Stop()
+		return nil, nErr
+	}
+	npmURL, npmPort, npmSrv, nErr := startHTTPDualBind(npmReg.Handler(), savedPorts.NPMRegistry, usedPorts, bindHost)
+	if nErr != nil {
+		_ = emu.Stop()
+		return nil, nErr
+	}
+	npmReg.SetEndpoint(npmURL)
+	usedPorts[npmPort] = true
+	emu.NPMRegistry = npmReg
+	emu.servers = append(emu.servers, npmSrv)
 	wsURL, wsPort, wsSrv, err := startHTTPDualBind(gw.WorkspaceSyncHandler(), savedPorts.WorkspaceSync, usedPorts, bindHost)
 	if err != nil {
 		_ = emu.Stop()
@@ -497,6 +512,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		usedPorts[ghWebPort] = true
 		ghSrv.APIURL = ghAPIURL
 		ghSrv.WebURL = ghWebURL
+		if emu.NPMRegistry != nil {
+			ghSrv.npmRegistryURL = emu.NPMRegistry.URL()
+		}
 		emu.GitHub = ghSrv
 		emu.servers = append(emu.servers, ghAPISrv, ghWebSrv)
 	}
@@ -621,6 +639,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if emu.OCIRegistry != nil {
 		emu.platformAddrs = append(emu.platformAddrs, emu.OCIRegistry.Host())
 	}
+	if emu.NPMRegistry != nil {
+		emu.platformAddrs = append(emu.platformAddrs, emu.NPMRegistry.Host())
+	}
 	for _, u := range emu.StandIns.URLs() {
 		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(u))
 	}
@@ -634,6 +655,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	var podRunner *PodRunner
 	if isK3s {
 		emu.Apps = NewAppProcessSupervisor(clientset, stateDir, pki.CACertPath, vaultURL, wsURL, nodeIP)
+		if emu.NPMRegistry != nil {
+			emu.Apps.NPMRegistryURL = emu.NPMRegistry.URL()
+		}
 	} else {
 		allowedAddrs := map[string]bool{}
 		for _, a := range emu.platformAddrs {
@@ -658,6 +682,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			ExtraFQDNs: cfg.AllowedEgressHosts,
 		}
 		podRunner = NewPodRunner(directClient, clientset, guard, events, stateDir, cfg.ImageMap, pki.CACertPath, vaultURL, wsURL)
+		if emu.NPMRegistry != nil {
+			podRunner.NPMRegistryURL = emu.NPMRegistry.URL()
+		}
 		if err := podRunner.SetupWithManager(mgr); err != nil {
 			_ = emu.Stop()
 			return nil, fmt.Errorf("setting up PodRunner: %w", err)
@@ -758,6 +785,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 	if emu.OCIRegistry != nil {
 		ep.OCIRegistry = emu.OCIRegistry.Host()
+	}
+	if emu.NPMRegistry != nil {
+		ep.NPMRegistry = emu.NPMRegistry.URL()
 	}
 	if emu.GitHub != nil {
 		ep.GitHubAPI = emu.GitHub.APIURL
@@ -900,7 +930,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		if kPrefs.Controller == 0 {
 			kPrefs.Controller = savedPorts.Kagent
 		}
-		kSup, kErr := StartKagent(runCtx, cfg, resolvedKagent, pki, emu.Postgres, emu.S3, emu.OCIRegistry, events, clientset, directClient, restCfg, kubeconfigPath, stateDir, kPrefs, usedPorts)
+		kSup, kErr := StartKagent(runCtx, cfg, resolvedKagent, pki, emu.Postgres, emu.S3, emu.OCIRegistry, emu.NPMRegistry, events, clientset, directClient, restCfg, kubeconfigPath, stateDir, kPrefs, usedPorts)
 		if kErr != nil {
 			_ = emu.Stop()
 			return nil, fmt.Errorf("starting kagent substrate stack (capabilities.kagent): %w", kErr)
@@ -1037,6 +1067,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		GitHubProxy:       urlPort(ep.GitHubProxy),
 		Gitea:             urlPort(ep.Gitea),
 		OCIRegistry:       urlPort("http://" + ep.OCIRegistry),
+		NPMRegistry:       urlPort(ep.NPMRegistry),
 		AnalyticsRegistry: urlPort(ep.AnalyticsSigning),
 		Kagent:            urlPort(ep.KagentAPI),
 		KagentPorts: func() KagentPortPrefs {

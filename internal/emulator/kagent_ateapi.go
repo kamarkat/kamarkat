@@ -48,6 +48,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const kagentGRPCMaxMessageBytes = 16 << 20
+
 // rawBytesCodec forwards opaque gRPC payloads in atenet-router without protobuf decoding.
 type rawBytesCodec struct{}
 
@@ -1431,6 +1433,12 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		rootfs = realRoot
 	}
 	envMap["KAKT_ACTOR_ROOT"] = rootfs
+	if b.sup.npmRegistry != nil && b.sup.npmRegistry.URL() != "" {
+		npmURL := b.sup.npmRegistry.URL()
+		envMap["KAKT_NPM_REGISTRY"] = npmURL
+		envMap["npm_config_registry"] = npmURL
+		envMap["NPM_CONFIG_REGISTRY"] = npmURL
+	}
 	envMap["KAKT_ACTOR_GRPC_PORT"] = strconv.Itoa(grpcPort)
 	envMap["KAKT_ACTOR_READYZ_PORT"] = strconv.Itoa(readyzPort)
 	envMap["KAKT_ACTOR_HTTP_PORT"] = strconv.Itoa(httpPort)
@@ -1721,17 +1729,19 @@ func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	pol := b.currentActorPolicy(atespace, actorName)
-	rule, allowed := matchEgressRule(pol, scheme, host, portNum)
-	if !allowed {
-		http.Error(w, fmt.Sprintf("egress blocked by Actor EgressPolicy for %s://%s:%d", scheme, host, portNum), http.StatusForbidden)
-		return
-	}
-
+	npmBypass := scheme == "http" && (host == "127.0.0.1" || host == "localhost") && b.sup.npmRegistry != nil && portNum == b.sup.npmRegistry.Port()
 	cloned := r.Clone(r.Context())
 	cloned.RequestURI = ""
 	stripHopByHopHeaders(cloned.Header)
-	b.applyEgressHeaderReplacements(r.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+	if !npmBypass {
+		pol := b.currentActorPolicy(atespace, actorName)
+		rule, allowed := matchEgressRule(pol, scheme, host, portNum)
+		if !allowed {
+			http.Error(w, fmt.Sprintf("egress blocked by Actor EgressPolicy for %s://%s:%d", scheme, host, portNum), http.StatusForbidden)
+			return
+		}
+		b.applyEgressHeaderReplacements(r.Context(), atespace, actorName, actorUID, rule, cloned.Header)
+	}
 
 	resp, err := baseTransport.RoundTrip(cloned)
 	if err != nil {
@@ -2011,7 +2021,11 @@ func (b *ateapiBridge) serveRouter() grpc.StreamHandler {
 		cc, err := grpc.NewClient(
 			fmt.Sprintf("127.0.0.1:%d", grpcPort),
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithDefaultCallOptions(grpc.ForceCodec(rawBytesCodec{})),
+			grpc.WithDefaultCallOptions(
+				grpc.ForceCodec(rawBytesCodec{}),
+				grpc.MaxCallRecvMsgSize(kagentGRPCMaxMessageBytes),
+				grpc.MaxCallSendMsgSize(kagentGRPCMaxMessageBytes),
+			),
 		)
 		if err != nil {
 			return status.Errorf(codes.Unavailable, "dialing actor %s/%s: %v", atespace, actorName, err)
@@ -2170,7 +2184,11 @@ func (s *KagentSupervisor) StartAteServers(ctx context.Context, usedPorts map[in
 	if err != nil {
 		return "", "", err
 	}
-	ateSrv := grpc.NewServer(grpc.Creds(tlsCreds))
+	ateSrv := grpc.NewServer(
+		grpc.Creds(tlsCreds),
+		grpc.MaxRecvMsgSize(kagentGRPCMaxMessageBytes),
+		grpc.MaxSendMsgSize(kagentGRPCMaxMessageBytes),
+	)
 	ateapipb.RegisterControlServer(ateSrv, s.bridge)
 	go func() { _ = ateSrv.Serve(ateLn) }()
 
@@ -2189,6 +2207,8 @@ func (s *KagentSupervisor) StartAteServers(ctx context.Context, usedPorts map[in
 		NextProtos:   []string{"h2", "http/1.1"},
 	}
 	routerSrv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(kagentGRPCMaxMessageBytes),
+		grpc.MaxSendMsgSize(kagentGRPCMaxMessageBytes),
 		grpc.ForceServerCodec(rawBytesCodec{}),
 		grpc.UnknownServiceHandler(s.bridge.serveRouter()),
 	)

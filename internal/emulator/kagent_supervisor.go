@@ -65,6 +65,7 @@ type KagentSupervisor struct {
 	pki             *LocalPKI
 	s3              *S3Supervisor
 	ociRegistry     *OCIRegistry
+	npmRegistry     *NPMRegistry
 	events          *EventLog
 	clientset       kubernetes.Interface
 	k8sClient       client.Client
@@ -101,6 +102,7 @@ func StartKagent(
 	pg *PostgresSupervisor,
 	s3 *S3Supervisor,
 	ociReg *OCIRegistry,
+	npmReg *NPMRegistry,
 	events *EventLog,
 	clientset kubernetes.Interface,
 	k8sClient client.Client,
@@ -130,6 +132,7 @@ func StartKagent(
 		pki:            pki,
 		s3:             s3,
 		ociRegistry:    ociReg,
+		npmRegistry:    npmReg,
 		events:         events,
 		clientset:      clientset,
 		k8sClient:      k8sClient,

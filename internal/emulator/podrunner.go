@@ -45,9 +45,10 @@ type PodRunner struct {
 	Events        *EventLog
 	WorkRoot      string
 	ImageMap      map[string]ImageTarget
-	CACertPath    string
-	AgentVaultURL string
-	WorkspaceSync string
+	CACertPath     string
+	AgentVaultURL  string
+	WorkspaceSync  string
+	NPMRegistryURL string
 
 	mu                 sync.Mutex
 	procs              map[string]*runningProc
@@ -345,8 +346,12 @@ func (r *PodRunner) reconcilePod(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 
 	r.mu.Lock()
+	restarting := r.restarting[key]
 	_, alreadyRunning := r.procs[key]
 	r.mu.Unlock()
+	if restarting {
+		return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+	}
 	if alreadyRunning {
 		return ctrl.Result{}, nil
 	}
@@ -432,6 +437,13 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		"WORKSPACE_SYNC_URL=" + r.WorkspaceSync,
 		"NODE_EXTRA_CA_CERTS=" + r.CACertPath,
 		"SSL_CERT_FILE=" + sslCertFile,
+	}
+	if r.NPMRegistryURL != "" {
+		env = append(env,
+			"KAKT_NPM_REGISTRY="+r.NPMRegistryURL,
+			"npm_config_registry="+r.NPMRegistryURL,
+			"NPM_CONFIG_REGISTRY="+r.NPMRegistryURL,
+		)
 	}
 	if tokenFile != "" {
 		env = append(env, "KAKT_IDENTITY_TOKEN_FILE="+tokenFile)
@@ -555,7 +567,11 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 		State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: now}},
 	}}
 	if err := r.Client.Status().Update(ctx, pod); err != nil {
-		return client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		r.stopProc(key)
+		return err
 	}
 
 	if r.Events != nil {
@@ -850,10 +866,68 @@ func (r *PodRunner) RestartAppPod(ctx context.Context, ns, podName string, targe
 	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: podName}, &pod); err != nil {
 		return 0, fmt.Errorf("looking up pod %s: %w", key, err)
 	}
+	if podHasTerminatedState(&pod) {
+		freshPod, rErr := r.recreateAppPod(ctx, &pod)
+		if rErr != nil {
+			return 0, fmt.Errorf("recreating terminated pod %s: %w", key, rErr)
+		}
+		pod = *freshPod
+	}
 	if err := r.launchPodProcess(ctx, key, &pod); err != nil {
 		return 0, err
 	}
 	return r.PID(ns, podName), nil
+}
+
+func podHasTerminatedState(pod *corev1.Pod) bool {
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return true
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Terminated != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *PodRunner) recreateAppPod(ctx context.Context, oldPod *corev1.Pod) (*corev1.Pod, error) {
+	key := client.ObjectKey{Namespace: oldPod.Namespace, Name: oldPod.Name}
+	specCopy := oldPod.Spec.DeepCopy()
+	specCopy.NodeName = ""
+	fresh := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        oldPod.Name,
+			Namespace:   oldPod.Namespace,
+			Labels:      oldPod.Labels,
+			Annotations: oldPod.Annotations,
+		},
+		Spec: *specCopy,
+	}
+	if err := r.Client.Delete(ctx, oldPod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var check corev1.Pod
+		err := r.Client.Get(ctx, key, &check)
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if err == nil && len(check.Finalizers) > 0 {
+			check.Finalizers = nil
+			_ = r.Client.Update(ctx, &check)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if err := r.Client.Create(ctx, fresh); err != nil {
+		return nil, err
+	}
+	return fresh, nil
 }
 
 // PID returns the OS process ID of a running pod process, or 0 if not running.
