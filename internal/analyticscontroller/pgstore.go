@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"github.com/kamarkat/kamarkat/internal/platform/analytics"
 )
 
 // ArtefactsDatabase is the controller's own database on analytics-cnpg: the
@@ -70,13 +69,13 @@ func (p *PGStore) Blob(ctx context.Context, app, digest string) ([]byte, error) 
 	var b []byte
 	err := p.Pool.QueryRow(ctx, `SELECT data FROM blobs WHERE app=$1 AND digest=$2`, app, digest).Scan(&b)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, analytics.ErrArtefactNotFound
+		return nil, artefacttrust.ErrArtefactNotFound
 	}
 	return b, err
 }
 
 func (p *PGStore) PutManifest(ctx context.Context, app, repo, reference string, b []byte) error {
-	d := analytics.DigestOf(b)
+	d := artefacttrust.DigestOf(b)
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -96,16 +95,16 @@ func (p *PGStore) Manifest(ctx context.Context, app, repo, reference string) ([]
 	var b []byte
 	err := p.Pool.QueryRow(ctx, `SELECT data FROM manifests WHERE app=$1 AND repo=$2 AND reference=$3`, app, repo, reference).Scan(&b)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, analytics.ErrArtefactNotFound
+		return nil, artefacttrust.ErrArtefactNotFound
 	}
 	return b, err
 }
 
-// Sweep removes, for app, every artefact older than analytics.ArtefactRetention
+// Sweep removes, for app, every artefact older than artefacttrust.ArtefactRetention
 // that no model set names (keep holds "<repo>@<digest>"), with its attestation,
 // then every blob no remaining manifest references.
 func (p *PGStore) Sweep(ctx context.Context, app string, keep map[string]bool) error {
-	cutoff := time.Now().Add(-analytics.ArtefactRetention)
+	cutoff := time.Now().Add(-artefacttrust.ArtefactRetention)
 	rows, err := p.Pool.Query(ctx, `SELECT repo, digest FROM manifests WHERE app=$1 AND reference=digest AND created_at < $2`, app, cutoff)
 	if err != nil {
 		return err
@@ -134,7 +133,7 @@ func (p *PGStore) Sweep(ctx context.Context, app string, keep map[string]bool) e
 	}
 	rows.Close()
 	for _, r := range drop {
-		tag, err := analytics.AttestationTag(r.digest)
+		tag, err := artefacttrust.AttestationTag(r.digest)
 		if err != nil {
 			continue
 		}

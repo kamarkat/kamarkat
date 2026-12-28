@@ -715,6 +715,42 @@ claim Zitadel can express.
 Whichever wins becomes a live check rather than a sentence here, because the
 relevant behaviour is version-sensitive.
 
+## Amendment 2026-12-25 (Proposed): a business's customers are the application's own users
+
+An application that runs businesses for its tenants (Waypoint) publishes apps whose users are **the business's
+customers**: not the tenant's staff (the tenant's organisation, above) and not machine callers. The platform's
+identity provider holds only those two. A business's customers are **the application's own users**: the
+application keeps them in its own store, signs them in, and issues and verifies their tokens, with the same code on
+a cluster and in the emulator.
+
+- **The platform holds no customer.** Nothing is created in the platform's identity provider per business or per
+  app host, and there is no platform end-user API. Parts 1 and 2 are unchanged: staff and machine callers only.
+- **The application's route for its apps** (the route its published and preview apps call, ADR-108 amendment
+  2026-12-25) is declared with no platform authentication (`auth: none`) and `appHosts`: the gateway grants CORS to
+  the application's own app hosts and never presents a platform identity on it. The application verifies the
+  customer's token itself.
+- **What the application's tokens must be**, so no platform invariant weakens:
+  - access tokens, short-lived, signed asymmetrically with keys the application publishes (JWKS);
+  - from the application's own issuer, never the platform's, so a customer token is never accepted where a platform
+    token is expected, and no platform token is ever accepted as a customer's;
+  - bound to the business (a claim, Invariant 3: identity from a claim, never from the audience) and to the
+    application;
+  - the subject is the join key to the customer's record, never the address (ADR-057).
+- **The emulator** runs nothing for customers: the application's identity code runs in the application's own process
+  and database, as on a cluster (ADR-119 amendment 2026-12-25 §3d).
+
+**Why:** one implementation in every environment, with nothing to emulate; the customers stay beside the business
+data the application already holds; the platform's identity provider keeps its scope. The reference platform with
+this problem (Inkeep, which serves its customers' embedded apps) keeps end users out of its identity provider in the
+same way.
+
+**Acceptance criteria**
+1. A customer token is refused on every platform-authenticated route, and a platform token is refused as a customer
+   credential on the application's app route.
+2. A request on the app route reaches the application carrying no platform identity (ADR-108 amendment criterion 4).
+3. Neither a cluster nor the emulator creates anything in the platform's identity provider for a business, a
+   customer or an app host.
+
 ## Consequences
 
 Grouped by band, so it stays visible which of them are consequences of something

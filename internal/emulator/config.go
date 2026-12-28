@@ -217,6 +217,10 @@ type RouteSpec struct {
 	SkipAuthPaths  []string        `yaml:"skipAuthPaths,omitempty" json:"skipAuthPaths,omitempty"`
 	AllowAuthPaths []string        `yaml:"allowAuthPaths,omitempty" json:"allowAuthPaths,omitempty"`
 	Audience       string          `yaml:"audience,omitempty" json:"audience,omitempty"`
+	// AppHosts admits the application's own app hosts (its preview and published records) cross-origin on this
+	// route (ADR-108 amendment 2026-12-25): CORS for exactly those origins, no credentials mode, and the route's own
+	// authentication only, never an identity the platform holds for the person.
+	AppHosts bool `yaml:"appHosts,omitempty" json:"appHosts,omitempty"`
 }
 
 // RouteTargetSpec identifies the app and named port backing a gateway route.
@@ -257,9 +261,9 @@ type CapabilitiesConfig struct {
 	PlatformMCP   bool  `yaml:"platformMcp" json:"platformMcp"`
 	Postgres      *bool `yaml:"postgres,omitempty" json:"postgres,omitempty"`
 	Lakehouse     bool  `yaml:"lakehouse" json:"lakehouse"`
-	GitHub      bool `yaml:"github" json:"github"`
+	GitHub        bool  `yaml:"github" json:"github"`
 	// Gitea runs a real Gitea beside, and independent of, the GitHub stand-in.
-	Gitea bool `yaml:"gitea" json:"gitea"`
+	Gitea       bool `yaml:"gitea" json:"gitea"`
 	S3          bool `yaml:"s3" json:"s3"`
 	OCIRegistry bool `yaml:"ociRegistry" json:"ociRegistry"`
 	Kagent      bool `yaml:"kagent" json:"kagent"`

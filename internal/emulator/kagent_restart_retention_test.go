@@ -37,7 +37,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() (bool, s
 	t.Fatalf("timed out waiting for condition: %s", lastMsg)
 }
 
-func TestEnvtestAndGitHubRepoTokensRetainedAcrossRestart(t *testing.T) {
+func TestEnvtestAndRepositoryTokensRetainedAcrossRestart(t *testing.T) {
 	// It checks that the kagent endpoints keep their ports too, so it needs the kagent stack.
 	if _, err := ResolveCachedKagentPaths(KagentConfig{}, S3Config{}); err != nil {
 		t.Skipf("kagent artifacts not cached (%v); run `kakt emu fetch kagent`", err)
@@ -77,27 +77,28 @@ func TestEnvtestAndGitHubRepoTokensRetainedAcrossRestart(t *testing.T) {
 		t.Fatalf("create ConfigMap: %v", err)
 	}
 
-	tokCR := &computev1alpha1.GitHubRepoToken{
+	tokCR := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo-tok-1", Namespace: ns},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "biz-r1"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "repo-tok-1-secret",
 		},
 	}
 	if err := emu1.Client.Create(ctx, tokCR); err != nil {
 		_ = emu1.Stop()
-		t.Fatalf("create GitHubRepoToken: %v", err)
+		t.Fatalf("create RepositoryToken: %v", err)
 	}
 
 	waitForCondition(t, 15*time.Second, func() (bool, string) {
-		var cur computev1alpha1.GitHubRepoToken
+		var cur computev1alpha1.RepositoryToken
 		if err := emu1.Client.Get(ctx, client.ObjectKeyFromObject(tokCR), &cur); err != nil {
 			return false, err.Error()
 		}
 		c := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
 		if c == nil || c.Status != metav1.ConditionTrue {
-			return false, "GitHubRepoToken not Ready yet"
+			return false, "RepositoryToken not Ready yet"
 		}
 		return true, ""
 	})
@@ -144,13 +145,13 @@ func TestEnvtestAndGitHubRepoTokensRetainedAcrossRestart(t *testing.T) {
 	}
 
 	waitForCondition(t, 15*time.Second, func() (bool, string) {
-		var cur computev1alpha1.GitHubRepoToken
+		var cur computev1alpha1.RepositoryToken
 		if err := emu2.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: "repo-tok-1"}, &cur); err != nil {
 			return false, err.Error()
 		}
 		c := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
 		if c == nil || c.Status != metav1.ConditionTrue {
-			return false, "retained GitHubRepoToken not Ready after restart"
+			return false, "retained RepositoryToken not Ready after restart"
 		}
 		sec, err := emu2.Clientset.CoreV1().Secrets(ns).Get(ctx, "repo-tok-1-secret", metav1.GetOptions{})
 		if err != nil {
@@ -269,17 +270,18 @@ func TestKagentResourcesRetainedAcrossRestart(t *testing.T) {
 		},
 	})
 
-	tokCR := &computev1alpha1.GitHubRepoToken{
+	tokCR := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo-tok-1", Namespace: ns},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "biz-r1"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "repo-tok-1-secret",
 		},
 	}
 	if err := emu1.Client.Create(ctx, tokCR); err != nil {
 		_ = emu1.Stop()
-		t.Fatalf("create GitHubRepoToken: %v", err)
+		t.Fatalf("create RepositoryToken: %v", err)
 	}
 
 	checkReady := func(c client.Client, gvk schema.GroupVersionKind, name string) (bool, string) {
@@ -311,13 +313,13 @@ func TestKagentResourcesRetainedAcrossRestart(t *testing.T) {
 		if ok, msg := checkReady(emu1.Client, agentGVK, "demo-agent"); !ok {
 			return false, msg
 		}
-		var cur computev1alpha1.GitHubRepoToken
+		var cur computev1alpha1.RepositoryToken
 		if err := emu1.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: "repo-tok-1"}, &cur); err != nil {
 			return false, err.Error()
 		}
 		c := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
 		if c == nil || c.Status != metav1.ConditionTrue {
-			return false, "GitHubRepoToken not Ready"
+			return false, "RepositoryToken not Ready"
 		}
 		return true, ""
 	})
@@ -355,7 +357,7 @@ func TestKagentResourcesRetainedAcrossRestart(t *testing.T) {
 		}
 	}
 
-	// Verify EgressPolicy, Agent, and GitHubRepoToken are all present and Ready after restart with no Waypoint action.
+	// Verify EgressPolicy, Agent, and RepositoryToken are all present and Ready after restart with no Waypoint action.
 	waitForCondition(t, 30*time.Second, func() (bool, string) {
 		eg := &unstructured.Unstructured{}
 		eg.SetGroupVersionKind(egressGVK)
@@ -365,13 +367,13 @@ func TestKagentResourcesRetainedAcrossRestart(t *testing.T) {
 		if ok, msg := checkReady(emu2.Client, agentGVK, "demo-agent"); !ok {
 			return false, msg
 		}
-		var cur computev1alpha1.GitHubRepoToken
+		var cur computev1alpha1.RepositoryToken
 		if err := emu2.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: "repo-tok-1"}, &cur); err != nil {
-			return false, "GitHubRepoToken missing: " + err.Error()
+			return false, "RepositoryToken missing: " + err.Error()
 		}
 		c := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
 		if c == nil || c.Status != metav1.ConditionTrue {
-			return false, "GitHubRepoToken not Ready after restart"
+			return false, "RepositoryToken not Ready after restart"
 		}
 		return true, ""
 	})

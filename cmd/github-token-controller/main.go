@@ -22,7 +22,7 @@ func main() {
 		appID      = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID")
 		keyFile    = flag.String("github-app-key-file", os.Getenv("GITHUB_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM")
 		apiURL     = flag.String("github-api-url", "https://api.github.com", "GitHub REST API base URL")
-		namespace  = flag.String("namespace", "", "Optional namespace to scope GitHubRepoToken watches")
+		namespace  = flag.String("namespace", "", "Optional namespace to scope RepositoryToken watches")
 		interval   = flag.Duration("interval", 15*time.Second, "Reconcile/renewal poll interval")
 	)
 	flag.Parse()

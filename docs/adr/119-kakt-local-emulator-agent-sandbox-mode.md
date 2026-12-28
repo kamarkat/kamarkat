@@ -181,3 +181,89 @@ To support long-running product development and agent-loop testing cleanly witho
 - **Declared state:** `gitea:` declares users, organisations, repositories and access tokens. What is missing is created on `up` and `apply`; nothing is ever deleted. Tokens and the administrator's password are in `0600` files, and tokens stay valid across restarts.
 - **State:** `<stateDir>/gitea/data/` survives `down` and `up`, and is part of disk snapshots and backups (ADR-125 §3).
 - **Limits:** it has no Actions runner, and it is refused on `substrate: k3s`.
+
+## Amendment (2026-12-25, Proposed): Gitea is the default repository host, with a contained runner
+
+Git hosting is a platform capability (ADR-126). In the emulator, `capabilities.gitea` provides it by default; the
+GitHub stand-in, and remote GitHub, are chosen explicitly.
+
+### 1. The default host
+
+- A repository a product provisions is on Gitea unless the product names `github` for it (ADR-126 §1). The host
+  is recorded with the repository; nothing switches it implicitly.
+- Repositories, deploy tokens and webhooks are created on demand through Gitea's API by the product's machine
+  identity and Kamarkat's credential lifecycle (ADR-126 §3), in addition to `gitea:`'s declared state.
+- The git proxy forwards to Gitea for a Gitea repository.
+
+### 2. Branch protection that makes a merge safe
+
+For a protected branch, the product sets Gitea's own controls (ADR-126 §4):
+- required status checks (`EnableStatusCheck`, `StatusCheckContexts`) naming every required check;
+- `BlockOnOutdatedBranch`.
+
+The required checks run on the pull request's exact head commit. A change to the base makes the pull request
+outdated: it cannot merge until its head is updated and the required checks pass again on the new head. A
+pull request that merges is therefore current with its base and has passed every required check on the commit
+it merges. This is the merge-safety contract at Gitea 28.5.0; nothing computes or gates on a separate merge
+result.
+
+### 3. Each Actions job runs as a Job-mode EphemeralJob
+
+Gitea Actions jobs run on Kamarkat's existing job compute, not on a runner beside the Gitea server and not in a
+containment of their own.
+- **One EphemeralJob per job** (ADR-052, Job mode, as the app build already runs): it starts a pinned runner
+  registered for that one job, runs the job, and ends; the EphemeralJob and its files are destroyed whatever the
+  outcome.
+- **Containment is ADR-106's and isolation ADR-107's**, unchanged: a dedicated root filesystem, no host home
+  directory, no Docker socket, egress only through the job's policy. In the emulator, kakt runs the EphemeralJob
+  with its Actor containment.
+- **Credentials:** the job holds only Gitea's job token for its repository and run. Nothing persists between
+  jobs.
+- **Pinned and offline:** the runner binary and every action a job uses are pinned and served from the
+  instance's caches; a job never fetches an unpinned action.
+- **Version:** `gitea-runner` 6.2.1, registered with `--ephemeral` and a `:host` label, so its steps run in the
+  EphemeralJob's containment. Fetched by its GPG-signed checksums; a validation runs a job against Gitea 28.5.0
+  as the first delivery step (ADR-126 §4).
+- The GitHub stand-in's workflow steps run the same way, in a Job-mode EphemeralJob per job. Its present
+  execution of steps as unrestricted host shells is replaced.
+
+### 3a. Secrets are encrypted at rest
+
+The emulator's `kube-apiserver` encrypts Secrets at rest (`--encryption-provider-config`) with a per-instance
+key held in a `0600` file beside the instance state, so a copied `etcd` directory or snapshot exposes no
+credential. Clusters encrypt with KMS v2 (ADR-100, ADR-105); the emulator runs neither OpenBao nor ESO, and the
+Secret is the same delivery contract (ADR-126 §3).
+
+### 3b. The artefact signer stands alone
+
+ADR-123 §4a's signer (the per-instance key and `POST /v1/sign`) runs whenever the OCI registry runs, not only
+with `capabilities.analytics`, so business releases are signed by the same signer (waypoint ADR-069 §5a).
+
+### 3c. Previews open in the person's browser
+
+The preview host is the one listener a person's browser opens, so it serves HTTP on loopback, a secure
+context to the browser (ADR-108, amendment 2026-12-25). It is listening before the preview operator starts, so
+each preview link carries its port. Every other listener keeps the instance's TLS, and no host trust store
+changes.
+
+### 3d. The emulator's identity provider covers staff and machine callers only
+
+kakt's in-process issuer serves what the platform's identity provider serves to staff and machine callers:
+discovery, JWKS, client-credentials tokens for declared callers, minted test tokens, and the local person the
+gateway injects on `inject` routes. It holds no application's end users. An application whose apps have their own
+users (a business's customers, ADR-094 amendment 2026-12-25) keeps them itself: its identity library runs in its
+own process on its own database, exactly as on a cluster, and kakt runs, fetches and emulates nothing for it. The
+application's app route is declared `auth: none` with `appHosts` (ADR-108 amendment 2026-12-25), so the gateway
+never presents the local person to the application on a request from an app host.
+
+### 4. Acceptance criteria
+
+1. With no `github` choice, a new repository is on Gitea; with `github`, on the stand-in.
+2. A pull request whose head fails a required check cannot merge; one whose base moved cannot merge until
+   updated and passing again.
+3. A job cannot read the host's home directory, open a Docker socket, or reach a host its policy does not allow;
+   its files are gone after it ends; a second job sees nothing of the first.
+4. The runner and every action a job uses resolve from the instance's caches with the network to the internet
+   closed.
+5. The `etcd` data directory holds no Secret value in plaintext.
+6. A business release is signed and its attestation verified with `capabilities.analytics` off.

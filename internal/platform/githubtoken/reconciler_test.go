@@ -43,18 +43,19 @@ func TestClusterReconcilerLifecycle(t *testing.T) {
 	}
 	k8sClient := ctrlfake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&computev1alpha1.GitHubRepoToken{}).
+		WithStatusSubresource(&computev1alpha1.RepositoryToken{}).
 		Build()
 	clientset := k8sfake.NewSimpleClientset()
 
 	minter := &stubMinter{ttl: 3 * time.Minute} // <= 5m renewal lead triggers renewal on next pass
 	rec := &Reconciler{K8s: k8sClient, Clientset: clientset, Minter: minter}
 
-	decl := &computev1alpha1.GitHubRepoToken{
+	decl := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "biz-tok", Namespace: "ns1", Generation: 1},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "biz"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "biz"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "biz-secret",
 		},
 	}
@@ -95,11 +96,12 @@ func TestClusterReconcilerLifecycle(t *testing.T) {
 
 	// AppNotInstalled reports Ready=False and writes no Secret.
 	minter.err = &MintError{Reason: "AppNotInstalled", Message: "not installed"}
-	bad := &computev1alpha1.GitHubRepoToken{
+	bad := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "bad-tok", Namespace: "ns1", Generation: 1},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "missing"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "missing"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
 			SecretName:  "bad-secret",
 		},
 	}
@@ -109,7 +111,7 @@ func TestClusterReconcilerLifecycle(t *testing.T) {
 	if err := rec.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("ReconcileOnce #4: %v", err)
 	}
-	var gotBad computev1alpha1.GitHubRepoToken
+	var gotBad computev1alpha1.RepositoryToken
 	_ = k8sClient.Get(ctx, client.ObjectKeyFromObject(bad), &gotBad)
 	if cond := meta.FindStatusCondition(gotBad.Status.Conditions, "Ready"); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "AppNotInstalled" {
 		t.Fatalf("expected Ready=False AppNotInstalled, got %+v", gotBad.Status.Conditions)

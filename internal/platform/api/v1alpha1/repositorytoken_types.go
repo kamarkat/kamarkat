@@ -4,47 +4,59 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// GitHubRepoToken declares a repository-scoped GitHub App installation token
-// renewed into a Kubernetes Secret in the declaration's namespace.
+// RepositoryToken declares one repository's credential for one permission, on the repository's host, renewed
+// into a Kubernetes Secret in the declaration's namespace (ADR-126 §3): a GitHub App installation token on
+// `github`, a deploy token on `gitea`.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=ghrt
+// +kubebuilder:resource:shortName=rtok
 // +kubebuilder:printcolumn:name="Owner",type=string,JSONPath=`.spec.repository.owner`
 // +kubebuilder:printcolumn:name="Repo",type=string,JSONPath=`.spec.repository.name`
 // +kubebuilder:printcolumn:name="Contents",type=string,JSONPath=`.spec.permissions.contents`
 // +kubebuilder:printcolumn:name="Secret",type=string,JSONPath=`.spec.secretName`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
-type GitHubRepoToken struct {
+type RepositoryToken struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   GitHubRepoTokenSpec   `json:"spec,omitempty"`
-	Status GitHubRepoTokenStatus `json:"status,omitempty"`
+	Spec   RepositoryTokenSpec   `json:"spec,omitempty"`
+	Status RepositoryTokenStatus `json:"status,omitempty"`
 }
 
-// GitHubRepoTokenSpec declares the target repository, permissions, and destination Secret.
-type GitHubRepoTokenSpec struct {
-	// Repository identifies the single GitHub repository this token may access.
-	Repository GitHubRepoRef `json:"repository"`
+// RepositoryTokenSpec declares the target repository, permissions, and destination Secret.
+type RepositoryTokenSpec struct {
+	// Host is the repository's host, recorded with the repository and never inferred (ADR-126 §1).
+	// +kubebuilder:validation:Enum=gitea;github
+	Host string `json:"host"`
+
+	// Repository identifies the single repository this token may access, on Host.
+	Repository RepositoryRef `json:"repository"`
 
 	// Permissions restricts the GitHub App installation token. Only `contents`
 	// (`read` or `write`) is granted; no other permission is requested.
-	Permissions GitHubRepoTokenPermissions `json:"permissions"`
+	Permissions RepositoryTokenPermissions `json:"permissions"`
 
 	// SecretName is the Kubernetes Secret in this namespace that receives
 	// `token` and `basic` (`base64("x-access-token:" + token)`).
 	// +kubebuilder:validation:MinLength=1
 	SecretName string `json:"secretName"`
 
-	// AgentSelector restricts which Agents may use this token through the git egress proxy.
-	// When unset, no Agent is entitled to use this token.
-	// +optional
-	AgentSelector *metav1.LabelSelector `json:"agentSelector,omitempty"`
+	// Authorizer names the application's authorizer store and pinned model the git proxy checks every request
+	// against (ADR-126 §2, ADR-121). The token carries no entitlement of its own.
+	Authorizer RepositoryTokenAuthorizer `json:"authorizer"`
 }
 
-// GitHubRepoRef identifies a single GitHub repository by owner and name.
-type GitHubRepoRef struct {
+// RepositoryTokenAuthorizer is where the git proxy asks who may use a repository.
+type RepositoryTokenAuthorizer struct {
+	// +kubebuilder:validation:MinLength=1
+	StoreID string `json:"storeId"`
+	// +kubebuilder:validation:MinLength=1
+	ModelID string `json:"modelId"`
+}
+
+// RepositoryRef identifies a single GitHub repository by owner and name.
+type RepositoryRef struct {
 	// Owner is the GitHub organization or user owning the repository.
 	// +kubebuilder:validation:MinLength=1
 	Owner string `json:"owner"`
@@ -54,22 +66,26 @@ type GitHubRepoRef struct {
 	Name string `json:"name"`
 }
 
-// GitHubRepoTokenPermissions specifies the granted permissions.
-type GitHubRepoTokenPermissions struct {
+// RepositoryTokenPermissions specifies the granted permissions.
+type RepositoryTokenPermissions struct {
 	// Contents grants `read` or `write` access to repository contents.
 	// +kubebuilder:validation:Enum=read;write
 	Contents string `json:"contents"`
 }
 
-// GitHubRepoTokenStatus reports whether the Secret is current and any failure reason.
-type GitHubRepoTokenStatus struct {
+// RepositoryTokenStatus reports whether the Secret is current and any failure reason.
+type RepositoryTokenStatus struct {
 	// ObservedGeneration is the metadata.generation last processed.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// InstallationID is the GitHub App installation ID used for this repository.
+	// InstallationID is the GitHub App installation ID used for this repository (`github`).
 	// +optional
 	InstallationID int64 `json:"installationId,omitempty"`
+
+	// DeployKeyID is the Gitea deploy token currently issued for this declaration (`gitea`).
+	// +optional
+	DeployKeyID int64 `json:"deployKeyId,omitempty"`
 
 	// ExpiresAt is when the currently issued installation token expires.
 	// +optional
@@ -87,15 +103,15 @@ type GitHubRepoTokenStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// GitHubRepoTokenList is a list of GitHubRepoToken.
+// RepositoryTokenList is a list of RepositoryToken.
 //
 // +kubebuilder:object:root=true
-type GitHubRepoTokenList struct {
+type RepositoryTokenList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []GitHubRepoToken `json:"items"`
+	Items           []RepositoryToken `json:"items"`
 }
 
 func init() {
-	SchemeBuilder.Register(&GitHubRepoToken{}, &GitHubRepoTokenList{})
+	SchemeBuilder.Register(&RepositoryToken{}, &RepositoryTokenList{})
 }

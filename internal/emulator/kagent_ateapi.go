@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -101,15 +102,46 @@ type ateSnapshotRecord struct {
 }
 
 type actorProcHandle struct {
-	cmd          *exec.Cmd
-	pgid         int
-	grpcPort     int
-	readyzPort   int
-	httpPort     int
+	cmd        *exec.Cmd
+	pgid       int
+	grpcPort   int
+	readyzPort int
+	httpPort   int
+	// rootfs is the Actor's root: its private ports are recorded under run/kakt/ports (actor_shim.go).
+	rootfs       string
 	ctrlProxySrv *http.Server
 	egressSrv    *http.Server
 	logs         *podLogSink
 	done         chan struct{}
+}
+
+// hostPort is where a port of the Actor is served on the host: the substrate's own ports (80, 8080, 8081) on the
+// ports kakt assigned, any other port on the one its listener was given in the Actor's private port space, as a
+// pod's network namespace serves every port it listens on. A port nothing listens on is an error naming it.
+func (p *actorProcHandle) hostPort(port int) (int, error) {
+	switch port {
+	case 80:
+		return p.grpcPort, nil
+	case 8080:
+		return p.httpPort, nil
+	case 8081:
+		return p.readyzPort, nil
+	}
+	if port <= 0 || port > 65535 {
+		return 0, fmt.Errorf("port %d is not a TCP port", port)
+	}
+	raw, err := os.ReadFile(filepath.Join(p.rootfs, "run", "kakt", "ports", strconv.Itoa(port)))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("nothing in the Actor listens on port %d", port)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("reading the Actor's port %d: %w", port, err)
+	}
+	real, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || real <= 0 || real > 65535 {
+		return 0, fmt.Errorf("the Actor's port %d record %q is not a port", port, strings.TrimSpace(string(raw)))
+	}
+	return real, nil
 }
 
 func (p *actorProcHandle) running() bool {
@@ -964,7 +996,7 @@ func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActo
 	rec.NextSnapGen = gen
 	snapDir := filepath.Join(b.sup.dir, "ateapi", "snapshots", ns, actorName, snapID)
 	_ = os.RemoveAll(snapDir)
-	if err := copyTree(filepath.Join(rec.RootfsDir, "data"), snapDir); err != nil {
+	if err := copyTreeSkipping(filepath.Join(rec.RootfsDir, "data"), snapDir, snapshotDerivedDirs); err != nil {
 		return nil, status.Errorf(codes.Internal, "capturing actor snapshot: %v", err)
 	}
 	uri := fmt.Sprintf("snap://%s/%s/%s", ns, actorName, snapID)
@@ -977,12 +1009,38 @@ func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActo
 		Owner:      ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR,
 		CreateTime: time.Now(),
 	})
+	// Only the latest snapshot is ever restored (RevertActor, a resume after restart): each suspend copies the
+	// Actor's whole data, so the superseded copies are removed and an Actor keeps one however often it suspends.
+	for _, old := range rec.Snapshots[:len(rec.Snapshots)-1] {
+		if old.DataDir != "" {
+			_ = os.RemoveAll(old.DataDir)
+		}
+	}
+	rec.Snapshots = rec.Snapshots[len(rec.Snapshots)-1:]
 	syncActorStatusSnapshots(rec)
 	rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 	rec.Proto.Metadata.Version = b.nextVersionLocked()
 	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
 	b.persistActor(rec)
 	return &ateapipb.SuspendActorResponse{Actor: cloneActor(rec.Proto)}, nil
+}
+
+// snapshotDerivedDirs are the directories an Actor snapshot leaves out: installed dependencies, build output and
+// tool caches, which an install or a build brings back. Each suspend copies the Actor's whole data volume, so these
+// would otherwise make every session's snapshot gigabytes of package stores.
+var snapshotDerivedDirs = map[string]bool{
+	"node_modules": true,
+	".expo":        true,
+	".next":        true,
+	"dist":         true,
+	"build":        true,
+	"web-build":    true,
+	".cache":       true, // XDG cache home
+	"Caches":       true, // macOS cache home (~/Library/Caches), where pnpm keeps its metadata cache
+	"pnpm-home":    true, // PNPM_HOME, which holds pnpm's package store
+	".turbo":       true,
+	"__pycache__":  true,
+	".venv":        true,
 }
 
 func (b *ateapiBridge) RevertActor(_ context.Context, req *ateapipb.RevertActorRequest) (*ateapipb.RevertActorResponse, error) {
@@ -1370,6 +1428,12 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	_ = os.MkdirAll(actorHome, 0o755)
 	actorTmp := filepath.Join(rootfs, "tmp")
 	_ = os.MkdirAll(actorTmp, 0o755)
+	// The Actor's private ports (actor_shim.go) belong to its processes: a new start records its own.
+	if err := os.RemoveAll(filepath.Join(rootfs, "run", "kakt", "ports")); err != nil {
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, fmt.Errorf("clearing Actor private ports: %w", err)
+	}
 	if hostHome != "" {
 		envMap["KAKT_HOST_HOME"] = hostHome
 	}
@@ -1377,6 +1441,13 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	envMap["TMPDIR"] = actorTmp
 	envMap["TMP"] = actorTmp
 	envMap["TEMP"] = actorTmp
+	runtimeDir, rErr := actorRuntimeDir(rootfs)
+	if rErr != nil {
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, rErr
+	}
+	envMap["XDG_RUNTIME_DIR"] = runtimeDir
 	envMap["AWS_EC2_METADATA_DISABLED"] = "true"
 	envMap["AWS_SHARED_CREDENTIALS_FILE"] = filepath.Join(rootfs, "run", "kagent", "aws", "credentials")
 	envMap["AWS_CONFIG_FILE"] = filepath.Join(rootfs, "run", "kagent", "aws", "config")
@@ -1426,6 +1497,10 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	delete(envMap, "no_proxy")
 
 	envMap[actorShimEnvKey()] = b.sup.resolved.ActorShimLib
+	// The shim presents cluster paths, but the host's file watching (FSEvents, inotify) watches real paths, so a watcher
+	// on /data or /workspace never hears a change. The watchers' own polling modes, as dev containers set them.
+	envMap["CHOKIDAR_USEPOLLING"] = "true"
+	envMap["WATCHPACK_POLLING"] = "true"
 	if b.sup.resolved.UnsipRoot != "" {
 		envMap["KAKT_UNSIP_ROOT"] = b.sup.resolved.UnsipRoot
 	}
@@ -1438,6 +1513,8 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		envMap["KAKT_NPM_REGISTRY"] = npmURL
 		envMap["npm_config_registry"] = npmURL
 		envMap["NPM_CONFIG_REGISTRY"] = npmURL
+		// Corepack (the pnpm and yarn shims node ships) reads its own variable for the same registry.
+		envMap["COREPACK_NPM_REGISTRY"] = npmURL
 	}
 	envMap["KAKT_ACTOR_GRPC_PORT"] = strconv.Itoa(grpcPort)
 	envMap["KAKT_ACTOR_READYZ_PORT"] = strconv.Itoa(readyzPort)
@@ -1528,6 +1605,7 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	done := make(chan struct{})
 	go func() {
 		_, _ = cmd.Process.Wait()
+		_ = os.Remove(runtimeDir)
 		close(done)
 	}()
 
@@ -1538,6 +1616,7 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		grpcPort:     grpcPort,
 		readyzPort:   readyzPort,
 		httpPort:     httpPort,
+		rootfs:       rootfs,
 		ctrlProxySrv: ctrlProxySrv,
 		egressSrv:    egressSrv,
 		logs:         logSink,
@@ -1715,6 +1794,11 @@ func (b *ateapiBridge) startActorEgressProxy(atespace, actorName, actorUID strin
 	return "http://" + ln.Addr().String(), srv, nil
 }
 
+// isEmulatorNPMRegistry reports whether host:port is the emulator's npm registry, the one Actors are given.
+func (b *ateapiBridge) isEmulatorNPMRegistry(host string, port int) bool {
+	return (host == "127.0.0.1" || host == "localhost") && b.sup.npmRegistry != nil && port == b.sup.npmRegistry.Port()
+}
+
 func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Request, atespace, actorName, actorUID string, baseTransport *http.Transport) {
 	targetURL := r.URL
 	scheme := strings.ToLower(targetURL.Scheme)
@@ -1729,7 +1813,7 @@ func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	npmBypass := scheme == "http" && (host == "127.0.0.1" || host == "localhost") && b.sup.npmRegistry != nil && portNum == b.sup.npmRegistry.Port()
+	npmBypass := scheme == "http" && b.isEmulatorNPMRegistry(host, portNum)
 	cloned := r.Clone(r.Context())
 	cloned.RequestURI = ""
 	stripHopByHopHeaders(cloned.Header)
@@ -1742,6 +1826,12 @@ func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Req
 		}
 		b.applyEgressHeaderReplacements(r.Context(), atespace, actorName, actorUID, rule, cloned.Header)
 	}
+	if linked, ok, lErr := b.linkedActorAddr(r.Context(), host, portNum); lErr != nil {
+		http.Error(w, lErr.Error(), http.StatusBadGateway)
+		return
+	} else if ok {
+		cloned.URL.Host = linked
+	}
 
 	resp, err := baseTransport.RoundTrip(cloned)
 	if err != nil {
@@ -1750,6 +1840,39 @@ func (b *ateapiBridge) handleActorHTTPForward(w http.ResponseWriter, r *http.Req
 	}
 	defer resp.Body.Close()
 	copyHTTPResponse(w, resp)
+}
+
+// LinkedActorDomain names Actors for one another (Kamarkat ADR-106 §4a): an
+// Actor reaches another Actor's declared port at <name>.<atespace>.<domain>,
+// only where its EgressPolicy allows that hostname and port. The platform
+// routes it, resuming the target, so the caller holds no credential.
+const LinkedActorDomain = "actors.kakt.internal"
+
+// linkedActorAddr is the host address serving host:port when host names an
+// Actor; ok is false for any other host.
+func (b *ateapiBridge) linkedActorAddr(ctx context.Context, host string, port int) (string, bool, error) {
+	rest, isActor := strings.CutSuffix(host, "."+LinkedActorDomain)
+	if !isActor {
+		return "", false, nil
+	}
+	name, atespace, hasDot := strings.Cut(rest, ".")
+	if !hasDot || name == "" || atespace == "" || strings.Contains(atespace, ".") {
+		return "", false, fmt.Errorf("%s is not <actor>.<atespace>.%s", host, LinkedActorDomain)
+	}
+	if _, err := b.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name}}); err != nil {
+		return "", false, fmt.Errorf("resuming linked Actor %s/%s: %w", atespace, name, err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec := b.actors[keyNSName(atespace, name)]
+	if rec == nil || rec.Proc == nil {
+		return "", false, fmt.Errorf("linked Actor %s/%s has no running process", atespace, name)
+	}
+	hostPort, err := rec.Proc.hostPort(port)
+	if err != nil {
+		return "", false, fmt.Errorf("linked Actor %s/%s: %w", atespace, name, err)
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(hostPort)), true, nil
 }
 
 func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Request, atespace, actorName, actorUID string, baseTransport *http.Transport) {
@@ -1763,6 +1886,13 @@ func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Req
 		portNum = 443
 	}
 
+	// The emulator's own npm registry, which every Actor is given as npm_config_registry: reached as on the forward path,
+	// with no policy rule, also when a client tunnels plain HTTP through CONNECT (Node's fetch, and so corepack, does).
+	if b.isEmulatorNPMRegistry(strings.ToLower(host), portNum) {
+		tunnelConnect(w, net.JoinHostPort(host, strconv.Itoa(portNum)))
+		return
+	}
+
 	pol := b.currentActorPolicy(atespace, actorName)
 	// A CONNECT request arrives for https:// or for gRPC/HTTP clients tunneling cleartext HTTP (h2c) via HTTP_PROXY.
 	rule, allowed := matchEgressRule(pol, "https", strings.ToLower(host), portNum)
@@ -1773,6 +1903,13 @@ func (b *ateapiBridge) handleActorConnectMITM(w http.ResponseWriter, r *http.Req
 	}
 	if !allowed {
 		http.Error(w, fmt.Sprintf("egress CONNECT blocked by Actor EgressPolicy for %s:%d", host, portNum), http.StatusForbidden)
+		return
+	}
+	if linked, ok, lErr := b.linkedActorAddr(r.Context(), strings.ToLower(host), portNum); lErr != nil {
+		http.Error(w, lErr.Error(), http.StatusBadGateway)
+		return
+	} else if ok {
+		tunnelConnect(w, linked)
 		return
 	}
 
@@ -2263,22 +2400,30 @@ func (b *ateapiBridge) serveRouterHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The port to reach on the Actor (the substrate ingress's X-Ate-Target-Port), its gRPC port when unnamed.
+	wanted := 80
+	if raw := strings.TrimSpace(r.Header.Get("x-ate-target-port")); raw != "" {
+		p, perr := strconv.Atoi(raw)
+		if perr != nil {
+			http.Error(w, fmt.Sprintf("x-ate-target-port %q is not a port", raw), http.StatusBadRequest)
+			return
+		}
+		wanted = p
+	}
 	b.mu.Lock()
 	rec := b.actors[keyNSName(atespace, actorName)]
-	var targetPort int
-	if rec != nil && rec.Proc != nil {
-		switch strings.TrimSpace(r.Header.Get("x-ate-target-port")) {
-		case "8080":
-			targetPort = rec.Proc.httpPort
-		case "8081":
-			targetPort = rec.Proc.readyzPort
-		default:
-			targetPort = rec.Proc.grpcPort
-		}
+	var proc *actorProcHandle
+	if rec != nil {
+		proc = rec.Proc
 	}
 	b.mu.Unlock()
-	if targetPort <= 0 {
+	if proc == nil {
 		http.Error(w, fmt.Sprintf("actor %s/%s has no active port", atespace, actorName), http.StatusServiceUnavailable)
+		return
+	}
+	targetPort, perr := proc.hostPort(wanted)
+	if perr != nil {
+		http.Error(w, fmt.Sprintf("actor %s/%s: %v", atespace, actorName, perr), http.StatusServiceUnavailable)
 		return
 	}
 
@@ -3364,6 +3509,26 @@ func signS3RequestSigV4(req *http.Request, accessKey, secretKey, region string) 
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		accessKey, scope, signedHeaders, sig,
 	))
+}
+
+// actorRuntimeDir gives the Actor its XDG_RUNTIME_DIR: a private folder for sockets and runtime files, as a
+// login gives each Linux user /run/user/<uid>. Its contents live in the Actor's rootfs (contained and cleaned with
+// it); the path the Actor is given is a short link to it, because a Unix socket path is limited to 103 bytes on
+// macOS and the rootfs alone is longer. The link is named from the rootfs, so a restart of the Actor replaces it.
+func actorRuntimeDir(rootfs string) (string, error) {
+	target := filepath.Join(rootfs, "run", "user")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		return "", fmt.Errorf("creating Actor runtime dir: %w", err)
+	}
+	sum := sha256.Sum256([]byte(rootfs))
+	link := filepath.Join("/tmp", "kakt-rt-"+hex.EncodeToString(sum[:])[:12])
+	if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("replacing Actor runtime dir link %s: %w", link, err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		return "", fmt.Errorf("linking Actor runtime dir %s: %w", link, err)
+	}
+	return link, nil
 }
 
 func canonicalSandboxPath(p string) string {

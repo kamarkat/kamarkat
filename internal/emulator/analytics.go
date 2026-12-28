@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"io/fs"
 	"net"
@@ -96,21 +97,21 @@ type AnalyticsSupervisor struct {
 	registry     analytics.Registry
 	registryPath string
 	statusToken  string
-	trust        analytics.TrustPolicy
-	store        *analytics.MemStore
+	trust        artefacttrust.TrustPolicy
+	store        *artefacttrust.MemStore
 	persistMu    sync.Mutex
 	dbtPassword  string
 	ingestPWFile string
 
-	procs       []*obsProc
-	servers     []*http.Server
-	cubeMu      sync.RWMutex
-	cubeProxy   http.Handler
-	loopCtx     context.Context
-	parentCtx   context.Context
-	runCtx      context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	procs     []*obsProc
+	servers   []*http.Server
+	cubeMu    sync.RWMutex
+	cubeProxy http.Handler
+	loopCtx   context.Context
+	parentCtx context.Context
+	runCtx    context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 
 	recMu   sync.Mutex
 	tokens  map[string]bool
@@ -365,30 +366,30 @@ func (s *AnalyticsSupervisor) startRegistryAndSignerWithPort(preferredPort int, 
 	if err != nil {
 		return err
 	}
-	keyID, err := analytics.KeyID(&key.PublicKey)
+	keyID, err := artefacttrust.KeyID(&key.PublicKey)
 	if err != nil {
 		return err
 	}
 	builders := map[string]bool{}
 	for _, b := range s.decl.Builders {
-		builders[analytics.BuilderWorkloadIDScheme+s.cfg.Namespace+"/"+s.saOf[b.Workload]] = true
+		builders[artefacttrust.BuilderWorkloadIDScheme+s.cfg.Namespace+"/"+s.saOf[b.Workload]] = true
 	}
-	repos := append([]analytics.RepositoryRule(nil), s.decl.SourceRepositories...)
+	repos := append([]artefacttrust.RepositoryRule(nil), s.decl.SourceRepositories...)
 	if s.cfg.Capabilities.GitHub {
-		repos = append(repos, analytics.RepositoryRule{
+		repos = append(repos, artefacttrust.RepositoryRule{
 			Host:            s.cfg.GitHub.EffectiveSourceHost(),
 			AnyOrganisation: true,
 		})
 	}
-	s.trust = analytics.TrustPolicy{PublicKey: &key.PublicKey, Builders: builders, Repositories: repos}
-	s.store = analytics.NewMemStore()
+	s.trust = artefacttrust.TrustPolicy{PublicKey: &key.PublicKey, Builders: builders, Repositories: repos}
+	s.store = artefacttrust.NewMemStore()
 	if raw, rErr := os.ReadFile(filepath.Join(s.dir, "memstore.json")); rErr == nil {
-		var memSnap analytics.MemStoreSnapshot
+		var memSnap artefacttrust.MemStoreSnapshot
 		if json.Unmarshal(raw, &memSnap) == nil {
 			s.store.Restore(memSnap)
 		}
 	}
-	signer := analytics.LocalSigner{Key: key, ID: keyID}
+	signer := artefacttrust.LocalSigner{Key: key, ID: keyID}
 
 	var ln net.Listener
 	if preferredPort > 0 {
@@ -401,13 +402,13 @@ func (s *AnalyticsSupervisor) startRegistryAndSignerWithPort(preferredPort int, 
 	}
 	s.RegistryHost = ln.Addr().String()
 	s.SigningURL = "http://" + s.RegistryHost
-	svc := &analytics.Service{
+	svc := &artefacttrust.Service{
 		Reviewer: analytics.KubeReviewer{Client: s.clientset},
-		Builders: func(id string) (analytics.BuilderApp, bool) {
+		Builders: func(id string) (artefacttrust.BuilderApp, bool) {
 			if !builders[id] {
-				return analytics.BuilderApp{}, false
+				return artefacttrust.BuilderApp{}, false
 			}
-			return analytics.BuilderApp{App: s.cfg.AppID, Signer: signer}, true
+			return artefacttrust.BuilderApp{App: s.cfg.AppID, Signer: signer}, true
 		},
 		Store: s.store,
 		Host:  s.RegistryHost,
@@ -594,7 +595,7 @@ func (s *AnalyticsSupervisor) RestoreAndResume(ctx context.Context, srcDir strin
 		_ = os.MkdirAll(filepath.Join(s.dir, scratch), 0o700)
 	}
 	if raw, rErr := os.ReadFile(filepath.Join(s.dir, "memstore.json")); rErr == nil {
-		var memSnap analytics.MemStoreSnapshot
+		var memSnap artefacttrust.MemStoreSnapshot
 		if json.Unmarshal(raw, &memSnap) == nil && s.store != nil {
 			s.store.Restore(memSnap)
 		}
@@ -676,8 +677,8 @@ func (s *AnalyticsSupervisor) ApplyToApp(app AppSpec, podName string, target *Im
 		if b.Workload == app.Name {
 			target.Env[EnvAnalyticsRegistry] = s.RegistryHost
 			target.Env[EnvAnalyticsSigningURL] = s.SigningURL
-			target.Env[EnvAnalyticsSigningTokenFile] = filepath.Join(tokenDir, analytics.SigningAudience)
-			s.refreshToken(podName, sa, analytics.SigningAudience, target.Env[EnvAnalyticsSigningTokenFile])
+			target.Env[EnvAnalyticsSigningTokenFile] = filepath.Join(tokenDir, artefacttrust.SigningAudience)
+			s.refreshToken(podName, sa, artefacttrust.SigningAudience, target.Env[EnvAnalyticsSigningTokenFile])
 		}
 	}
 	return nil
@@ -738,13 +739,13 @@ func (s *AnalyticsSupervisor) AllowedAddrs() []string {
 
 // --- the reconciler's environment (analytics.Environment) ---
 
-func (s *AnalyticsSupervisor) Fetch(ctx context.Context, ref string) (analytics.Fetched, error) {
-	host, repo, digest, err := analytics.SplitArtefactRef(ref)
+func (s *AnalyticsSupervisor) Fetch(ctx context.Context, ref string) (artefacttrust.Fetched, error) {
+	host, repo, digest, err := artefacttrust.SplitArtefactRef(ref)
 	if err != nil {
-		return analytics.Fetched{}, err
+		return artefacttrust.Fetched{}, err
 	}
 	if host != s.RegistryHost {
-		return analytics.Fetched{}, fmt.Errorf("admission: %s is not the emulator's registry (%s)", host, s.RegistryHost)
+		return artefacttrust.Fetched{}, fmt.Errorf("admission: %s is not the emulator's registry (%s)", host, s.RegistryHost)
 	}
 	return analytics.FetchStored(ctx, s.store, s.cfg.AppID, repo, digest)
 }
@@ -800,7 +801,7 @@ func (s *AnalyticsSupervisor) Retire(_ context.Context, app, digest string) erro
 
 func (s *AnalyticsSupervisor) ProbeCubes(ctx context.Context, app, digest string) ([]string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.CubeURL+analytics.CubeMetaPath, nil)
-	req.Header.Set(analytics.HeaderAuthorization, s.statusToken)
+	req.Header.Set(artefacttrust.HeaderAuthorization, s.statusToken)
 	req.Header.Set(analytics.HeaderApp, app)
 	req.Header.Set(analytics.HeaderDigest, digest)
 	res, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
@@ -876,7 +877,7 @@ func (s *AnalyticsSupervisor) applyRaw(ctx context.Context) error {
 }
 
 func controlError(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
+	w.Header().Set(artefacttrust.HeaderContentType, artefacttrust.MediaTypeJSON)
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
@@ -923,7 +924,7 @@ func (s *AnalyticsSupervisor) ControlHandler() http.Handler {
 			controlError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
+		w.Header().Set(artefacttrust.HeaderContentType, artefacttrust.MediaTypeJSON)
 		_ = json.NewEncoder(w).Encode(map[string]string{"now": now.UTC().Format(time.RFC3339), "retentionBoundary": boundary})
 	})
 	return mux

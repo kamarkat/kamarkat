@@ -169,7 +169,17 @@ func (r *NPMRegistry) Handler() http.Handler {
 		}
 
 		pkg, err := url.PathUnescape(trimmed)
-		if err != nil || !isValidNPMPackageName(pkg) {
+		if err != nil {
+			http.Error(w, "invalid package name", http.StatusBadRequest)
+			return
+		}
+		// A version document: /<pkg>/<version-or-tag> (npm's registry API; Corepack resolves this way).
+		if !isValidNPMPackageName(pkg) {
+			if i := strings.LastIndex(pkg, "/"); i > 0 && isValidNPMPackageName(pkg[:i]) && pkg[i+1:] != "" &&
+				(req.Method == http.MethodGet || req.Method == http.MethodHead) {
+				r.handleGetVersion(w, req, pkg[:i], pkg[i+1:])
+				return
+			}
 			http.Error(w, "invalid package name", http.StatusBadRequest)
 			return
 		}
@@ -356,6 +366,38 @@ func (r *NPMRegistry) handleGetTarball(w http.ResponseWriter, req *http.Request,
 }
 
 func (r *NPMRegistry) handleGetPackument(w http.ResponseWriter, req *http.Request, pkg string) {
+	merged, status := r.packument(req, pkg)
+	if merged == nil {
+		writeNPMNotFound(w, status)
+		return
+	}
+	writeNPMJSON(w, req, merged)
+}
+
+// handleGetVersion serves one version's document, by version or dist-tag, from the same merged packument.
+func (r *NPMRegistry) handleGetVersion(w http.ResponseWriter, req *http.Request, pkg, ref string) {
+	merged, status := r.packument(req, pkg)
+	if merged == nil {
+		writeNPMNotFound(w, status)
+		return
+	}
+	versions, _ := merged["versions"].(map[string]any)
+	if tags, ok := merged["dist-tags"].(map[string]any); ok {
+		if v, ok := tags[ref].(string); ok {
+			ref = v
+		}
+	}
+	doc, ok := versions[ref].(map[string]any)
+	if !ok {
+		writeNPMNotFound(w, http.StatusNotFound)
+		return
+	}
+	writeNPMJSON(w, req, doc)
+}
+
+// packument is pkg's document: the upstream's, its tarballs served from here, with locally published
+// versions merged in; nil and the upstream's status when neither has it.
+func (r *NPMRegistry) packument(req *http.Request, pkg string) (map[string]any, int) {
 	baseURL := r.requestBaseURL(req)
 
 	r.mu.RLock()
@@ -363,16 +405,8 @@ func (r *NPMRegistry) handleGetPackument(w http.ResponseWriter, req *http.Reques
 	r.mu.RUnlock()
 
 	upstreamDoc, upstreamStatus := r.fetchUpstreamPackument(req, pkg)
-
 	if localDoc == nil && upstreamDoc == nil {
-		status := upstreamStatus
-		if status == 0 {
-			status = http.StatusNotFound
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"error":"Not found"}`))
-		return
+		return nil, upstreamStatus
 	}
 
 	merged := upstreamDoc
@@ -387,8 +421,20 @@ func (r *NPMRegistry) handleGetPackument(w http.ResponseWriter, req *http.Reques
 	if localDoc != nil {
 		r.reanchorLocalTarballs(merged, localDoc, baseURL, pkg)
 	}
+	return merged, http.StatusOK
+}
 
-	out, err := json.Marshal(merged)
+func writeNPMNotFound(w http.ResponseWriter, status int) {
+	if status == 0 || status == http.StatusOK {
+		status = http.StatusNotFound
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":"Not found"}`))
+}
+
+func writeNPMJSON(w http.ResponseWriter, req *http.Request, doc map[string]any) {
+	out, err := json.Marshal(doc)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

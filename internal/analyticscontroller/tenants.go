@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"sort"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,7 +49,7 @@ type Tenant struct {
 func (t Tenant) Builders() map[string]bool {
 	out := map[string]bool{}
 	for _, b := range t.Spec.Declaration.Builders {
-		out[analytics.BuilderWorkloadIDScheme+t.Spec.Namespace+"/"+t.Spec.ServiceAccounts[b.Workload]] = true
+		out[artefacttrust.BuilderWorkloadIDScheme+t.Spec.Namespace+"/"+t.Spec.ServiceAccounts[b.Workload]] = true
 	}
 	return out
 }
@@ -62,11 +63,11 @@ func (s TenantAnalyticsSpec) Check(cluster string) (analytics.Names, error) {
 		return analytics.Names{}, err
 	}
 	want := map[string][2]string{
-		"database":    {s.Database, n.Database()},
-		"roles.owner": {s.Roles.Owner, n.RawOwnerRole()},
+		"database":     {s.Database, n.Database()},
+		"roles.owner":  {s.Roles.Owner, n.RawOwnerRole()},
 		"roles.ingest": {s.Roles.Ingest, n.IngestRole()},
-		"roles.dbt":   {s.Roles.DBT, n.DBTRole()},
-		"roles.cube":  {s.Roles.Cube, n.CubeRole()},
+		"roles.dbt":    {s.Roles.DBT, n.DBTRole()},
+		"roles.cube":   {s.Roles.Cube, n.CubeRole()},
 	}
 	keys := make([]string, 0, len(want))
 	for k := range want {

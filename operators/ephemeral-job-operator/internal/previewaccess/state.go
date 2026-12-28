@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -32,7 +33,7 @@ const (
 // API server (ADR-108 §5).
 const (
 	IndexHost   = "status.host"
-	IndexTarget = "spec.target" // <jobRef>/<port>, for one-record-per-target
+	IndexTarget = "spec.target" // <target>/<port>, for one-record-per-target
 	IndexJobRef = "spec.jobRef"
 	// IndexEmbeddableBy is <appId>/<name> for each app a record names in
 	// spec.embeddableBy: how a sibling app's gateway finds it by name.
@@ -54,8 +55,33 @@ func EmbedKey(app, name string) string { return app + "/" + name }
 // codes endpoint accepts.
 const AppOriginAnnotation = "preview-access.kamarkat.io/app-origin"
 
-// TargetKey is the IndexTarget value of a record.
-func TargetKey(jobRef string, port int32) string { return fmt.Sprintf("%s/%d", jobRef, port) }
+// TargetKey is the IndexTarget value of a record: its one target and port.
+func TargetKey(spec computev1alpha1.PreviewAccessSpec) string {
+	if s := spec.StaticRef; s != nil {
+		return "static:" + s.Bucket + "/" + s.Prefix
+	}
+	if spec.ActorRef != nil {
+		return fmt.Sprintf("actor:%s/%s/%d", spec.ActorRef.Atespace, spec.ActorRef.Name, spec.Port)
+	}
+	return fmt.Sprintf("job:%s/%d", spec.JobRef, spec.Port)
+}
+
+// TargetName is a record's target as a person reads it.
+func TargetName(spec computev1alpha1.PreviewAccessSpec) string {
+	if s := spec.StaticRef; s != nil {
+		return "export " + s.Bucket + "/" + s.Prefix
+	}
+	if spec.ActorRef != nil {
+		return "Actor " + spec.ActorRef.Atespace + "/" + spec.ActorRef.Name
+	}
+	return "EphemeralJob " + spec.JobRef
+}
+
+// ActorRoutes reaches a Substrate Actor's port through atenet-router
+// (ADR-108 amendment 2026-12-25). ok is false when the Actor does not exist.
+type ActorRoutes interface {
+	Route(ctx context.Context, atespace, name string, port int32) (Target, bool, error)
+}
 
 // HostFor is a record's preview host. Derived from the record's UID, so it is
 // fixed for the record's whole life, survives restarts without being stored
@@ -68,6 +94,9 @@ func HostFor(uid types.UID, domain string) string {
 // Index is what the request path consults.
 type Index struct {
 	Client client.Reader // the manager's cache
+	// Actors reaches records that target an Actor. Nil where no router is
+	// configured: such a record's target lookup then fails, never proxies.
+	Actors ActorRoutes
 
 	mu    sync.Mutex
 	ended map[string]endedHost // tombstones: host -> where its embedders are, for refusal pages
@@ -174,6 +203,11 @@ func (x *Index) ByHost(ctx context.Context, host string) (*computev1alpha1.Previ
 	return &l.Items[0], nil
 }
 
+// Public reports whether rec admits every request (a published export), with no handoff and no cookie.
+func Public(rec *computev1alpha1.PreviewAccess) bool {
+	return rec.Spec.Access == computev1alpha1.AccessPublic
+}
+
 // Allowed reports whether subject may open rec.
 func Allowed(rec *computev1alpha1.PreviewAccess, subject string) bool {
 	return subject != "" && (rec.Spec.OwnerSubject == subject || slices.Contains(rec.Spec.SharedWith, subject))
@@ -184,9 +218,14 @@ func RecordEnded(rec *computev1alpha1.PreviewAccess, now time.Time) bool {
 	return rec.Spec.ExpiresAt != nil && !now.Before(rec.Spec.ExpiresAt.Time)
 }
 
-// Target is where a record's preview is served from, or why it cannot be.
+// Target is where a record's preview is served from.
 type Target struct {
-	Addr string // podIP:port, when serving
+	Addr string // host:port, when serving
+	// Scheme, Header and Transport are set for a target behind a router: the
+	// router's scheme, the headers it routes and admits by, and its transport.
+	Scheme    string
+	Header    http.Header
+	Transport http.RoundTripper
 }
 
 // Resolve finds the running sandbox behind rec. ok is false when the record is
@@ -195,6 +234,15 @@ type Target struct {
 func (x *Index) Resolve(ctx context.Context, rec *computev1alpha1.PreviewAccess) (Target, bool, error) {
 	if !meta.IsStatusConditionTrue(rec.Status.Conditions, "Ready") {
 		return Target{}, false, nil
+	}
+	if rec.Spec.StaticRef != nil {
+		return Target{}, false, fmt.Errorf("record %s/%s serves a static export, not a workload", rec.Namespace, rec.Name)
+	}
+	if a := rec.Spec.ActorRef; a != nil {
+		if x.Actors == nil {
+			return Target{}, false, fmt.Errorf("record %s/%s targets an Actor, and this service has no Actor router", rec.Namespace, rec.Name)
+		}
+		return x.Actors.Route(ctx, a.Atespace, a.Name, rec.Spec.Port)
 	}
 	var ej computev1alpha1.EphemeralJob
 	if err := x.Client.Get(ctx, client.ObjectKey{Namespace: rec.Namespace, Name: rec.Spec.JobRef}, &ej); err != nil {

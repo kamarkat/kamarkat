@@ -145,6 +145,8 @@ var durableStatePaths = []string{
 	"kagent/ateapi",
 	"kagent/secrets",
 	"observability/store",
+	// The key the API server encrypts Secrets in etcd with: restored etcd is unreadable without it.
+	SecretEncryptionFile,
 }
 
 // durableStateExcludes are the regenerated parts inside durableStatePaths.

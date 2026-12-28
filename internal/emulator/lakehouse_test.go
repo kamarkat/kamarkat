@@ -113,8 +113,8 @@ func makeTestTarGz(t *testing.T, files map[string]string) ([]byte, string) {
 
 func TestLakehouseArtifactsVerifyAndDetectTampering(t *testing.T) {
 	tarRaw, wantSHA := makeTestTarGz(t, map[string]string{
-		"olake":                                  "#!/bin/sh\necho olake\n",
-		"olake-iceberg-java-writer-0.0.1.jar":    "fake-jar-bytes",
+		"olake":                               "#!/bin/sh\necho olake\n",
+		"olake-iceberg-java-writer-0.0.1.jar": "fake-jar-bytes",
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(tarRaw)

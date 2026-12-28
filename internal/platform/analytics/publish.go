@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"net/http"
 	"os"
@@ -49,8 +50,8 @@ func Publish(ctx context.Context, r PublishRequest) (PublishResult, error) {
 		return PublishResult{}, err
 	}
 	client := &http.Client{Timeout: 2 * time.Minute}
-	oci := OCIClient{Base: "http://" + r.Registry, HTTP: client, TokenFile: r.TokenFile}
-	digest, err := oci.PushArtefact(ctx, r.Repository, layer)
+	oci := artefacttrust.OCIClient{Base: "http://" + r.Registry, HTTP: client, TokenFile: r.TokenFile}
+	digest, err := PushArtefact(ctx, oci, r.Repository, layer)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -58,13 +59,13 @@ func Publish(ctx context.Context, r PublishRequest) (PublishResult, error) {
 	if err != nil {
 		return PublishResult{}, fmt.Errorf("publish: reading the signing token: %w", err)
 	}
-	var body SignBody
+	var body artefacttrust.SignBody
 	body.Repository, body.Digest = r.Repository, digest
 	body.Source.URI, body.Source.GitCommit = r.SourceURI, r.GitCommit
 	b, _ := json.Marshal(body)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(r.SigningURL, "/")+SignPath, bytes.NewReader(b))
-	req.Header.Set(HeaderAuthorization, BearerPrefix+strings.TrimSpace(string(token)))
-	req.Header.Set(HeaderContentType, MediaTypeJSON)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(r.SigningURL, "/")+artefacttrust.SignPath, bytes.NewReader(b))
+	req.Header.Set(artefacttrust.HeaderAuthorization, artefacttrust.BearerPrefix+strings.TrimSpace(string(token)))
+	req.Header.Set(artefacttrust.HeaderContentType, artefacttrust.MediaTypeJSON)
 	res, err := client.Do(req)
 	if err != nil {
 		return PublishResult{}, err
@@ -80,16 +81,4 @@ func Publish(ctx context.Context, r PublishRequest) (PublishResult, error) {
 	}
 	out.Digest = digest
 	return out, nil
-}
-
-// SignBody is the signing endpoint's request: an artefact already in the
-// registry, and the source it was built from. The builder identity is the
-// authenticated caller, never a field.
-type SignBody struct {
-	Repository string `json:"repository"`
-	Digest     string `json:"digest"`
-	Source     struct {
-		URI       string `json:"uri"`
-		GitCommit string `json:"gitCommit"`
-	} `json:"source"`
 }

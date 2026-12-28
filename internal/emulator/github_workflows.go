@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -299,7 +300,12 @@ func (g *GitHubServer) launchWorkflowRun(repo *ghRepository, wfPath string, wf g
 	g.mu.Unlock()
 
 	g.emitWorkflowWebhook("requested", repo, run)
+	g.executeAndRecordRun(repo, wf, run, ev)
+}
 
+// executeAndRecordRun runs a workflow run's jobs in the background and records its conclusion, jobs and check runs,
+// then sends the `completed` webhook: for a new run and for a re-run of a recorded one alike.
+func (g *GitHubServer) executeAndRecordRun(repo *ghRepository, wf ghWorkflowFile, run *ghWorkflowRun, ev ghRunTriggerEvent) {
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
@@ -956,4 +962,75 @@ func copyStringMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// handleRerunWorkflowRun re-runs a completed workflow run, as GitHub's `POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun`:
+// the same run, its next attempt, on the commit and workflow version of its original event. A pull_request run's event
+// is its pull request's merge ref, which must still merge the run's head; a run that is still in progress, or whose pull
+// request has moved on, is refused.
+func (g *GitHubServer) handleRerunWorkflowRun(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	runID, _ := strconv.ParseInt(r.PathValue("runId"), 10, 64)
+	g.mu.RLock()
+	run := g.runs[runID]
+	var pr *ghPullRequest
+	if run != nil {
+		for _, p := range g.pulls[strings.ToLower(repo.FullName)] {
+			if p.Number == run.PRNumber {
+				pr = p
+			}
+		}
+	}
+	g.mu.RUnlock()
+	if run == nil || !strings.EqualFold(run.RepoFull, repo.FullName) {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if run.Status != "completed" {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "This workflow is already running"})
+		return
+	}
+	if run.Event != "pull_request" || pr == nil {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("re-running a %s run is not supported by the emulator", run.Event)})
+		return
+	}
+	mergeRef := fmt.Sprintf("refs/pull/%d/merge", pr.Number)
+	parents, err := g.gitStdout(repo.BareDir, "rev-parse", mergeRef, mergeRef+"^1", mergeRef+"^2")
+	shas := strings.Fields(parents)
+	if err != nil || len(shas) != 3 || shas[2] != run.HeadSHA {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("run %d is superseded: pull request #%d no longer merges %s", run.ID, pr.Number, run.HeadSHA)})
+		return
+	}
+	ev := ghRunTriggerEvent{EventName: "pull_request", HeadSHA: run.HeadSHA, MergeSHA: shas[0], BaseSHA: shas[1], PRNumber: pr.Number, PRBranch: pr.HeadRef, RefName: pr.BaseRef}
+	wfPath := ".github/workflows/" + run.Workflow
+	raw, err := g.gitStdout(repo.BareDir, "show", ev.checkoutSHA()+":"+wfPath)
+	if err != nil {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("workflow %s is not at %s", wfPath, ev.checkoutSHA())})
+		return
+	}
+	var wf ghWorkflowFile
+	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("workflow %s does not parse: %v", wfPath, err)})
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	g.mu.Lock()
+	run.RunAttempt = max(run.RunAttempt, 1) + 1
+	run.Status = "in_progress"
+	run.Conclusion = ""
+	run.Jobs = nil
+	run.StartedAt = now
+	run.UpdatedAt = now
+	g.mu.Unlock()
+	g.emitWorkflowWebhook("requested", repo, run)
+	g.executeAndRecordRun(repo, wf, run, ev)
+	w.WriteHeader(http.StatusCreated)
 }

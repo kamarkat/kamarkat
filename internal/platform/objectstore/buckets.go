@@ -17,7 +17,10 @@ package objectstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -32,6 +35,11 @@ type Client struct {
 
 // New connects to endpoint (a host without scheme, or http:// / https:// URL).
 func New(endpoint, region, accessKeyID, secretAccessKey string) (*Client, error) {
+	return NewWithTransport(endpoint, region, accessKeyID, secretAccessKey, nil)
+}
+
+// NewWithTransport is New over transport (nil: the default), for a store behind a private CA.
+func NewWithTransport(endpoint, region, accessKeyID, secretAccessKey string, transport http.RoundTripper) (*Client, error) {
 	if endpoint == "" || region == "" || accessKeyID == "" || secretAccessKey == "" {
 		return nil, fmt.Errorf("object storage needs an endpoint, a region and both keys; one is empty")
 	}
@@ -44,9 +52,10 @@ func New(endpoint, region, accessKeyID, secretAccessKey string) (*Client, error)
 	}
 	endpoint = strings.TrimSuffix(endpoint, "/")
 	c, err := minio.New(endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(accessKeyID, secretAccessKey, ""),
-		Secure: secure,
-		Region: region,
+		Creds:     credentials.NewStaticV4(accessKeyID, secretAccessKey, ""),
+		Secure:    secure,
+		Region:    region,
+		Transport: transport,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("object storage client for %s: %w", endpoint, err)
@@ -151,4 +160,33 @@ func (c *Client) EmptyAndRemoveBucket(ctx context.Context, name string) (int, er
 		return count, fmt.Errorf("deleting bucket %s: %w", name, err)
 	}
 	return count, nil
+}
+
+// ErrNoObject is Get's answer for a key the bucket does not hold.
+var ErrNoObject = errors.New("no such object")
+
+// Object is one object read from a bucket: its body (the caller closes it) and what describes it.
+type Object struct {
+	Body        io.ReadCloser
+	ContentType string
+	Size        int64
+	ETag        string
+}
+
+// Get reads key from bucket. A missing key or bucket is ErrNoObject.
+func (c *Client) Get(ctx context.Context, bucket, key string) (Object, error) {
+	o, err := c.s3.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return Object{}, fmt.Errorf("reading %s/%s: %w", bucket, key, err)
+	}
+	info, err := o.Stat()
+	if err != nil {
+		_ = o.Close()
+		switch minio.ToErrorResponse(err).Code {
+		case "NoSuchKey", "NoSuchBucket":
+			return Object{}, ErrNoObject
+		}
+		return Object{}, fmt.Errorf("reading %s/%s: %w", bucket, key, err)
+	}
+	return Object{Body: o, ContentType: info.ContentType, Size: info.Size, ETag: info.ETag}, nil
 }

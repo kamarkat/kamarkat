@@ -1,4 +1,4 @@
-package analytics
+package artefacttrust
 
 import (
 	"crypto"
@@ -117,7 +117,7 @@ func VerifyAttestation(env Envelope, artefactDigest string, p TrustPolicy) (Stat
 	if st.Type != InTotoStatementType || st.PredicateType != SLSAProvenanceType {
 		return Statement{}, fmt.Errorf("admission: attestation is %q/%q, not in-toto v1 SLSA v1 provenance", st.Type, st.PredicateType)
 	}
-	hexd, err := digestHex(artefactDigest)
+	hexd, err := DigestHex(artefactDigest)
 	if err != nil {
 		return Statement{}, err
 	}

@@ -1,4 +1,4 @@
-package analytics
+package artefacttrust
 
 import (
 	"context"
@@ -22,35 +22,30 @@ type ArtefactStore interface {
 	Manifest(ctx context.Context, app, repo, reference string) ([]byte, error)
 }
 
-// FetchStored fetches an artefact and its attestation from a store, with the
-// same checks as FetchArtefact.
-func FetchStored(ctx context.Context, s ArtefactStore, app, repo, digest string) (Fetched, error) {
-	return fetchArtefact(ctx, storeReader{s: s, app: app}, repo, digest)
+// StoreReader reads one application's part of a store as a registry.
+type StoreReader struct {
+	S   ArtefactStore
+	App string
 }
 
-type storeReader struct {
-	s   ArtefactStore
-	app string
-}
-
-func (r storeReader) manifestBytes(ctx context.Context, repo, reference string) ([]byte, error) {
-	b, err := r.s.Manifest(ctx, r.app, repo, reference)
+func (r StoreReader) ManifestBytes(ctx context.Context, repo, reference string) ([]byte, error) {
+	b, err := r.S.Manifest(ctx, r.App, repo, reference)
 	if err != nil {
 		return nil, fmt.Errorf("manifest %s:%s: %w", repo, reference, err)
 	}
 	return b, nil
 }
 
-func (r storeReader) blobBytes(ctx context.Context, _ string, digest string) ([]byte, error) {
-	b, err := r.s.Blob(ctx, r.app, digest)
+func (r StoreReader) BlobBytes(ctx context.Context, _ string, digest string) ([]byte, error) {
+	b, err := r.S.Blob(ctx, r.App, digest)
 	if err != nil {
 		return nil, fmt.Errorf("blob %s: %w", digest, err)
 	}
 	return b, nil
 }
 
-// hasStoredManifest reports whether repo holds a manifest with exactly digest.
-func hasStoredManifest(ctx context.Context, s ArtefactStore, app, repo, digest string) error {
+// HasStoredManifest reports whether repo holds a manifest with exactly digest.
+func HasStoredManifest(ctx context.Context, s ArtefactStore, app, repo, digest string) error {
 	b, err := s.Manifest(ctx, app, repo, digest)
 	if err != nil {
 		return err

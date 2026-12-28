@@ -81,4 +81,38 @@ print(open('/workspace/y/SKILL.md').read().strip())
 	if _, err := os.Stat(filepath.Join(wsDir, "y", "SKILL.md")); err != nil {
 		t.Fatalf("expected /workspace/y/SKILL.md on host rootfs: %v", err)
 	}
+
+	// Node resolves a script's path component by component (lstat("/run") first): every ancestor of a cluster path
+	// resolves under the shim, as a pack's Node tool in /run/kagent/artifacts needs to run.
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found")
+	}
+	tool := filepath.Join(artDir, "tool.cjs")
+	if err := os.WriteFile(tool, []byte("console.log('node tool ok')\n"), 0o644); err != nil {
+		t.Fatalf("write tool.cjs: %v", err)
+	}
+	nodeCmd := exec.CommandContext(ctx, nodeBin, "/run/kagent/artifacts/pack/agents/tool.cjs")
+	nodeCmd.Env = env
+	nodeOut, err := nodeCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(nodeOut), "node tool ok") {
+		t.Fatalf("node script under /run/kagent under shim failed: %v\noutput:\n%s", err, string(nodeOut))
+	}
+
+	// pnpm finds its workspace root from fs.realpath.native(cwd), then looks for pnpm-workspace.yaml there: a cluster
+	// path's real path must still hold the files under it, or pnpm misses the app's own settings.
+	appDir := filepath.Join(rootfs, "data", "workspace", "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir app: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "pnpm-workspace.yaml"), []byte("packages: ['.']\n"), 0o644); err != nil {
+		t.Fatalf("write pnpm-workspace.yaml: %v", err)
+	}
+	realCmd := exec.CommandContext(ctx, nodeBin, "-e", `const fs=require('fs'),path=require('path');
+fs.realpath.native('/data/workspace/app',(err,real)=>{console.log('real='+(err?'ERR '+err.code:real));console.log('found='+fs.existsSync(path.join(err?'/data/workspace/app':real,'pnpm-workspace.yaml')));});`)
+	realCmd.Env = env
+	realOut, err := realCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(realOut), "found=true") {
+		t.Fatalf("pnpm's workspace lookup under the shim missed the app's pnpm-workspace.yaml: %v\noutput:\n%s", err, string(realOut))
+	}
 }

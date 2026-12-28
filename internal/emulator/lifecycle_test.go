@@ -1465,7 +1465,7 @@ routes:
       app: worker
       port: http
     auth: none
-`, )
+`)
 	cfgPath := filepath.Join(tmp, "kamarkat-emu.yaml")
 	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o644); err != nil {
 		t.Fatal(err)

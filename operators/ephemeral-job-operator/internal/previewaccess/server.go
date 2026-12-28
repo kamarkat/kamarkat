@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"mime"
 	"net/http"
 	"net/http/httputil"
@@ -30,6 +31,8 @@ type Server struct {
 	Identity Identity
 	Session  Session
 	Log      logr.Logger
+	// Static reads published exports; nil on a service that reads no object storage.
+	Static StaticObjects
 }
 
 const apiPrefix = "/_platform/preview-access/v1/"
@@ -212,9 +215,26 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		s.refuse(w, r, host, StateEnded, "")
 		return
 	}
+	// A public export admits every request: no handoff, no cookie, and nothing to refuse but its end.
+	if rec.Spec.StaticRef != nil && Public(rec) {
+		if !meta.IsStatusConditionTrue(rec.Status.Conditions, "Ready") {
+			s.refuse(w, r, host, StateUnavailable, "")
+			return
+		}
+		s.serveStatic(w, r, rec)
+		return
+	}
 	_, origin, state := s.Session.Admit(r, rec)
 	if state != "" {
 		s.refuse(w, r, host, state, origin)
+		return
+	}
+	if rec.Spec.StaticRef != nil {
+		if !meta.IsStatusConditionTrue(rec.Status.Conditions, "Ready") {
+			s.refuse(w, r, host, StateUnavailable, origin)
+			return
+		}
+		s.serveStatic(w, r, rec)
 		return
 	}
 	target, serving, err := s.Index.Resolve(r.Context(), rec)
@@ -226,20 +246,32 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		s.refuse(w, r, host, StateUnavailable, origin)
 		return
 	}
-	s.proxy(target.Addr).ServeHTTP(w, r)
+	s.proxy(target).ServeHTTP(w, r)
 }
 
 // proxy forwards to the sandbox, HTTP and WebSocket alike, with the preview
 // cookie removed on the way in and the platform's headers removed on the way
 // out: the sandbox never sees the credential, and cannot forge a refusal or
 // overwrite the cookie.
-func (s *Server) proxy(addr string) *httputil.ReverseProxy {
+func (s *Server) proxy(target Target) *httputil.ReverseProxy {
+	addr := target.Addr
+	scheme := target.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
 	return &httputil.ReverseProxy{
+		Transport: target.Transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(&url.URL{Scheme: "http", Host: addr})
+			pr.SetURL(&url.URL{Scheme: scheme, Host: addr})
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
 			stripCookie(pr.Out.Header, CookieName)
+			for k, vs := range target.Header {
+				pr.Out.Header.Del(k)
+				for _, v := range vs {
+					pr.Out.Header.Add(k, v)
+				}
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("X-Preview-Access")

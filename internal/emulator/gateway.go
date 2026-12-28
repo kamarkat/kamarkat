@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ type CompiledRoute struct {
 	SkipAuthPaths  []string
 	AllowAuthPaths []string
 	Audience       string
+	AppHosts       bool // admits the application's own app hosts cross-origin (ADR-108 amendment 2026-12-25)
 	proxy          *httputil.ReverseProxy
 }
 
@@ -58,8 +60,11 @@ type GatewayServer struct {
 	Vault           *AgentVaultStore
 	InstanceID      string
 	InstanceName    string
-	celForce        cel.Program
-	routesMu        sync.RWMutex
+	// AppOrigins are the origins of the application's preview and published records: the app hosts an appHosts
+	// route admits. Read on each request, so a new record is admitted as soon as it serves.
+	AppOrigins func(ctx context.Context) ([]string, error)
+	celForce   cel.Program
+	routesMu   sync.RWMutex
 }
 
 func NewGatewayServer(oidc *OIDCServer, events *EventLog, caCert []byte, caps CapabilitiesConfig, tenantID, idTokenAudience string) (*GatewayServer, error) {
@@ -160,7 +165,7 @@ func shouldSkipAuth(reqPath string, skip, allow []string) bool {
 //   - /internal/*                  : always 403 Forbidden
 //   - /_platform/preview-access/*  : forwards to PreviewAccess AppAPI with RS256 session token
 //   - declared routes[]            : forwards matched consumer routes (with configured auth/prefix rules);
-//                                    unmatched /api/* and /v1/webhooks/* fail closed (404)
+//     unmatched /api/* and /v1/webhooks/* fail closed (404)
 func (g *GatewayServer) GatewayHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /__emu/instance", func(w http.ResponseWriter, _ *http.Request) {
@@ -221,6 +226,20 @@ func (g *GatewayServer) GatewayHandler() http.Handler {
 }
 
 func (g *GatewayServer) serveDeclaredRoute(w http.ResponseWriter, r *http.Request, route CompiledRoute) {
+	fromAppHost := false
+	if route.AppHosts {
+		var handled bool
+		fromAppHost, handled = g.admitAppHost(w, r)
+		if handled {
+			return
+		}
+		// The platform alone says which origins are admitted: the application's own CORS never reaches the browser.
+		admitted := ""
+		if fromAppHost {
+			admitted = r.Header.Get("Origin")
+		}
+		w = &appHostCORS{ResponseWriter: w, origin: admitted}
+	}
 	switch route.Auth {
 	case "none":
 		// Preserve raw body, signatures, and caller headers without token injection.
@@ -235,7 +254,9 @@ func (g *GatewayServer) serveDeclaredRoute(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	default: // "inject"
-		if r.Header.Get("Authorization") == "" && !shouldSkipAuth(r.URL.Path, route.SkipAuthPaths, route.AllowAuthPaths) {
+		// An app host's request carries only the credential the app holds itself: the platform never presents the
+		// person it admitted to the app's host as the caller.
+		if !fromAppHost && r.Header.Get("Authorization") == "" && !shouldSkipAuth(r.URL.Path, route.SkipAuthPaths, route.AllowAuthPaths) {
 			if tok, err := g.OIDC.MintToken(TokenRequest{
 				Subject:  "emu-user-1",
 				Azp:      route.Audience,
@@ -959,7 +980,9 @@ type AgentVaultStore struct {
 	creds map[string]map[string]any
 }
 
-func NewAgentVaultStore() *AgentVaultStore { return &AgentVaultStore{creds: map[string]map[string]any{}} }
+func NewAgentVaultStore() *AgentVaultStore {
+	return &AgentVaultStore{creds: map[string]map[string]any{}}
+}
 func (v *AgentVaultStore) IssueToken() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -970,4 +993,87 @@ func (v *AgentVaultStore) SetCred(name string, c map[string]any) {
 	defer v.mu.Unlock()
 	v.creds[name] = c
 }
-func (v *AgentVaultStore) Reset() { v.mu.Lock(); defer v.mu.Unlock(); v.creds = map[string]map[string]any{} }
+func (v *AgentVaultStore) Reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.creds = map[string]map[string]any{}
+}
+
+// admitAppHost applies an appHosts route's cross-origin rules. fromAppHost is whether the request's Origin is one
+// of the application's app hosts; handled is whether it has been answered (a preflight, or a refusal).
+func (g *GatewayServer) admitAppHost(w http.ResponseWriter, r *http.Request) (fromAppHost, handled bool) {
+	origin := r.Header.Get("Origin")
+	if origin == "" || g.AppOrigins == nil {
+		return false, false
+	}
+	origins, err := g.AppOrigins(r.Context())
+	if err != nil {
+		http.Error(w, "reading the application's app hosts: "+err.Error(), http.StatusServiceUnavailable)
+		return false, true
+	}
+	if !slices.Contains(origins, origin) {
+		// Another origin: no grant, and the browser keeps the answer from it.
+		return false, false
+	}
+	if r.Header.Get("Cookie") != "" {
+		http.Error(w, "a request from an app host carries no cookies", http.StatusForbidden)
+		return true, true
+	}
+	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Add("Vary", "Origin")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		h.Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return true, true
+	}
+	return true, false
+}
+
+// appHostCORS removes the application's own CORS from its answer on an appHosts route and, for an admitted app host
+// (origin set), grants that origin alone: which origins are admitted is the platform's to say.
+type appHostCORS struct {
+	http.ResponseWriter
+	origin string
+	wrote  bool
+}
+
+func (c *appHostCORS) WriteHeader(code int) {
+	if !c.wrote {
+		c.wrote = true
+		h := c.Header()
+		for k := range h {
+			key := http.CanonicalHeaderKey(k)
+			// Which response headers an admitted page may read is the application's to say; who is admitted is not.
+			if key == "Access-Control-Expose-Headers" && c.origin != "" {
+				continue
+			}
+			if strings.HasPrefix(key, "Access-Control-") {
+				h.Del(k)
+			}
+		}
+		if c.origin != "" {
+			h.Set("Access-Control-Allow-Origin", c.origin)
+		}
+		h.Add("Vary", "Origin")
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func (c *appHostCORS) Write(b []byte) (int, error) {
+	if !c.wrote {
+		c.WriteHeader(http.StatusOK)
+	}
+	return c.ResponseWriter.Write(b)
+}
+
+func (c *appHostCORS) Flush() {
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		if !c.wrote {
+			c.WriteHeader(http.StatusOK)
+		}
+		f.Flush()
+	}
+}

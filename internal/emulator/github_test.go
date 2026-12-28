@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"net/http"
 	"os"
@@ -510,6 +511,21 @@ EOF
 		t.Fatalf("invalid artifact zip (len=%d err=%v)", len(zipBytes), err)
 	}
 
+	// A completed pull_request run re-runs as GitHub's: the same run, its next attempt, on the same head.
+	st, _ = doJSON(http.MethodPost, fmt.Sprintf("%s/repos/acme-org/biz-repo/actions/runs/%d/rerun", apiURL, prRunID), instTok, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("re-run of run %d: status %d", prRunID, st)
+	}
+	var rerun map[string]any
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if _, rerun = doJSON(http.MethodGet, fmt.Sprintf("%s/repos/acme-org/biz-repo/actions/runs/%d", apiURL, prRunID), instTok, nil); rerun["status"] == "completed" {
+			break
+		}
+	}
+	if rerun["status"] != "completed" || rerun["conclusion"] != "success" || rerun["run_attempt"] != float64(2) || rerun["head_sha"] != runInfo["head_sha"] {
+		t.Fatalf("re-run of run %d: %v", prRunID, rerun)
+	}
+
 	// 7. GraphQL markPullRequestReadyForReview + merge PR -> triggers push release workflow.
 	st, _ = doJSON(http.MethodPost, apiURL+"/graphql", instTok, map[string]any{
 		"query":     `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }`,
@@ -558,6 +574,16 @@ EOF
 	}
 	if relResp["draft"] != false {
 		t.Fatalf("expected published release (draft=false), got %v", relResp["draft"])
+	}
+	// A published release has its git tag, as on GitHub: at its target commit, listed and fetchable.
+	repoRec, _ := emu.GitHub.lookupRepo("acme-org", "biz-repo")
+	tagSHA, err := emu.GitHub.gitStdout(repoRec.BareDir, "rev-parse", "--verify", "refs/tags/v1.0.0^{commit}")
+	if err != nil {
+		t.Fatalf("published release v1.0.0 has no git tag: %v", err)
+	}
+	targetSHA, err := emu.GitHub.gitStdout(repoRec.BareDir, "rev-parse", "--verify", fmt.Sprint(relResp["target_commitish"])+"^{commit}")
+	if err != nil || strings.TrimSpace(tagSHA) != strings.TrimSpace(targetSHA) {
+		t.Fatalf("tag v1.0.0 at %q, release target %v at %q (%v)", strings.TrimSpace(tagSHA), relResp["target_commitish"], strings.TrimSpace(targetSHA), err)
 	}
 	notes := fmt.Sprint(relResp["body"])
 	assets := relResp["assets"].([]any)
@@ -691,13 +717,13 @@ func TestGitHubAnalyticsProvenanceTrust(t *testing.T) {
 			}
 			defer sup.Stop()
 
-			if err := analytics.RepositoryAllowed("https://"+tc.wantHost+"/acme-org/biz-repo", sup.trust.Repositories); err != nil {
+			if err := artefacttrust.RepositoryAllowed("https://"+tc.wantHost+"/acme-org/biz-repo", sup.trust.Repositories); err != nil {
 				t.Fatalf("expected stand-in source host %q to be trusted, got error: %v", tc.wantHost, err)
 			}
-			if err := analytics.RepositoryAllowed("http://"+tc.wantHost+"/acme-org/biz-repo", sup.trust.Repositories); err == nil {
+			if err := artefacttrust.RepositoryAllowed("http://"+tc.wantHost+"/acme-org/biz-repo", sup.trust.Repositories); err == nil {
 				t.Fatalf("expected non-https URL to be rejected")
 			}
-			if err := analytics.RepositoryAllowed("https://untrusted.example/acme-org/biz-repo", sup.trust.Repositories); err == nil {
+			if err := artefacttrust.RepositoryAllowed("https://untrusted.example/acme-org/biz-repo", sup.trust.Repositories); err == nil {
 				t.Fatalf("expected unlisted host to be rejected")
 			}
 		})

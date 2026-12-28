@@ -45,6 +45,9 @@ type Reconciler struct {
 	// Cilium (--network-policy=cilium). On a cluster that enforces none there
 	// is no sandbox ingress deny to open, and no CRD to write one to.
 	RenderPolicies bool
+
+	// ServesStatic is whether this service reads object storage, so a staticRef record can be served.
+	ServesStatic bool
 }
 
 var ciliumNetworkPolicyGVK = schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: "CiliumNetworkPolicy"}
@@ -53,6 +56,7 @@ const (
 	ReasonTargetInUse       = "PreviewTargetInUse"
 	ReasonNameInUse         = "PreviewNameInUse"
 	ReasonServing           = "Serving"
+	ReasonNoObjectStorage   = "NoObjectStorage"
 	labelJobUID             = "compute.nutgraf.in/ephemeraljob-uid"
 	labelPreviewAccessOwner = "compute.nutgraf.in/previewaccess"
 )
@@ -75,9 +79,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	switch {
+	case rec.Spec.StaticRef != nil && !r.ServesStatic:
+		cond.Status, cond.Reason = metav1.ConditionFalse, ReasonNoObjectStorage
+		cond.Message = "this preview service reads no object storage, so it cannot serve " + TargetName(rec.Spec)
 	case winner != rec.Name:
 		cond.Status, cond.Reason = metav1.ConditionFalse, ReasonTargetInUse
-		cond.Message = fmt.Sprintf("PreviewAccess %q already serves %s port %d", winner, rec.Spec.JobRef, rec.Spec.Port)
+		cond.Message = fmt.Sprintf("PreviewAccess %q already serves %s port %d", winner, TargetName(rec.Spec), rec.Spec.Port)
 	default:
 		want.Host = HostFor(rec.UID, r.Domain)
 		cond.Status, cond.Reason = metav1.ConditionTrue, ReasonServing
@@ -107,7 +114,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 func (r *Reconciler) targetOwner(ctx context.Context, rec *computev1alpha1.PreviewAccess) (string, error) {
 	var l computev1alpha1.PreviewAccessList
 	if err := r.List(ctx, &l, client.InNamespace(rec.Namespace),
-		client.MatchingFields{IndexTarget: TargetKey(rec.Spec.JobRef, rec.Spec.Port)}); err != nil {
+		client.MatchingFields{IndexTarget: TargetKey(rec.Spec)}); err != nil {
 		return "", err
 	}
 	items := l.Items
@@ -131,11 +138,17 @@ func (r *Reconciler) targetOwner(ctx context.Context, rec *computev1alpha1.Previ
 func (r *Reconciler) reconcileIngress(ctx context.Context, rec *computev1alpha1.PreviewAccess, serving bool) error {
 	name := rec.Name + "-preview"
 	var ej computev1alpha1.EphemeralJob
-	err := r.Get(ctx, client.ObjectKey{Namespace: rec.Namespace, Name: rec.Spec.JobRef}, &ej)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+	var err error
+	// An Actor's port is reached only through atenet-router, whose allowlist is its
+	// ingress policy (ADR-108 amendment 2026-12-25), and a static export reaches no
+	// workload: neither has a per-preview policy to render.
+	if rec.Spec.ActorRef == nil && rec.Spec.StaticRef == nil {
+		err = r.Get(ctx, client.ObjectKey{Namespace: rec.Namespace, Name: rec.Spec.JobRef}, &ej)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
-	if !serving || apierrors.IsNotFound(err) {
+	if !serving || rec.Spec.ActorRef != nil || rec.Spec.StaticRef != nil || apierrors.IsNotFound(err) {
 		u := &unstructured.Unstructured{}
 		u.SetGroupVersionKind(ciliumNetworkPolicyGVK)
 		u.SetNamespace(rec.Namespace)
@@ -195,12 +208,15 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if err := fi.IndexField(ctx, pa, IndexTarget, func(o client.Object) []string {
 		s := o.(*computev1alpha1.PreviewAccess).Spec
-		return []string{TargetKey(s.JobRef, s.Port)}
+		return []string{TargetKey(s)}
 	}); err != nil {
 		return err
 	}
 	if err := fi.IndexField(ctx, pa, IndexJobRef, func(o client.Object) []string {
-		return []string{o.(*computev1alpha1.PreviewAccess).Spec.JobRef}
+		if j := o.(*computev1alpha1.PreviewAccess).Spec.JobRef; j != "" {
+			return []string{j}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -232,7 +248,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		s := o.(*computev1alpha1.PreviewAccess).Spec
 		var l computev1alpha1.PreviewAccessList
 		if err := mgr.GetClient().List(ctx, &l, client.InNamespace(o.GetNamespace()),
-			client.MatchingFields{IndexTarget: TargetKey(s.JobRef, s.Port)}); err != nil {
+			client.MatchingFields{IndexTarget: TargetKey(s)}); err != nil {
 			return nil
 		}
 		out := make([]reconcile.Request, 0, len(l.Items))

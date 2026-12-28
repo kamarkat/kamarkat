@@ -59,11 +59,13 @@ const actorShimCSource = `
 	};
 #endif
 
+/* Each cluster path is mapped from its first directory a macOS host lacks (/run, /var/run/secrets), so a process
+ * that resolves the path component by component (Node's realpath: lstat("/run") first) finds every ancestor too. */
 static const char *const kMappedPrefixes[] = {
 	"/data",
 	"/workspace",
-	"/run/kagent",
-	"/var/run/secrets/tokens",
+	"/run",
+	"/var/run/secrets",
 	"/config",
 };
 
@@ -102,11 +104,11 @@ static const char *translate_path(const char *in, char *buf, size_t sz) {
 	if (!root || !normalize_virtual_path(in, norm, sizeof(norm))) {
 		return in;
 	}
-	/* Also map macOS /private/var/run/secrets/tokens/... if resolved via /var -> private/var */
+	/* Also map macOS /private/var/run/secrets/... if resolved via /var -> private/var */
 	const char *cand = norm;
-	if (strncmp(norm, "/private/var/run/secrets/tokens", 31) == 0 &&
-	    (norm[31] == '\0' || norm[31] == '/')) {
-		cand = norm + 8; /* strip "/private" -> "/var/run/secrets/tokens..." */
+	if (strncmp(norm, "/private/var/run/secrets", 24) == 0 &&
+	    (norm[24] == '\0' || norm[24] == '/')) {
+		cand = norm + 8; /* strip "/private" -> "/var/run/secrets..." */
 	}
 	for (size_t i = 0; i < sizeof(kMappedPrefixes) / sizeof(kMappedPrefixes[0]); i++) {
 		if (matches_prefix(cand, kMappedPrefixes[i])) {
@@ -178,6 +180,58 @@ static int remap_port(int port, int for_connect) {
 	if (port == 8081) return env_port("KAKT_ACTOR_READYZ_PORT");
 	if (port == 8080) return env_port("KAKT_ACTOR_HTTP_PORT");
 	return 0;
+}
+
+/*
+ * A private port space per Actor, as a network namespace gives one. A listener on a
+ * port the platform does not publish (80, 8080, 8081) is bound to a free loopback
+ * port of the host instead, recorded at $KAKT_ACTOR_ROOT/run/kakt/ports/<port>.
+ * A loopback connect from any process of the same Actor to that port reaches the
+ * recorded one; a port with no record is the host's own service, left unchanged.
+ */
+/* The host ports kakt assigned this Actor: bound as they are, never made private. */
+static int assigned_host_port(int port) {
+	static const char *names[] = {"KAKT_ACTOR_GRPC_PORT", "KAKT_ACTOR_HTTP_PORT", "KAKT_ACTOR_READYZ_PORT", "KAKT_ACTOR_CTRL_TARGET_PORT"};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (port > 0 && env_port(names[i]) == port) return 1;
+	}
+	return 0;
+}
+
+static int private_port_path(int port, char *buf, size_t n) {
+	const char *root = getenv("KAKT_ACTOR_ROOT");
+	if (!root || !root[0] || port <= 0) return 0;
+	return snprintf(buf, n, "%s/run/kakt/ports/%d", root, port) < (int)n;
+}
+
+static int private_port_lookup(int port) {
+	char path[PATH_MAX];
+	if (!private_port_path(port, path, sizeof(path))) return 0;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return 0;
+	char num[16] = {0};
+	ssize_t got = read(fd, num, sizeof(num) - 1);
+	close(fd);
+	if (got <= 0) return 0;
+	int p = atoi(num);
+	return (p > 0 && p <= 65535) ? p : 0;
+}
+
+static void private_port_record(int port, int real) {
+	char path[PATH_MAX], dir[PATH_MAX], tmp[PATH_MAX];
+	const char *root = getenv("KAKT_ACTOR_ROOT");
+	if (!root || !root[0] || !private_port_path(port, path, sizeof(path))) return;
+	snprintf(dir, sizeof(dir), "%s/run", root); mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/run/kakt", root); mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/run/kakt/ports", root); mkdir(dir, 0755);
+	snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	char num[16];
+	int len = snprintf(num, sizeof(num), "%d", real);
+	if (write(fd, num, (size_t)len) != len) { close(fd); unlink(tmp); return; }
+	close(fd);
+	rename(tmp, path);
 }
 
 #if defined(__APPLE__)
@@ -563,6 +617,16 @@ ssize_t my_readlinkat(int fd, const char *path, char *out, size_t outsz) {
 	return copy;
 }
 
+// A native module or library loaded by its virtual path (node's require of a .node file under /data) is
+// opened at the path it stands for, as every other file is.
+void *my_dlopen(const char *path, int mode) {
+	char buf[PATH_MAX];
+#if !defined(__APPLE__)
+	REAL_DECL(void *, dlopen, (const char *, int))
+#endif
+	return REAL_CALL(dlopen)(path ? translate_path(path, buf, sizeof(buf)) : NULL, mode);
+}
+
 char *my_realpath(const char *path, char *resolved_path) {
 	char buf[PATH_MAX], tmp[PATH_MAX];
 #if !defined(__APPLE__)
@@ -586,19 +650,41 @@ int my_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 	if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
 		struct sockaddr_in s;
 		memcpy(&s, addr, sizeof(s));
-		int mapped = remap_port(ntohs(s.sin_port), 0);
+		int wanted = ntohs(s.sin_port);
+		int mapped = remap_port(wanted, 0);
 		if (mapped > 0) {
 			s.sin_port = htons((uint16_t)mapped);
 			s.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			return REAL_CALL(bind)(sockfd, (const struct sockaddr *)&s, sizeof(s));
 		}
+		if (wanted > 0 && !assigned_host_port(wanted) && getenv("KAKT_ACTOR_ROOT")) {
+			s.sin_port = 0;
+			s.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			int rc = REAL_CALL(bind)(sockfd, (const struct sockaddr *)&s, sizeof(s));
+			if (rc == 0) {
+				struct sockaddr_in got; socklen_t gl = sizeof(got);
+				if (getsockname(sockfd, (struct sockaddr *)&got, &gl) == 0) private_port_record(wanted, ntohs(got.sin_port));
+			}
+			return rc;
+		}
 	} else if (addr && addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
 		struct sockaddr_in6 s6;
 		memcpy(&s6, addr, sizeof(s6));
-		int mapped = remap_port(ntohs(s6.sin6_port), 0);
+		int wanted6 = ntohs(s6.sin6_port);
+		int mapped = remap_port(wanted6, 0);
 		if (mapped > 0) {
 			s6.sin6_port = htons((uint16_t)mapped);
 			return REAL_CALL(bind)(sockfd, (const struct sockaddr *)&s6, sizeof(s6));
+		}
+		if (wanted6 > 0 && !assigned_host_port(wanted6) && getenv("KAKT_ACTOR_ROOT")) {
+			s6.sin6_port = 0;
+			s6.sin6_addr = in6addr_loopback;
+			int rc = REAL_CALL(bind)(sockfd, (const struct sockaddr *)&s6, sizeof(s6));
+			if (rc == 0) {
+				struct sockaddr_in6 got; socklen_t gl = sizeof(got);
+				if (getsockname(sockfd, (struct sockaddr *)&got, &gl) == 0) private_port_record(wanted6, ntohs(got.sin6_port));
+			}
+			return rc;
 		}
 	}
 	return REAL_CALL(bind)(sockfd, addr, addrlen);
@@ -613,6 +699,7 @@ int my_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 		memcpy(&s, addr, sizeof(s));
 		if (ntohl(s.sin_addr.s_addr) == INADDR_LOOPBACK) {
 			int mapped = remap_port(ntohs(s.sin_port), 1);
+			if (mapped <= 0) mapped = private_port_lookup(ntohs(s.sin_port));
 			if (mapped > 0) {
 				s.sin_port = htons((uint16_t)mapped);
 				return REAL_CALL(connect)(sockfd, (const struct sockaddr *)&s, sizeof(s));
@@ -623,6 +710,7 @@ int my_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 		memcpy(&s6, addr, sizeof(s6));
 		if (IN6_IS_ADDR_LOOPBACK(&s6.sin6_addr) || IN6_IS_ADDR_V4MAPPED(&s6.sin6_addr)) {
 			int mapped = remap_port(ntohs(s6.sin6_port), 1);
+			if (mapped <= 0) mapped = private_port_lookup(ntohs(s6.sin6_port));
 			if (mapped > 0) {
 				s6.sin6_port = htons((uint16_t)mapped);
 				return REAL_CALL(connect)(sockfd, (const struct sockaddr *)&s6, sizeof(s6));
@@ -1012,7 +1100,10 @@ static void prepare_exec_target(
 	if (opt_arg) {
 		nargv[idx++] = strdup(opt_arg);
 	}
-	nargv[idx++] = strdup(target_buf);
+	/* The script as the caller named it, as the kernel passes it: its virtual path, translated again when the
+	 * interpreter opens it. Passing the translated host path would give the script a second identity ($0, and every
+	 * module it loads relative to it), so a runtime that compares paths (node's module cache) loads it twice. */
+	nargv[idx++] = strdup(path);
 	for (size_t i = 1; i < argc_orig; i++) {
 		nargv[idx++] = strdup(argv[i]);
 	}
@@ -1329,6 +1420,7 @@ DYLD_INTERPOSE(my_symlink, symlink)
 DYLD_INTERPOSE(my_symlinkat, symlinkat)
 DYLD_INTERPOSE(my_readlink, readlink)
 DYLD_INTERPOSE(my_readlinkat, readlinkat)
+DYLD_INTERPOSE(my_dlopen, dlopen)
 DYLD_INTERPOSE(my_realpath, realpath)
 DYLD_INTERPOSE(my_realpath_extsn, realpath$DARWIN_EXTSN)
 DYLD_INTERPOSE(my_mkdtemp, mkdtemp)
@@ -1417,6 +1509,7 @@ int symlink(const char *t, const char *l) { return my_symlink(t, l); }
 int symlinkat(const char *t, int fd, const char *l) { return my_symlinkat(t, fd, l); }
 ssize_t readlink(const char *p, char *b, size_t n) { return my_readlink(p, b, n); }
 ssize_t readlinkat(int fd, const char *p, char *b, size_t n) { return my_readlinkat(fd, p, b, n); }
+void *dlopen(const char *p, int m) { return my_dlopen(p, m); }
 char *realpath(const char *p, char *r) { return my_realpath(p, r); }
 char *mkdtemp(char *t) { return my_mkdtemp(t); }
 int mkstemp(char *t) { return my_mkstemp(t); }

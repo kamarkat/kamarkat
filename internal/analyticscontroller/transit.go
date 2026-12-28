@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"net/http"
 	"os"
@@ -16,8 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/kamarkat/kamarkat/internal/platform/analytics"
 )
 
 // OpenBao paths and names (ADR-117 §4, ADR-123 §4a).
@@ -151,7 +150,7 @@ func (o *OpenBao) PublicKey(ctx context.Context, key string) (*ecdsa.PublicKey, 
 	if !ok {
 		return nil, fmt.Errorf("transit key %s has no version %d", key, out.Data.LatestVersion)
 	}
-	return analytics.ParsePublicKey([]byte(v.PublicKey))
+	return artefacttrust.ParsePublicKey([]byte(v.PublicKey))
 }
 
 // TransitSigner signs with one application's transit key. Its key id is the

@@ -2,6 +2,8 @@ package emulator
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"github.com/kamarkat/kamarkat/internal/platform/analytics"
 	"os"
@@ -17,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -165,6 +168,12 @@ func StartEnvtestWithExtraCRDs(assetsDir, kubeconfigPath, etcdDataDir string, ex
 		}
 		env.ControlPlane.Etcd.DataDir = etcdDataDir
 	}
+	encConfig, encNew, err := secretEncryptionConfig(etcdDataDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Secrets are encrypted at rest with the instance's key (ADR-119 amendment 2026-12-25 §3a).
+	env.ControlPlane.GetAPIServer().Configure().Set("encryption-provider-config", encConfig)
 	env.ControlPlane.GetAPIServer().Configure().Set("service-node-port-range", "31000-32767")
 	env.ControlPlane.GetAPIServer().Configure().Disable("disable-admission-plugins")
 	cfg, err := env.Start()
@@ -175,7 +184,78 @@ func StartEnvtestWithExtraCRDs(assetsDir, kubeconfigPath, etcdDataDir string, ex
 		_ = env.Stop()
 		return nil, nil, fmt.Errorf("writing kubeconfig: %w", err)
 	}
+	if encNew {
+		if err := rewriteSecrets(cfg); err != nil {
+			_ = env.Stop()
+			return nil, nil, fmt.Errorf("encrypting existing Secrets at rest: %w", err)
+		}
+	}
 	return env, cfg, nil
+}
+
+// SecretEncryptionFile is the instance's encryption configuration, beside its etcd data: it holds the key the
+// API server encrypts Secrets with, so it is durable state backed up with etcd (ADR-125 §3).
+const SecretEncryptionFile = "apiserver-encryption.yaml"
+
+// secretEncryptionConfig returns the API server's EncryptionConfiguration for Secrets, creating it with a new
+// 32-byte secretbox key when absent; created reports a new key, so Secrets written before it are rewritten.
+// A persistent instance keeps it beside its etcd data; an ephemeral one in a private temporary directory.
+func secretEncryptionConfig(etcdDataDir string) (path string, created bool, err error) {
+	dir := filepath.Dir(etcdDataDir)
+	if etcdDataDir == "" {
+		if dir, err = os.MkdirTemp("", "kakt-apiserver-"); err != nil {
+			return "", false, fmt.Errorf("creating the encryption configuration directory: %w", err)
+		}
+	}
+	path = filepath.Join(dir, SecretEncryptionFile)
+	if _, statErr := os.Stat(path); statErr == nil {
+		return path, false, nil
+	} else if !os.IsNotExist(statErr) {
+		return "", false, fmt.Errorf("reading %s: %w", path, statErr)
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", false, fmt.Errorf("generating the Secret encryption key: %w", err)
+	}
+	doc := fmt.Sprintf(`apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: [secrets]
+    providers:
+      - secretbox:
+          keys:
+            - name: kakt-instance-1
+              secret: %s
+      - identity: {}
+`, base64.StdEncoding.EncodeToString(key))
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(doc), 0o600); err != nil {
+		return "", false, fmt.Errorf("writing %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", false, fmt.Errorf("installing %s: %w", path, err)
+	}
+	return path, true, nil
+}
+
+// rewriteSecrets writes every Secret back unchanged, so the API server stores each encrypted with the new key.
+func rewriteSecrets(cfg *rest.Config) error {
+	cs, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	list, err := cs.CoreV1().Secrets("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for i := range list.Items {
+		sec := &list.Items[i]
+		if _, err := cs.CoreV1().Secrets(sec.Namespace).Update(ctx, sec, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("rewriting Secret %s/%s: %w", sec.Namespace, sec.Name, err)
+		}
+	}
+	return nil
 }
 
 func writeKubeconfig(rc *rest.Config, path string) error {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"net/http"
 	"os"
@@ -51,7 +52,7 @@ func runBuild(ctx context.Context) error {
 		return fmt.Errorf("failed model: reading the build token: %w", err)
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+analytics.BuildProjectPath, nil)
-	req.Header.Set(analytics.HeaderAuthorization, analytics.BearerPrefix+strings.TrimSpace(string(token)))
+	req.Header.Set(artefacttrust.HeaderAuthorization, artefacttrust.BearerPrefix+strings.TrimSpace(string(token)))
 	res, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
 	if err != nil {
 		return fmt.Errorf("failed model: fetching the project: %w", err)

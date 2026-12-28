@@ -30,7 +30,7 @@ type ghActiveRepoToken struct {
 	LastRenewedAt  time.Time
 }
 
-// StartRepoTokenReconciler watches GitHubRepoToken CRDs and mints/renews
+// StartRepoTokenReconciler watches RepositoryToken CRDs and mints/renews
 // repository-scoped GitHub App installation tokens into Kubernetes Secrets.
 func (g *GitHubServer) StartRepoTokenReconciler(ctx context.Context, k8sClient client.Client, clientset kubernetes.Interface) {
 	if g == nil || k8sClient == nil || clientset == nil {
@@ -59,12 +59,12 @@ func (g *GitHubServer) StartRepoTokenReconciler(ctx context.Context, k8sClient c
 	}()
 }
 
-// ReconcileRepoTokensOnce reconciles all GitHubRepoToken resources once.
+// ReconcileRepoTokensOnce reconciles all RepositoryToken resources once.
 func (g *GitHubServer) ReconcileRepoTokensOnce(ctx context.Context, k8sClient client.Client, clientset kubernetes.Interface) error {
 	if g == nil || k8sClient == nil || clientset == nil {
 		return nil
 	}
-	var list computev1alpha1.GitHubRepoTokenList
+	var list computev1alpha1.RepositoryTokenList
 	if err := k8sClient.List(ctx, &list); err != nil {
 		return err
 	}
@@ -76,6 +76,10 @@ func (g *GitHubServer) ReconcileRepoTokensOnce(ctx context.Context, k8sClient cl
 	seen := make(map[string]bool, len(list.Items))
 	for i := range list.Items {
 		item := list.Items[i]
+		// The stand-in serves its own host's declarations; Gitea's serves `gitea` (ADR-126 §3).
+		if item.Spec.Host != RepositoryHostGitHub {
+			continue
+		}
 		key := item.Namespace + "/" + item.Name
 		seen[key] = true
 		g.reconcileOneRepoTokenLocked(ctx, k8sClient, clientset, &item, key)
@@ -109,7 +113,7 @@ func (g *GitHubServer) reconcileOneRepoTokenLocked(
 	ctx context.Context,
 	k8sClient client.Client,
 	clientset kubernetes.Interface,
-	decl *computev1alpha1.GitHubRepoToken,
+	decl *computev1alpha1.RepositoryToken,
 	key string,
 ) {
 	ns := decl.Namespace
@@ -238,7 +242,7 @@ func (g *GitHubServer) reconcileOneRepoTokenLocked(
 func (g *GitHubServer) upsertRepoTokenSecret(
 	ctx context.Context,
 	clientset kubernetes.Interface,
-	decl *computev1alpha1.GitHubRepoToken,
+	decl *computev1alpha1.RepositoryToken,
 	secretName, tok string,
 ) error {
 	ns := decl.Namespace
@@ -251,7 +255,7 @@ func (g *GitHubServer) upsertRepoTokenSecret(
 	basicVal := []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok)))
 	ownerRef := metav1.OwnerReference{
 		APIVersion: computev1alpha1.GroupVersion.String(),
-		Kind:       "GitHubRepoToken",
+		Kind:       "RepositoryToken",
 		Name:       decl.Name,
 		UID:        decl.UID,
 	}
@@ -289,3 +293,9 @@ func (g *GitHubServer) upsertRepoTokenSecret(
 	_, createErr := clientset.CoreV1().Secrets(ns).Create(ctx, sec, metav1.CreateOptions{})
 	return createErr
 }
+
+// The repository hosts a RepositoryToken names (ADR-126 §1).
+const (
+	RepositoryHostGitHub = "github"
+	RepositoryHostGitea  = "gitea"
+)

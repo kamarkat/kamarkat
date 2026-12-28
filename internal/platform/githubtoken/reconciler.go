@@ -175,7 +175,7 @@ type trackedToken struct {
 	ExpiresAt    time.Time
 }
 
-// Reconciler reconciles GitHubRepoToken CRDs in Kubernetes clusters.
+// Reconciler reconciles RepositoryToken CRDs in Kubernetes clusters.
 type Reconciler struct {
 	K8s       client.Client
 	Clientset kubernetes.Interface
@@ -187,7 +187,7 @@ type Reconciler struct {
 	active map[string]*trackedToken
 }
 
-// Run polls and renews GitHubRepoToken resources until ctx is cancelled.
+// Run polls and renews RepositoryToken resources until ctx is cancelled.
 func (r *Reconciler) Run(ctx context.Context) {
 	interval := r.Interval
 	if interval <= 0 {
@@ -206,7 +206,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 	}
 }
 
-// ReconcileOnce reconciles all GitHubRepoToken resources once.
+// ReconcileOnce reconciles all RepositoryToken resources once.
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if r == nil || r.K8s == nil || r.Clientset == nil || r.Minter == nil {
 		return nil
@@ -215,7 +215,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if r.Namespace != "" {
 		opts = append(opts, client.InNamespace(r.Namespace))
 	}
-	var list computev1alpha1.GitHubRepoTokenList
+	var list computev1alpha1.RepositoryTokenList
 	if err := r.K8s.List(ctx, &list, opts...); err != nil {
 		return err
 	}
@@ -228,6 +228,10 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	seen := make(map[string]bool, len(list.Items))
 	for i := range list.Items {
 		item := list.Items[i]
+		// This controller mints GitHub App tokens: it serves `github` declarations only (ADR-126 §3).
+		if item.Spec.Host != "github" {
+			continue
+		}
 		key := item.Namespace + "/" + item.Name
 		seen[key] = true
 		r.reconcileOneLocked(ctx, &item, key)
@@ -241,7 +245,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reconciler) reconcileOneLocked(ctx context.Context, decl *computev1alpha1.GitHubRepoToken, key string) {
+func (r *Reconciler) reconcileOneLocked(ctx context.Context, decl *computev1alpha1.RepositoryToken, key string) {
 	ns := decl.Namespace
 	if ns == "" {
 		ns = "default"
@@ -334,7 +338,7 @@ func (r *Reconciler) reconcileOneLocked(ctx context.Context, decl *computev1alph
 	_ = r.K8s.Status().Update(ctx, cp)
 }
 
-func (r *Reconciler) upsertSecret(ctx context.Context, decl *computev1alpha1.GitHubRepoToken, secretName, tok string) error {
+func (r *Reconciler) upsertSecret(ctx context.Context, decl *computev1alpha1.RepositoryToken, secretName, tok string) error {
 	ns := decl.Namespace
 	if ns == "" {
 		ns = "default"
@@ -342,7 +346,7 @@ func (r *Reconciler) upsertSecret(ctx context.Context, decl *computev1alpha1.Git
 	basicVal := []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok)))
 	ownerRef := metav1.OwnerReference{
 		APIVersion: computev1alpha1.GroupVersion.String(),
-		Kind:       "GitHubRepoToken",
+		Kind:       "RepositoryToken",
 		Name:       decl.Name,
 		UID:        decl.UID,
 	}

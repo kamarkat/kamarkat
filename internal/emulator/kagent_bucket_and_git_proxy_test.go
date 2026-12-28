@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -303,6 +304,7 @@ func TestKagentGitProxyCallerEntitlementEndToEnd(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Name = "gitproxy-e2e-test"
+	cfg.Capabilities.OpenFGA = true
 	cfg.Capabilities.Kagent = true
 	cfg.Capabilities.S3 = true
 	cfg.Capabilities.OCIRegistry = true
@@ -398,48 +400,55 @@ func TestKagentGitProxyCallerEntitlementEndToEnd(t *testing.T) {
 		})
 	}
 
-	// Declare GitHubRepoTokens with agentSelector matching the Waypoint role table.
-	tokens := []*computev1alpha1.GitHubRepoToken{
+	// The application's authorizer holds the Waypoint role table as relationships (ADR-126 §2); the credentials
+	// name its store and model and carry no entitlement.
+	storeID, modelID := gitProxyAuthorizer(t, emu, ns)
+	authz := computev1alpha1.RepositoryTokenAuthorizer{StoreID: storeID, ModelID: modelID}
+	tokens := []*computev1alpha1.RepositoryToken{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "proj-a-biz-write", Namespace: ns},
-			Spec: computev1alpha1.GitHubRepoTokenSpec{
-				Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "proj-a-biz"},
-				Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
-				SecretName:    "proj-a-biz-write-sec",
-				AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-a", "pack": "business-builders"}},
+			Spec: computev1alpha1.RepositoryTokenSpec{
+				Host:        "github",
+				Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "proj-a-biz"},
+				Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
+				SecretName:  "proj-a-biz-write-sec",
+				Authorizer:  authz,
 			},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "proj-a-biz-read", Namespace: ns},
-			Spec: computev1alpha1.GitHubRepoTokenSpec{
-				Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "proj-a-biz"},
-				Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
-				SecretName:    "proj-a-biz-read-sec",
-				AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-a"}},
+			Spec: computev1alpha1.RepositoryTokenSpec{
+				Host:        "github",
+				Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "proj-a-biz"},
+				Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
+				SecretName:  "proj-a-biz-read-sec",
+				Authorizer:  authz,
 			},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "proj-a-app-write", Namespace: ns},
-			Spec: computev1alpha1.GitHubRepoTokenSpec{
-				Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "proj-a-app"},
-				Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
-				SecretName:    "proj-a-app-write-sec",
-				AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-a"}},
+			Spec: computev1alpha1.RepositoryTokenSpec{
+				Host:        "github",
+				Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "proj-a-app"},
+				Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
+				SecretName:  "proj-a-app-write-sec",
+				Authorizer:  authz,
 			},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "proj-b-biz-read", Namespace: ns},
-			Spec: computev1alpha1.GitHubRepoTokenSpec{
-				Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "proj-b-biz"},
-				Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
-				SecretName:    "proj-b-biz-read-sec",
-				AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-b"}},
+			Spec: computev1alpha1.RepositoryTokenSpec{
+				Host:        "github",
+				Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "proj-b-biz"},
+				Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
+				SecretName:  "proj-b-biz-read-sec",
+				Authorizer:  authz,
 			},
 		},
 	}
 	for _, tok := range tokens {
 		if err := emu.Client.Create(ctx, tok); err != nil {
-			t.Fatalf("create GitHubRepoToken %s: %v", tok.Name, err)
+			t.Fatalf("create RepositoryToken %s: %v", tok.Name, err)
 		}
 	}
 
@@ -464,7 +473,7 @@ func TestKagentGitProxyCallerEntitlementEndToEnd(t *testing.T) {
 			}
 		}
 		for _, tok := range tokens {
-			var cur computev1alpha1.GitHubRepoToken
+			var cur computev1alpha1.RepositoryToken
 			if err := emu.Client.Get(ctx, client.ObjectKeyFromObject(tok), &cur); err != nil {
 				return false, err.Error()
 			}
@@ -560,7 +569,7 @@ func TestKagentGitProxyCallerEntitlementEndToEnd(t *testing.T) {
 	}
 
 	// Acceptance 1: Project A reader fetching Project B's business repo is refused with entitlement error naming repo.
-	if code, body := callProxy(readerJWT, "/acme-org/proj-b-biz.git/info/refs?service=git-upload-pack"); code != http.StatusForbidden || !strings.Contains(body, "acme-org/proj-b-biz") || !strings.Contains(body, "not entitled") {
+	if code, body := callProxy(readerJWT, "/acme-org/proj-b-biz.git/info/refs?service=git-upload-pack"); code != http.StatusForbidden || !strings.Contains(body, "acme-org/proj-b-biz") || !strings.Contains(body, "is not a reader") {
 		t.Fatalf("expected 403 entitlement refusal naming acme-org/proj-b-biz, got %d %q", code, body)
 	}
 	// Acceptance 2: Project A reader fetches A's business repo (200) and push is refused (403).
@@ -1245,4 +1254,64 @@ func main() {
 			return false, agentName + " waiting for Ready condition"
 		})
 	}
+}
+
+// gitProxyAuthorizer creates the application's store, a model with the platform's repository contract, and the
+// role table's relationships for project A's builder and reader Agents.
+func gitProxyAuthorizer(t *testing.T, emu *Emulator, ns string) (string, string) {
+	t.Helper()
+	base := emu.Descriptor.Endpoints.OpenFGA
+	call := func(path string, body any) map[string]any {
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+emu.OpenFGA.Token())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("OpenFGA %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		out := map[string]any{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode >= 300 {
+			t.Fatalf("OpenFGA %s: HTTP %d %v", path, resp.StatusCode, out)
+		}
+		return out
+	}
+	store := call("/stores", map[string]any{"name": "app"})["id"].(string)
+	direct := []map[string]any{{"type": "kagent_agent"}, {"type": "ate_actor"}}
+	model := call("/stores/"+store+"/authorization-models", map[string]any{
+		"schema_version": "1.1",
+		"type_definitions": []any{
+			map[string]any{"type": "kagent_agent"},
+			map[string]any{"type": "ate_actor"},
+			map[string]any{
+				"type": "repository",
+				"relations": map[string]any{
+					"writer": map[string]any{"this": map[string]any{}},
+					"reader": map[string]any{"union": map[string]any{"child": []any{
+						map[string]any{"this": map[string]any{}},
+						map[string]any{"computedUserset": map[string]any{"relation": "writer"}},
+					}}},
+				},
+				"metadata": map[string]any{"relations": map[string]any{
+					"writer": map[string]any{"directly_related_user_types": direct},
+					"reader": map[string]any{"directly_related_user_types": direct},
+				}},
+			},
+		},
+	})["authorization_model_id"].(string)
+	tuple := func(user, rel, obj string) map[string]string {
+		return map[string]string{"user": user, "relation": rel, "object": obj}
+	}
+	call("/stores/"+store+"/write", map[string]any{
+		"authorization_model_id": model,
+		"writes": map[string]any{"tuple_keys": []any{
+			tuple("kagent_agent:"+ns+"/proj-a-builder", "writer", "repository:acme-org/proj-a-biz"),
+			tuple("kagent_agent:"+ns+"/proj-a-builder", "writer", "repository:acme-org/proj-a-app"),
+			tuple("kagent_agent:"+ns+"/proj-a-reader", "reader", "repository:acme-org/proj-a-biz"),
+			tuple("kagent_agent:"+ns+"/proj-a-reader", "writer", "repository:acme-org/proj-a-app"),
+		}},
+	})
+	return store, model
 }

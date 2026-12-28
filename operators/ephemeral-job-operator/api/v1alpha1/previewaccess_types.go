@@ -33,18 +33,51 @@ type PreviewAccess struct {
 	Status PreviewAccessStatus `json:"status,omitempty"`
 }
 
-// PreviewAccessSpec is the product's statement of one preview.
+// ActorRef names a Substrate Actor (ADR-108 amendment 2026-12-25).
+type ActorRef struct {
+	// +kubebuilder:validation:MinLength=1
+	Atespace string `json:"atespace"`
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// PreviewAccessSpec is the product's statement of one preview. It names exactly
+// one target: an EphemeralJob (jobRef) or a Substrate Actor (actorRef).
+// +kubebuilder:validation:XValidation:rule="(has(self.jobRef) ? 1 : 0) + (has(self.actorRef) ? 1 : 0) + (has(self.staticRef) ? 1 : 0) == 1",message="exactly one of jobRef, actorRef and staticRef"
+// +kubebuilder:validation:XValidation:rule="has(self.staticRef) || has(self.port)",message="port is required for a jobRef or actorRef target"
+// +kubebuilder:validation:XValidation:rule="!has(self.access) || self.access != 'public' || has(self.staticRef)",message="access public is allowed only with staticRef: a live workload is never public"
 type PreviewAccessSpec struct {
 	// JobRef is the EphemeralJob whose sandbox serves the preview, in this
 	// namespace. It may be changed: re-pointing keeps the record's host, and
 	// cookies already issued keep working.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	JobRef string `json:"jobRef"`
+	JobRef string `json:"jobRef,omitempty"`
 
-	// Port is the app server's port in that sandbox, for HTTP and WebSocket.
+	// ActorRef is the Substrate Actor that serves the preview, reached through
+	// atenet-router. Such a record carries expiresAt: an Actor is not an owner.
+	// +optional
+	ActorRef *ActorRef `json:"actorRef,omitempty"`
+
+	// StaticRef is a static export the product published (ADR-108 amendment 2026-12-25, published apps): the
+	// object-storage prefix the record serves at its host's root. Republishing changes the prefix, never the host.
+	// +optional
+	StaticRef *StaticRef `json:"staticRef,omitempty"`
+
+	// Port is the app server's port in that sandbox, for HTTP and WebSocket. Required for a jobRef or actorRef
+	// target; a staticRef has none.
+	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
-	Port int32 `json:"port"`
+	Port int32 `json:"port,omitempty"`
+
+	// Access is who the host admits: owner (ownerSubject, sharedWith and embeddableBy, through the handoff and its
+	// cookie) or public (every request, with no handoff and no cookie). Public is allowed only with a staticRef, so a
+	// live workload is never public.
+	// +optional
+	// +kubebuilder:validation:Enum=owner;public
+	// +kubebuilder:default=owner
+	Access PreviewAccessMode `json:"access,omitempty"`
 
 	// OwnerSubject is the issuer's subject ID (`sub`) of the session's owner.
 	// Not an email or username.
@@ -75,6 +108,27 @@ type PreviewAccessSpec struct {
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
+
+// StaticRef names a static export in object storage.
+type StaticRef struct {
+	// Bucket holds the export.
+	// +kubebuilder:validation:MinLength=3
+	Bucket string `json:"bucket"`
+	// Prefix is the export's root within the bucket, ending in "/".
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^/].*/$`
+	Prefix string `json:"prefix"`
+}
+
+// PreviewAccessMode is who a record's host admits.
+type PreviewAccessMode string
+
+const (
+	// AccessOwner admits ownerSubject and sharedWith through the handoff and its cookie.
+	AccessOwner PreviewAccessMode = "owner"
+	// AccessPublic admits every request, with no handoff and no cookie.
+	AccessPublic PreviewAccessMode = "public"
+)
 
 // PreviewAccessStatus is the platform's side.
 type PreviewAccessStatus struct {

@@ -425,6 +425,72 @@ The manifests and installer are under `scripts/local/` (see its README).
     Both still stop or renew correctly.
 - Buying the preview domain is a prerequisite.
 
+## Amendment 2026-12-25: a preview can serve a Substrate Actor's port
+
+A session on kagent serves its computer from a Substrate view Actor, not an
+EphemeralJob (waypoint ADR-050 §8). Its previews use this ADR unchanged, with one
+more kind of target.
+
+- **The record names exactly one target:** `spec.jobRef` (an EphemeralJob, as
+  above) or `spec.actorRef` (`atespace`, `name`: a Substrate Actor). Admission refuses
+  a record with both or neither. `port` is the Actor's declared port the app serves.
+- **Cardinality** is one record per (target, port), for either kind.
+- **Lifetime.** An Actor is not a Kubernetes object, so the record takes the second
+  form of §2: product deletes it with the session, and `expiresAt` is required.
+- **Reaching it.** The preview-access service reaches an Actor through
+  `atenet-router`, on the record's port, as an allowed router caller. The router
+  resumes a suspended Actor on the request, so a preview request wakes it.
+  Proxying, WebSocket included, is otherwise §5's.
+- **State.** The target is unavailable (§6) when the Actor does not exist, or cannot
+  be resumed. A suspended Actor is not unavailable: the next request resumes it.
+- **Network.** Ingress to an Actor's port comes only through the router, which admits
+  only its allowed callers, so §9's per-preview policy is the router's allowlist.
+- **Local mode** is unchanged: the records, hosts, states and proxying are one
+  implementation for both kinds of target.
+
+## Amendment 2026-12-25 (Proposed): published apps, and an app calling its application cross-origin
+
+A product's app runs on a preview host while it is built (above), and on a **published host** once the product
+publishes it for its customers. On both, the app is untrusted code on its own registrable domain (Context), so it
+never acts with any identity the browser holds for the application: it calls the application cross-origin with
+only a credential issued to the app's own user.
+
+- **A published record** targets a static export instead of a workload: `spec.staticRef` (an object-storage
+  prefix the product's publish wrote), with exactly one of `jobRef`, `actorRef` and `staticRef`. Its host is fixed
+  for the record's life, so republishing changes the prefix, never the host.
+- **Access mode** `spec.access`: `owner` (the default: ownerSubject, sharedWith, embeddableBy, as above) or
+  `public`. A `public` record admits every request without a handoff and sets no cookie; it is allowed only with
+  `staticRef`, so a live workload is never public.
+- **The app calls its application cross-origin.** An application may admit its own app hosts on a declared
+  gateway route (ADR-088): the platform renders CORS on that route for exactly the hosts of the application's
+  preview and published records, with no credentials mode (no cookies cross), and the route's own authentication
+  (a bearer access token, ADR-095) or none for a route the application declares anonymous. The preview-access
+  service forwards nothing from the app's host to the application, and no subject admitted to a preview host
+  (its owner) is ever presented to the application by the platform.
+- **Refusals** are §6's. A `public` record is never `denied`; it can be `ended` or `unavailable`.
+
+**Acceptance criteria**
+1. A published host serves the export at its root to an anonymous browser; republishing keeps the host.
+2. `access: public` with a `jobRef` or `actorRef` is refused at admission.
+3. The application's admitted route answers a request from its app host with CORS for that host only, and refuses
+   a credentialed (cookie) request; another origin gets no CORS grant.
+4. No request from an app host reaches the application carrying the preview owner's identity.
+
+## Amendment 2026-12-25: the emulator's preview host is a loopback origin
+
+The local emulator (ADR-119) runs platform mode: the handoff, the `__Host-zo-preview` cookie, the gateway's
+caller check and the per-record admission are unchanged. Two things differ from a cluster.
+
+- **The preview host serves HTTP on loopback**, at `http://p….preview.localhost:<port>`. Browsers treat
+  every `*.localhost` origin as a secure context, so the Secure, Partitioned `__Host-` cookie holds, and the
+  person's browser needs no trust in the instance's CA, which ADR-119 never installs in a host trust store.
+  Each preview is still its own origin.
+- **A preview link is built from a base**, `{host}` standing for the record's host, as local mode already
+  does (`LOCAL_PREVIEW_BASE`): `https://{host}` on a cluster, `http://{host}:<port>` in the emulator. The
+  base is required; a session without one does not start.
+- **The gateway's caller is the instance's application namespace**, the one that declares the app origin,
+  tenant and app (§3), not the platform namespace.
+
 ## References
 
 - Plan: `docs/plans/adr-039-sandbox-platform-capabilities.md`

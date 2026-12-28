@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"io/fs"
 	"log"
@@ -115,7 +116,7 @@ type Controller struct {
 	dyn    dynamic.Interface
 	store  *PGStore
 	bao    *OpenBao
-	svc    *analytics.Service
+	svc    *artefacttrust.Service
 	loop   *analytics.ModelSetLoop
 	issuer string
 
@@ -134,7 +135,7 @@ type Controller struct {
 
 type appKey struct {
 	pub     *ecdsa.PublicKey
-	signer  analytics.Signer
+	signer  artefacttrust.Signer
 	fetched time.Time
 }
 
@@ -190,7 +191,7 @@ func New(ctx context.Context, cfg Config, client kubernetes.Interface, dyn dynam
 	c.registry = analytics.Registry{ModelsRoot: models, Audience: analytics.CubeAudience, Issuer: c.issuer,
 		JWKSFile: filepath.Join(CubeServingDir, "jwks.json"), StatusTokenFile: CubeStatusTokenFile,
 		Apps: map[string]analytics.RegistryApp{}}
-	c.svc = &analytics.Service{Reviewer: analytics.KubeReviewer{Client: client}, Builders: c.builderApp, Store: c.store, Host: cfg.ServiceHost}
+	c.svc = &artefacttrust.Service{Reviewer: analytics.KubeReviewer{Client: client}, Builders: c.builderApp, Store: c.store, Host: cfg.ServiceHost}
 	return c, nil
 }
 
@@ -227,20 +228,20 @@ func (c *Controller) ensureStatusToken(ctx context.Context) (string, error) {
 }
 
 // builderApp resolves an authenticated builder to its application.
-func (c *Controller) builderApp(id string) (analytics.BuilderApp, bool) {
+func (c *Controller) builderApp(id string) (artefacttrust.BuilderApp, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for app, t := range c.tenants {
 		if t.Builders()[id] {
-			return analytics.BuilderApp{App: app, Signer: c.signer(app)}, true
+			return artefacttrust.BuilderApp{App: app, Signer: c.signer(app)}, true
 		}
 	}
-	return analytics.BuilderApp{}, false
+	return artefacttrust.BuilderApp{}, false
 }
 
 // signer is the application's transit signer, or one that names why it can't
 // sign yet. Called with mu held.
-func (c *Controller) signer(app string) analytics.Signer {
+func (c *Controller) signer(app string) artefacttrust.Signer {
 	if k, ok := c.keys[app]; ok {
 		return k.signer
 	}
@@ -258,8 +259,8 @@ func (m missingKey) KeyID() string { return "" }
 func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	svc := c.svc.Handler()
-	mux.Handle(analytics.RegistryAPIPrefix, svc)
-	mux.Handle(http.MethodPost+" "+analytics.SignPath, svc)
+	mux.Handle(artefacttrust.RegistryAPIPrefix, svc)
+	mux.Handle(http.MethodPost+" "+artefacttrust.SignPath, svc)
 	mux.HandleFunc(http.MethodGet+" "+analytics.ServingBundlePath, c.handleBundle)
 	mux.HandleFunc(http.MethodGet+" "+analytics.BuildProjectPath, c.handleProject)
 	mux.HandleFunc(http.MethodGet+" /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -269,18 +270,18 @@ func (c *Controller) Handler() http.Handler {
 // platformCaller authenticates a platform token and returns its ServiceAccount
 // name in the controller's namespace.
 func (c *Controller) platformCaller(r *http.Request) (string, int) {
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get(analytics.HeaderAuthorization), analytics.BearerPrefix))
+	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get(artefacttrust.HeaderAuthorization), artefacttrust.BearerPrefix))
 	if token == "" {
 		return "", http.StatusUnauthorized
 	}
 	user, err := c.svc.Reviewer.Review(r.Context(), token, analytics.ServingAudience)
-	if errors.Is(err, analytics.ErrUnauthenticated) {
+	if errors.Is(err, artefacttrust.ErrUnauthenticated) {
 		return "", http.StatusUnauthorized
 	}
 	if err != nil {
 		return "", http.StatusBadGateway
 	}
-	sa, ok := strings.CutPrefix(user, analytics.ServiceAccountUserPrefix+c.cfg.Namespace+":")
+	sa, ok := strings.CutPrefix(user, artefacttrust.ServiceAccountUserPrefix+c.cfg.Namespace+":")
 	if !ok {
 		return "", http.StatusForbidden
 	}
@@ -323,7 +324,7 @@ func (c *Controller) bundle() (Bundle, error) {
 	if err != nil {
 		return Bundle{}, err
 	}
-	return Bundle{Version: analytics.DigestOf(b), Registry: reg, Models: models}, nil
+	return Bundle{Version: artefacttrust.DigestOf(b), Registry: reg, Models: models}, nil
 }
 
 func (c *Controller) handleBundle(w http.ResponseWriter, r *http.Request) {
@@ -345,7 +346,7 @@ func (c *Controller) handleBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", b.Version)
-	w.Header().Set(analytics.HeaderContentType, analytics.MediaTypeJSON)
+	w.Header().Set(artefacttrust.HeaderContentType, artefacttrust.MediaTypeJSON)
 	_ = json.NewEncoder(w).Encode(b)
 }
 
@@ -524,7 +525,7 @@ func (c *Controller) prepare(ctx context.Context, app string, t Tenant) error {
 		if err != nil {
 			return fmt.Errorf("signing key: %w", err)
 		}
-		id, err := analytics.KeyID(pub)
+		id, err := artefacttrust.KeyID(pub)
 		if err != nil {
 			return err
 		}
@@ -557,7 +558,7 @@ func (c *Controller) reconcileApp(app string, t Tenant) analytics.App {
 		ID: app, Names: t.Names, Namespace: t.Spec.Namespace, AdminDBURL: c.dbURL(t.Spec.Database),
 		DBT: analytics.DBTConnection{Host: c.cfg.DBHost, Port: c.cfg.DBPort, Database: t.Spec.Database, User: t.Spec.Roles.DBT,
 			PasswordFile: BuildPasswordFile, SSLMode: analytics.SSLModeRequire},
-		Trust: analytics.TrustPolicy{PublicKey: pub, Builders: t.Builders(), Repositories: t.Spec.Declaration.SourceRepositories},
+		Trust: artefacttrust.TrustPolicy{PublicKey: pub, Builders: t.Builders(), Repositories: t.Spec.Declaration.SourceRepositories},
 	}
 }
 
@@ -571,7 +572,7 @@ func (c *Controller) sweep(ctx context.Context, tenants map[string]Tenant) {
 		keep := map[string]bool{}
 		for _, ms := range list.Items {
 			ref := unstructuredString(ms.Object, "spec", "artefact")
-			if _, repo, digest, err := analytics.SplitArtefactRef(ref); err == nil {
+			if _, repo, digest, err := artefacttrust.SplitArtefactRef(ref); err == nil {
 				keep[repo+"@"+digest] = true
 			}
 		}
@@ -602,13 +603,13 @@ type appEnv struct {
 
 func (e *appEnv) app() string { return e.t.Spec.AppID }
 
-func (e *appEnv) Fetch(ctx context.Context, ref string) (analytics.Fetched, error) {
-	host, repo, digest, err := analytics.SplitArtefactRef(ref)
+func (e *appEnv) Fetch(ctx context.Context, ref string) (artefacttrust.Fetched, error) {
+	host, repo, digest, err := artefacttrust.SplitArtefactRef(ref)
 	if err != nil {
-		return analytics.Fetched{}, err
+		return artefacttrust.Fetched{}, err
 	}
 	if host != e.c.cfg.ServiceHost {
-		return analytics.Fetched{}, fmt.Errorf("admission: %s is not the platform registry (%s)", host, e.c.cfg.ServiceHost)
+		return artefacttrust.Fetched{}, fmt.Errorf("admission: %s is not the platform registry (%s)", host, e.c.cfg.ServiceHost)
 	}
 	return analytics.FetchStored(ctx, e.c.store, e.app(), repo, digest)
 }
@@ -687,7 +688,7 @@ func (e *appEnv) ProbeCubes(ctx context.Context, app, digest string) ([]string, 
 
 func (e *appEnv) probe(ctx context.Context, app, digest string) ([]string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, e.c.cfg.CubeURL+analytics.CubeAPIPath+analytics.CubeMetaPath, nil)
-	req.Header.Set(analytics.HeaderAuthorization, e.c.statusToken)
+	req.Header.Set(artefacttrust.HeaderAuthorization, e.c.statusToken)
 	req.Header.Set(analytics.HeaderApp, app)
 	req.Header.Set(analytics.HeaderDigest, digest)
 	res, err := (&http.Client{Timeout: time.Minute}).Do(req)

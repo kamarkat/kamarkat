@@ -19,7 +19,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
+func TestRepositoryTokenGitHubLifecycleAndPermissions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -54,7 +54,7 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 
 	k8sClient := ctrlfake.NewClientBuilder().
 		WithScheme(NewScheme()).
-		WithStatusSubresource(&computev1alpha1.GitHubRepoToken{}).
+		WithStatusSubresource(&computev1alpha1.RepositoryToken{}).
 		Build()
 	clientset := k8sfake.NewSimpleClientset()
 
@@ -67,11 +67,12 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 	})
 
 	// 1. Declare contents:write for acme-org/biz-r1.
-	writeDecl := &computev1alpha1.GitHubRepoToken{
+	writeDecl := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "r1-write", Namespace: "default", Generation: 1},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "biz-r1"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "r1-write-secret",
 		},
 	}
@@ -98,7 +99,7 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 	}
 
 	// Verify status is Ready=True.
-	var gotWrite computev1alpha1.GitHubRepoToken
+	var gotWrite computev1alpha1.RepositoryToken
 	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(writeDecl), &gotWrite); err != nil {
 		t.Fatalf("Get writeDecl: %v", err)
 	}
@@ -148,11 +149,12 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 	}
 
 	// 2. Declare contents:read for acme-org/biz-r1 -> fetch succeeds, push refused.
-	readDecl := &computev1alpha1.GitHubRepoToken{
+	readDecl := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "r1-read", Namespace: "default", Generation: 1},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme-org", Name: "biz-r1"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
 			SecretName:  "r1-read-secret",
 		},
 	}
@@ -218,15 +220,16 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !deleted {
-		t.Fatalf("expected r1-read-secret to be deleted when GitHubRepoToken was deleted")
+		t.Fatalf("expected r1-read-secret to be deleted when RepositoryToken was deleted")
 	}
 
 	// 5. Inaccessible/uninstalled repo reports Ready=False and creates no Secret.
-	badDecl := &computev1alpha1.GitHubRepoToken{
+	badDecl := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "bad-repo", Namespace: "default", Generation: 1},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "other-org", Name: "uninstalled"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "other-org", Name: "uninstalled"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
 			SecretName:  "bad-repo-secret",
 		},
 	}
@@ -234,7 +237,7 @@ func TestGitHubRepoTokenLifecycleAndPermissions(t *testing.T) {
 		t.Fatalf("Create badDecl: %v", err)
 	}
 	badDeadline := time.Now().Add(5 * time.Second)
-	var gotBad computev1alpha1.GitHubRepoToken
+	var gotBad computev1alpha1.RepositoryToken
 	for time.Now().Before(badDeadline) {
 		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(badDecl), &gotBad); err == nil {
 			if cond := meta.FindStatusCondition(gotBad.Status.Conditions, "Ready"); cond != nil && cond.Status == metav1.ConditionFalse {

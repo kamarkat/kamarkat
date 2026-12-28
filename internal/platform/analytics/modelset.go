@@ -3,6 +3,7 @@ package analytics
 import (
 	"context"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"os"
 	"path/filepath"
 	"sort"
@@ -79,18 +80,11 @@ type ModelStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
-// Fetched is an artefact as fetched by digest, with its attestation.
-type Fetched struct {
-	Digest      string
-	Files       map[string][]byte
-	Attestation Envelope
-}
-
 // Environment is what the reconciler needs from where it runs: analytics-
 // controller on a managed cluster, or `kakt emu`.
 type Environment interface {
 	// Fetch fetches an artefact and its attestation by reference.
-	Fetch(ctx context.Context, ref string) (Fetched, error)
+	Fetch(ctx context.Context, ref string) (artefacttrust.Fetched, error)
 	// Runner runs dbt.
 	Runner() DBTRunner
 	// WorkDir is a writable directory for build copies.
@@ -113,7 +107,7 @@ type App struct {
 	Namespace  string
 	AdminDBURL string
 	DBT        DBTConnection
-	Trust      TrustPolicy
+	Trust      artefacttrust.TrustPolicy
 }
 
 // Reconciler reconciles model sets. It holds no state between calls: the
@@ -121,19 +115,6 @@ type App struct {
 type Reconciler struct {
 	Env Environment
 	Now func() time.Time
-}
-
-// ParseArtefactRef splits <repository>@sha256:<hex>.
-func ParseArtefactRef(ref string) (repository, digest string, err error) {
-	i := strings.LastIndex(ref, "@")
-	if i <= 0 {
-		return "", "", fmt.Errorf("artefact %q is not <repository>@sha256:<hex>: a tag is not an immutable reference", ref)
-	}
-	repository, digest = ref[:i], ref[i+1:]
-	if _, err := digestHex(digest); err != nil {
-		return "", "", err
-	}
-	return repository, digest, nil
 }
 
 func failed(st ModelSetStatus, reason, msg string) ModelSetStatus {
@@ -151,7 +132,7 @@ func failed(st ModelSetStatus, reason, msg string) ModelSetStatus {
 // status and when to reconcile next.
 func (r *Reconciler) Reconcile(ctx context.Context, app App, generation int64, spec ModelSetSpec, st ModelSetStatus) (ModelSetStatus, time.Duration) {
 	st.ObservedGeneration = generation
-	_, digest, err := ParseArtefactRef(spec.Artefact)
+	_, digest, err := artefacttrust.ParseArtefactRef(spec.Artefact)
 	if err != nil {
 		return failed(st, ReasonInvalidSpec, err.Error()), 0
 	}
@@ -173,7 +154,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, app App, generation int64, s
 	if fetched.Digest != digest {
 		return failed(st, ReasonDigestMismatch, fmt.Sprintf("fetched %s, the model set names %s", fetched.Digest, digest)), 0
 	}
-	if _, err := VerifyAttestation(fetched.Attestation, digest, app.Trust); err != nil {
+	if _, err := artefacttrust.VerifyAttestation(fetched.Attestation, digest, app.Trust); err != nil {
 		reason := ReasonAdmissionFailure
 		if strings.Contains(err.Error(), "digest mismatch") {
 			reason = ReasonDigestMismatch
@@ -297,7 +278,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, app App, generation int64, s
 // Finalize retires a deleted model set in ADR-123 §4's order: stop serving,
 // then (the caller has already cancelled any running build) drop its schemas.
 func (r *Reconciler) Finalize(ctx context.Context, app App, spec ModelSetSpec) error {
-	_, digest, err := ParseArtefactRef(spec.Artefact)
+	_, digest, err := artefacttrust.ParseArtefactRef(spec.Artefact)
 	if err != nil {
 		return nil // nothing was ever built for an invalid reference
 	}

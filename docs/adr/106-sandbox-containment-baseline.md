@@ -96,6 +96,24 @@ The renderer runs under ADR-107's RuntimeClass and with §3 limits. The evidence
 the renderer being refused when it tries another session's sandbox or renderer, a
 public host, the DB pooler, or the SDK.
 
+### 4a. A renderer of a Substrate Actor (2026-12-25)
+
+A session on kagent has its computer in a Substrate view Actor (waypoint ADR-050
+§8), so its renderer is a **linked Actor**: an Actor created from the renderer's
+`ActorTemplate` and linked to its owner Actor (`owner`, `targetPort`, `listenPort`).
+It keeps §4's posture:
+
+- the renderer reaches only its owner, on the owner's declared app port;
+- the owner reaches its renderer, on the renderer's declared port;
+- the renderer gets no other ingress and no other egress, holds no credentials and
+  no storage binding, and runs with §3 limits;
+- a link to a missing owner, to an owner that is itself linked, or on undeclared
+  ports is refused;
+- it suspends, resumes and is deleted with its owner.
+
+The evidence is §4's: the renderer is refused when it tries another session's
+Actor, a public host, the DB pooler or the SDK.
+
 ## Validation
 
 `scripts/validate/cluster/106-sandbox-containment.sh` (S1–S5), read-only. The check

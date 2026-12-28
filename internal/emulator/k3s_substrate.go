@@ -214,6 +214,21 @@ func startHTTPSExact(h http.Handler, certPath, keyPath string, port int) (string
 	return fmt.Sprintf("https://127.0.0.1:%d", port), srv, nil
 }
 
+// startHTTPExact binds an exact loopback port, failing closed if the port cannot be bound (§A1.3).
+func startHTTPExact(h http.Handler, port int) (string, *http.Server, error) {
+	if port <= 0 {
+		return "", nil, fmt.Errorf("EmuSubstrateMismatch: exact port must be positive (got %d)", port)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", nil, fmt.Errorf("EmuSubstrateMismatch: failed binding fixed port %s: %w", addr, err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return fmt.Sprintf("http://127.0.0.1:%d", port), srv, nil
+}
+
 // startHTTPDualBind binds 127.0.0.1:<port> AND (when nodeIP != "") <nodeIP>:<port> on the same port
 // so loopback processes and in-cluster pods (via EndpointSlice) reach the same HTTP server (§A3.2).
 func startHTTPDualBind(h http.Handler, preferred int, reserved map[int]bool, nodeIP string) (string, int, *http.Server, error) {

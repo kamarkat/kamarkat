@@ -122,6 +122,9 @@ type CookieSession struct {
 	Codes  *Codes
 	Signer *Signer
 	Log    logr.Logger
+	// PreviewBase is the URL a preview is opened at, with {host} for the record's host: https://{host} on a
+	// platform, http://{host}:<port> on a loopback host, which browsers treat as a secure context.
+	PreviewBase string
 
 	mu       sync.Mutex
 	redeemed map[redeemKey]time.Time // newest cookie expiry per (record, subject)
@@ -141,7 +144,7 @@ func (s *CookieSession) Begin(rec *computev1alpha1.PreviewAccess, c Caller, now 
 	if err != nil {
 		return "", 0, err
 	}
-	return "https://" + rec.Status.Host + "/_handoff?code=" + url.QueryEscape(k), lifetime, nil
+	return strings.ReplaceAll(s.PreviewBase, "{host}", rec.Status.Host) + "/_handoff?code=" + url.QueryEscape(k), lifetime, nil
 }
 
 func (s *CookieSession) ServeOwn(w http.ResponseWriter, r *http.Request, host string, refuse RefuseFunc) bool {

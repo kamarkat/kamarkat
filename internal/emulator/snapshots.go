@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	errSnapshotNotFound = errors.New("snapshot not found")
+	errSnapshotNotFound  = errors.New("snapshot not found")
 	analyticsModelSetGVK = schema.GroupVersionKind{
 		Group:   analytics.ModelSetGroup,
 		Version: analytics.ModelSetVersion,
@@ -636,4 +636,29 @@ func (e *Emulator) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSONResp(w, http.StatusOK, map[string]any{"restored": name, "hadSnapshot": had})
+}
+
+// GitProxyActorAudience is the audience of the Actor token the egress gateway injects for the git proxy, the same
+// for an Agent's session Actor and a view Actor (ADR-126 §2).
+const GitProxyActorAudience = "kagent-agent-info"
+
+// openFGATokenFile is the file holding the instance's OpenFGA caller credential: the persisted one, or for an
+// instance without a state directory, a private temporary copy.
+func openFGATokenFile(stateDir, tok string) (string, error) {
+	if stateDir != "" {
+		savePersistedOpenFGAToken(stateDir, tok)
+		return filepath.Join(stateDir, "state", "openfga.token"), nil
+	}
+	f, err := os.CreateTemp("", "kakt-openfga-token-")
+	if err != nil {
+		return "", fmt.Errorf("writing the OpenFGA caller credential: %w", err)
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(tok); err != nil {
+		return "", err
+	}
+	return f.Name(), nil
 }

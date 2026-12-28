@@ -93,6 +93,35 @@ Every path under `<stateDir>` is explicitly classified so restore neither loses 
 - `restic check --read-data` verifies stored packfile data at higher I/O cost and is scheduled separately rather than required on every incremental backup.
 - Isolated restore tests validate full recovery into a clean emulator instance; a passing `restic check` alone is not treated as proof of application recoverability.
 
+### 6a. Amendment (2026-12-25, Proposed): Git and release artifacts recover together
+
+With Gitea as the default repository host (ADR-119 amendment 2026-12-25) and release artifacts in the platform
+OCI registry (waypoint ADR-069 §5 amendment), a recovery point must hold a repository and the artifacts its
+releases name, consistently.
+
+- **Separate components, one transaction.** Gitea and the OCI registry are captured as two components of the
+  one recovery point §1 defines, under its write barrier, each with its own consistency rule:
+  - **Gitea:** suspended for its capture, so its database and repositories are copied at one moment (§3).
+  - **OCI registry:** blobs are captured before the manifests that reference them, so every captured manifest
+    has its blobs.
+- **Restore order:** OCI blobs, then OCI manifests, then Gitea's data, then PostgreSQL, then services start.
+- **Verification after restore,** before the instance reports ready:
+  - every blob's content matches its digest;
+  - every release the product's database records resolves to a manifest whose digest matches the record;
+  - Gitea's repositories pass `git fsck`, and each repository's recorded host and credentials are present.
+- **Credentials are issued again.** Deploy tokens and access tokens are not restored from the copy
+  (`<stateDir>/gitea/secrets/` is excluded, §3); the credential lifecycle (ADR-126 §3) issues them again after
+  restore, before the git proxy serves.
+- **Excluded:** runner job environments and workspaces, and build caches. Only state needed to reproduce and
+  recover the platform is captured.
+- **Recovery readiness** is claimed only after an isolated restore test passes these checks (§6).
+
+**Acceptance criteria**
+1. A recovery point taken while a release is being pushed restores either with that release fully present or
+   with it absent; never a manifest without its blobs.
+2. After restore, every recorded release resolves by digest, and an altered blob is detected.
+3. After restore, the git proxy serves fetches only once credentials are issued again.
+
 ### 7. Alternatives Considered
 
 - **Replacing PostgreSQL with PGlite:** Rejected. `kakt emu` requires concurrent multi-language TCP clients, multi-role/multi-DB isolation, and `wal_level=logical` for lakehouse capabilities.

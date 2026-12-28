@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"io"
 	"log"
 	"net/http"
@@ -71,7 +72,7 @@ func syncBundle(ctx context.Context, base, have string) (string, error) {
 		return have, fmt.Errorf("reading the sync token: %w", err)
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+analytics.ServingBundlePath, nil)
-	req.Header.Set(analytics.HeaderAuthorization, analytics.BearerPrefix+strings.TrimSpace(string(token)))
+	req.Header.Set(artefacttrust.HeaderAuthorization, artefacttrust.BearerPrefix+strings.TrimSpace(string(token)))
 	if have != "" {
 		req.Header.Set("If-None-Match", have)
 	}

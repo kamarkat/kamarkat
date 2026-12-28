@@ -31,6 +31,29 @@ func (s *stubResolver) ResolveCaller(_ context.Context, actorJWT string) (*Calle
 	return nil, fmt.Errorf("unknown actor token")
 }
 
+type stubActors struct {
+	tokens map[string]ActorIdentity
+}
+
+func (s *stubActors) Verify(_ context.Context, token string) (ActorIdentity, error) {
+	if id, ok := s.tokens[token]; ok {
+		return id, nil
+	}
+	return ActorIdentity{}, fmt.Errorf("unknown actor token")
+}
+
+// stubAuthorizer answers from a fixed relationship set; reader is implied by writer, as the model defines.
+type stubAuthorizer struct {
+	tuples map[string]bool
+}
+
+func (s *stubAuthorizer) Check(_ context.Context, _, _, user, relation, object string) (bool, error) {
+	if s.tuples[user+"|"+relation+"|"+object] {
+		return true, nil
+	}
+	return relation == "reader" && s.tuples[user+"|writer|"+object], nil
+}
+
 func TestProxyCallerEntitlementAndTokenSelection(t *testing.T) {
 	var mu sync.Mutex
 	seenAuth := map[string]string{}
@@ -49,43 +72,44 @@ func TestProxyCallerEntitlementAndTokenSelection(t *testing.T) {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	projAAppWrite := &computev1alpha1.GitHubRepoToken{
+	projAAppWrite := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "proj-a-app-write", Namespace: "ns1"},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "proj-a-app"},
-			Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
-			SecretName:    "proj-a-app-sec",
-			AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-a"}},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "proj-a-app"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
+			SecretName:  "proj-a-app-sec",
+			Authorizer:  computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
-	projABizWrite := &computev1alpha1.GitHubRepoToken{
+	projABizWrite := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "proj-a-biz-write", Namespace: "ns1"},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:  computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "proj-a-biz"},
-			Permissions: computev1alpha1.GitHubRepoTokenPermissions{Contents: "write"},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "proj-a-biz"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "proj-a-biz-write-sec",
-			AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
-				"app-id": "proj-a",
-				"pack":   "business-builders",
-			}},
+			Authorizer:  computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
-	projABizRead := &computev1alpha1.GitHubRepoToken{
+	projABizRead := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "proj-a-biz-read", Namespace: "ns1"},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "proj-a-biz"},
-			Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
-			SecretName:    "proj-a-biz-read-sec",
-			AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-a"}},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "proj-a-biz"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
+			SecretName:  "proj-a-biz-read-sec",
+			Authorizer:  computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
-	projBBizRead := &computev1alpha1.GitHubRepoToken{
+	projBBizRead := &computev1alpha1.RepositoryToken{
 		ObjectMeta: metav1.ObjectMeta{Name: "proj-b-biz-read", Namespace: "ns1"},
-		Spec: computev1alpha1.GitHubRepoTokenSpec{
-			Repository:    computev1alpha1.GitHubRepoRef{Owner: "acme", Name: "proj-b-biz"},
-			Permissions:   computev1alpha1.GitHubRepoTokenPermissions{Contents: "read"},
-			SecretName:    "proj-b-biz-read-sec",
-			AgentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app-id": "proj-b"}},
+		Spec: computev1alpha1.RepositoryTokenSpec{
+			Host:        "github",
+			Repository:  computev1alpha1.RepositoryRef{Owner: "acme", Name: "proj-b-biz"},
+			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "read"},
+			SecretName:  "proj-b-biz-read-sec",
+			Authorizer:  computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
 
@@ -110,7 +134,17 @@ func TestProxyCallerEntitlementAndTokenSelection(t *testing.T) {
 		},
 	}
 
-	p := &Proxy{Upstream: upURL, K8s: k8s, Clientset: cs, Namespace: "ns1", Resolver: resolver}
+	actors := &stubActors{tokens: map[string]ActorIdentity{
+		"jwt-a-builder": {Atespace: "ns1", Name: "a-builder-session", UID: "u-builder"},
+		"jwt-a-reader":  {Atespace: "ns1", Name: "a-reader-session", UID: "u-reader"},
+	}}
+	authz := &stubAuthorizer{tuples: map[string]bool{
+		"kagent_agent:ns1/a-builder|writer|repository:acme/proj-a-biz": true,
+		"kagent_agent:ns1/a-builder|writer|repository:acme/proj-a-app": true,
+		"kagent_agent:ns1/a-reader|reader|repository:acme/proj-a-biz":  true,
+		"kagent_agent:ns1/a-reader|writer|repository:acme/proj-a-app":  true,
+	}}
+	p := &Proxy{Upstreams: map[string]Upstream{"github": {URL: upURL}}, K8s: k8s, Clientset: cs, Namespace: "ns1", Resolver: resolver, Actors: actors, Authorizer: authz}
 	srv := httptest.NewServer(p.Handler())
 	defer srv.Close()
 
@@ -148,7 +182,7 @@ func TestProxyCallerEntitlementAndTokenSelection(t *testing.T) {
 	}
 
 	// 3. Project A Agent fetching Project B's business repo (token exists for B) -> 403 naming acme/proj-b-biz.
-	if code, body := doReq("jwt-a-reader", "/acme/proj-b-biz.git/git-upload-pack", "want"); code != http.StatusForbidden || !strings.Contains(body, "acme/proj-b-biz") || !strings.Contains(body, "not entitled") {
+	if code, body := doReq("jwt-a-reader", "/acme/proj-b-biz.git/git-upload-pack", "want"); code != http.StatusForbidden || !strings.Contains(body, "acme/proj-b-biz") || !strings.Contains(body, "is not a reader") {
 		t.Fatalf("expected 403 entitlement refusal naming acme/proj-b-biz, got %d %q", code, body)
 	}
 

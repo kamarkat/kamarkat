@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"os"
 	"path/filepath"
 	"sort"
@@ -116,7 +117,7 @@ type RegistryDB struct {
 
 // WriteModels writes an app's materialised models for one digest, atomically.
 func (r Registry) WriteModels(app, digest string, files map[string][]byte) error {
-	h, err := digestHex(digest)
+	h, err := artefacttrust.DigestHex(digest)
 	if err != nil {
 		return err
 	}
@@ -145,7 +146,7 @@ func (r Registry) WriteModels(app, digest string, files map[string][]byte) error
 
 // RemoveModels removes an app's models for one digest.
 func (r Registry) RemoveModels(app, digest string) error {
-	h, err := digestHex(digest)
+	h, err := artefacttrust.DigestHex(digest)
 	if err != nil {
 		return err
 	}

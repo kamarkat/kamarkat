@@ -51,7 +51,35 @@ func (a *Admission) Handle(ctx context.Context, req admission.Request) admission
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 
-	if len(rec.OwnerReferences) == 0 && rec.Spec.ExpiresAt == nil {
+	targets := 0
+	for _, set := range []bool{rec.Spec.JobRef != "", rec.Spec.ActorRef != nil, rec.Spec.StaticRef != nil} {
+		if set {
+			targets++
+		}
+	}
+	if targets != 1 {
+		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
+			"a PreviewAccess names exactly one target: spec.jobRef, spec.actorRef or spec.staticRef")
+	}
+	if rec.Spec.StaticRef == nil && rec.Spec.Port == 0 {
+		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
+			"spec.port is required for a workload target (spec.jobRef or spec.actorRef)")
+	}
+	if rec.Spec.StaticRef != nil && rec.Spec.Port != 0 {
+		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
+			"a static export has no port: spec.port is only for a workload target")
+	}
+	if rec.Spec.Access == computev1alpha1.AccessPublic && rec.Spec.StaticRef == nil {
+		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
+			"spec.access public is allowed only with spec.staticRef: a live workload is never public")
+	}
+	if rec.Spec.ActorRef != nil && rec.Spec.ExpiresAt == nil {
+		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
+			"spec.expiresAt is required for an Actor target: an Actor is not an owner, so nothing else would end it")
+	}
+	// A published export lasts until the product unpublishes it (deletes the record): it runs nothing that could
+	// outlive the product.
+	if rec.Spec.StaticRef == nil && len(rec.OwnerReferences) == 0 && rec.Spec.ExpiresAt == nil {
 		return deny(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid,
 			"spec.expiresAt is required when the PreviewAccess has no ownerReference: "+
 				"nothing else would ever end it")
@@ -59,7 +87,7 @@ func (a *Admission) Handle(ctx context.Context, req admission.Request) admission
 
 	var l computev1alpha1.PreviewAccessList
 	if err := a.Reader.List(ctx, &l, client.InNamespace(req.Namespace),
-		client.MatchingFields{IndexTarget: TargetKey(rec.Spec.JobRef, rec.Spec.Port)}); err != nil {
+		client.MatchingFields{IndexTarget: TargetKey(rec.Spec)}); err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	for _, other := range l.Items {
@@ -67,8 +95,8 @@ func (a *Admission) Handle(ctx context.Context, req admission.Request) admission
 			continue
 		}
 		return deny(http.StatusConflict, ReasonTargetInUse,
-			fmt.Sprintf("PreviewAccess %q already serves %s port %d; one record per (jobRef, port)",
-				other.Name, rec.Spec.JobRef, rec.Spec.Port))
+			fmt.Sprintf("PreviewAccess %q already serves %s port %d; one record per (target, port)",
+				other.Name, TargetName(rec.Spec), rec.Spec.Port))
 	}
 	return a.checkEmbedding(ctx, req.Namespace, &rec)
 }

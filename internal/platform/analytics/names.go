@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"regexp"
 	"strings"
 )
@@ -111,24 +112,9 @@ func (n Names) CubeRole() string { return n.roleStem + cubeSuffix }
 // RawOwnerRole is the non-login owner of raw and of raw.append (SECURITY DEFINER).
 func (n Names) RawOwnerRole() string { return n.roleStem + rawOwnerSuffix }
 
-// digestHex returns the hex of a sha256:<hex> digest, refusing anything else.
-func digestHex(digest string) (string, error) {
-	const p = "sha256:"
-	if !strings.HasPrefix(digest, p) || len(digest) != len(p)+64 {
-		return "", fmt.Errorf("digest %q is not sha256:<64 hex>", digest)
-	}
-	h := digest[len(p):]
-	for _, c := range h {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return "", fmt.Errorf("digest %q is not lowercase hex", digest)
-		}
-	}
-	return h, nil
-}
-
 // ServingSchema is the schema Cube reads for a model set: ms_<first 16 hex>.
 func ServingSchema(digest string) (string, error) {
-	h, err := digestHex(digest)
+	h, err := artefacttrust.DigestHex(digest)
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +130,7 @@ func NextSchema(digest string) (string, error) {
 // SourceSchema holds the build's watermark-bounded views of raw. Only the dbt
 // role reads it; Cube never does.
 func SourceSchema(digest string) (string, error) {
-	h, err := digestHex(digest)
+	h, err := artefacttrust.DigestHex(digest)
 	if err != nil {
 		return "", err
 	}

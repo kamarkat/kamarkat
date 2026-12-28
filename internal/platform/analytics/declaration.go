@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"fmt"
+	"github.com/kamarkat/kamarkat/internal/platform/artefacttrust"
 	"strings"
 )
 
@@ -19,7 +20,7 @@ type Declaration struct {
 	// Builders may sign this application's artefacts (builder-workload form).
 	Builders []Builder `json:"builders" yaml:"builders"`
 	// SourceRepositories are the organisations builders may build from (§4a).
-	SourceRepositories []RepositoryRule `json:"sourceRepositories" yaml:"sourceRepositories"`
+	SourceRepositories []artefacttrust.RepositoryRule `json:"sourceRepositories" yaml:"sourceRepositories"`
 	// Limits are the application's logical limits (§8).
 	Limits Limits `json:"limits" yaml:"limits"`
 }

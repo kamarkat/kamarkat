@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -53,16 +54,36 @@ func CRDManifests() (map[string][]byte, error) {
 }
 
 // Options configures the embedded EphemeralJob + PreviewAccess operators.
+// ActorRoutes and PreviewTarget let the host reach previews that target a
+// Substrate Actor (ADR-108 amendment 2026-12-25).
+type (
+	ActorRoutes   = previewaccess.ActorRoutes
+	PreviewTarget = previewaccess.Target
+	// StaticObjects reads published exports; StaticObject is one, ErrNoObject a key the bucket lacks.
+	StaticObjects = previewaccess.StaticObjects
+	StaticObject  = previewaccess.StaticObject
+)
+
+// ErrNoObject is a StaticObjects answer for a key the bucket does not hold.
+var ErrNoObject = previewaccess.ErrNoObject
+
 type Options struct {
+	// Actors reaches records that target an Actor; nil where the host runs no
+	// Actor router, and such a record's target lookup then fails.
+	Actors             ActorRoutes
 	ProvisioningBudget time.Duration
 	NetworkPolicy      string // "cilium" or "none"
 	PreviewDomain      string
-	PlatformNamespace  string
-	OIDCIssuer         string
-	OIDCJWKSURL        string
-	HTTPClient         *http.Client
-	Callers            previewaccess.Callers
-	Logger             logr.Logger
+	// StaticObjects reads published exports (staticRef records); nil when the host has no object storage.
+	StaticObjects StaticObjects
+	// PreviewBase is the URL a preview is opened at, with {host} for the record's host.
+	PreviewBase       string
+	PlatformNamespace string
+	OIDCIssuer        string
+	OIDCJWKSURL       string
+	HTTPClient        *http.Client
+	Callers           previewaccess.Callers
+	Logger            logr.Logger
 }
 
 // PreviewSurface exposes the real platform-mode PreviewAccess HTTP handlers.
@@ -82,6 +103,9 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 	}
 	if opts.ProvisioningBudget == 0 {
 		opts.ProvisioningBudget = 30 * time.Second
+	}
+	if !strings.Contains(opts.PreviewBase, "{host}") {
+		return nil, fmt.Errorf("PreviewBase %q must contain {host}", opts.PreviewBase)
 	}
 	if opts.PreviewDomain == "" {
 		return nil, errors.New("PreviewDomain is required")
@@ -113,7 +137,7 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 		return nil, fmt.Errorf("setting up EphemeralJobReconciler: %w", err)
 	}
 
-	index := &previewaccess.Index{Client: mgr.GetClient()}
+	index := &previewaccess.Index{Client: mgr.GetClient(), Actors: opts.Actors}
 	if err := (&previewaccess.Reconciler{
 		Client:         mgr.GetClient(),
 		Scheme:         mgr.GetScheme(),
@@ -122,6 +146,7 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 		Namespace:      opts.PlatformNamespace,
 		PodLabels:      map[string]string{"app": "preview-access"},
 		RenderPolicies: mode == controller.NetworkPolicyCilium,
+		ServesStatic:   opts.StaticObjects != nil,
 	}).SetupWithManager(mgr); err != nil {
 		return nil, fmt.Errorf("setting up previewaccess.Reconciler: %w", err)
 	}
@@ -160,10 +185,11 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 		Log: opts.Logger,
 	}
 	session := &previewaccess.CookieSession{
-		Index:  index,
-		Codes:  &previewaccess.Codes{},
-		Signer: signer,
-		Log:    opts.Logger,
+		Index:       index,
+		Codes:       &previewaccess.Codes{},
+		Signer:      signer,
+		Log:         opts.Logger,
+		PreviewBase: opts.PreviewBase,
 	}
 	srv := &previewaccess.Server{
 		Reader:   mgr.GetClient(),
@@ -171,6 +197,7 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 		Identity: identity,
 		Session:  session,
 		Log:      opts.Logger,
+		Static:   opts.StaticObjects,
 	}
 	return &PreviewSurface{
 		AppAPI:   srv.AppAPI(),
@@ -178,6 +205,9 @@ func SetupWithManager(ctx context.Context, mgr ctrl.Manager, clientset kubernete
 		Index:    index,
 	}, nil
 }
+
+// StaticCallers maps every gateway caller to one application namespace: the host's single application.
+func StaticCallers(namespace string) previewaccess.Callers { return staticCallerNS(namespace) }
 
 type staticCallerNS string
 

@@ -160,6 +160,7 @@ func buildCompiledRoutes(cfg Config, appPorts AppPortTable) ([]CompiledRoute, er
 			SkipAuthPaths:  append([]string(nil), r.SkipAuthPaths...),
 			AllowAuthPaths: append([]string(nil), r.AllowAuthPaths...),
 			Audience:       r.Audience,
+			AppHosts:       r.AppHosts,
 		})
 	}
 	return out, nil

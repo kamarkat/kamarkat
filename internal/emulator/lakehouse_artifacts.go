@@ -658,6 +658,11 @@ func copyFile(src, dst string, mode os.FileMode) error {
 }
 
 func copyTree(src, dst string) error {
+	return copyTreeSkipping(src, dst, map[string]bool{})
+}
+
+// copyTreeSkipping copies src to dst without the directories below src whose base name is in skip.
+func copyTreeSkipping(src, dst string, skip map[string]bool) error {
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -665,6 +670,9 @@ func copyTree(src, dst string) error {
 		rel, _ := filepath.Rel(src, p)
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
+			if p != src && skip[d.Name()] {
+				return filepath.SkipDir
+			}
 			return os.MkdirAll(target, 0o755)
 		}
 		info, iErr := d.Info()

@@ -100,6 +100,7 @@ type ghWorkflowRun struct {
 	Status     string
 	Conclusion string
 	PRNumber   int
+	RunAttempt int
 	CreatedAt  string
 	UpdatedAt  string
 	StartedAt  string
@@ -868,6 +869,20 @@ func (g *GitHubServer) loadStateLocked() error {
 		}
 		g.releases[rk] = list
 	}
+	for rk, list := range g.releases {
+		for _, rel := range list {
+			if !rel.Published {
+				continue
+			}
+			repo, ok := g.repos[rk]
+			if !ok {
+				return fmt.Errorf("release %s belongs to repository %s, which is not recorded", rel.TagName, rk)
+			}
+			if err := g.ensureReleaseTag(repo, rel); err != nil {
+				return err
+			}
+		}
+	}
 	if ps.OAuthCodes != nil {
 		g.oauthCodes = ps.OAuthCodes
 	} else {
@@ -1165,6 +1180,7 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("DELETE /repos/{owner}/{repo}/branches/{branch}/protection", g.handleDeleteBranchProtection)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/contents/{path...}", g.handleGetContents)
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/contents/{path...}", g.handlePutContents)
+	mux.HandleFunc("DELETE /repos/{owner}/{repo}/contents/{path...}", g.handleDeleteContents)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/heads/{branch...}", g.handleGetBranchRef)
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/git/refs/heads/{branch...}", g.handleUpdateBranchRef)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/git/refs", g.handleCreateRef)
@@ -1186,6 +1202,7 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/check-runs/{checkRunId}/annotations", g.handleListCheckRunAnnotations)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs", g.handleListWorkflowRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}", g.handleGetWorkflowRun)
+	mux.HandleFunc("POST /repos/{owner}/{repo}/actions/runs/{runId}/rerun", g.handleRerunWorkflowRun)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", g.handleListCommitCheckRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}/commits", g.handleListPullCommits)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/jobs", g.handleListWorkflowRunJobs)
@@ -1962,6 +1979,103 @@ func (g *GitHubServer) handlePutContents(w http.ResponseWriter, r *http.Request)
 		"content": map[string]any{"name": filepath.Base(path), "path": path, "sha": blobSHA},
 		"commit":  map[string]any{"sha": commitSHA},
 	})
+}
+
+// handleDeleteContents is GitHub's "delete a file": the file's current blob sha is required (409 when it does not
+// match, 404 when the file is absent), and the removal is one commit on the branch.
+func (g *GitHubServer) handleDeleteContents(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	rec, authOK := g.authorizeToken(r, repo)
+	if !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	path := strings.TrimPrefix(r.PathValue("path"), "/")
+	var body struct {
+		Message string `json:"message"`
+		SHA     string `json:"sha"`
+		Branch  string `json:"branch"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	if body.Message == "" || body.SHA == "" {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "message and sha are required"})
+		return
+	}
+	branch := body.Branch
+	if branch == "" {
+		branch = repo.DefaultBranch
+	}
+	if okWrite, status, msg := g.authorizeBranchWrite(repo, rec, branch, false, false); !okWrite {
+		writeJSONResp(w, status, map[string]string{"message": msg})
+		return
+	}
+	existing, err := g.gitStdout(repo.BareDir, "rev-parse", branch+":"+path)
+	if err != nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if strings.TrimSpace(existing) != body.SHA {
+		writeJSONResp(w, http.StatusConflict, map[string]string{"message": "sha does not match existing file"})
+		return
+	}
+
+	g.mu.Lock()
+	beforeSHA, _ := g.gitStdout(repo.BareDir, "rev-parse", "refs/heads/"+branch)
+	beforeSHA = strings.TrimSpace(beforeSHA)
+	commitSHA, err := g.commitRemovedFile(repo.BareDir, branch, path, body.Message)
+	g.mu.Unlock()
+	if err != nil {
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	if branch == repo.DefaultBranch {
+		g.maybeTriggerWorkflows(repo, ghRunTriggerEvent{EventName: "push", HeadSHA: commitSHA, BeforeSHA: beforeSHA, RefName: branch})
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{"content": nil, "commit": map[string]any{"sha": commitSHA}})
+}
+
+// commitRemovedFile commits the branch's tree without path, on top of the branch head.
+func (g *GitHubServer) commitRemovedFile(bareDir, branch, path, message string) (string, error) {
+	idxFile, err := os.CreateTemp(filepath.Join(g.baseDir, "work"), "cidx-*")
+	if err != nil {
+		return "", err
+	}
+	idxPath := idxFile.Name()
+	_ = idxFile.Close()
+	_ = os.Remove(idxPath)
+	defer os.Remove(idxPath)
+	idxEnv := []string{"GIT_INDEX_FILE=" + idxPath}
+	headOut, err := g.gitWithEnv(bareDir, idxEnv, "", "rev-parse", "refs/heads/"+branch)
+	if err != nil {
+		return "", err
+	}
+	parent := strings.TrimSpace(headOut)
+	if _, err := g.gitWithEnv(bareDir, idxEnv, "", "read-tree", parent+"^{tree}"); err != nil {
+		return "", err
+	}
+	if _, err := g.gitWithEnv(bareDir, idxEnv, "", "update-index", "--force-remove", path); err != nil {
+		return "", err
+	}
+	treeOut, err := g.gitWithEnv(bareDir, idxEnv, "", "write-tree")
+	if err != nil {
+		return "", err
+	}
+	commitOut, err := g.gitWithEnv(bareDir, idxEnv, "", "commit-tree", strings.TrimSpace(treeOut), "-p", parent, "-m", message)
+	if err != nil {
+		return "", err
+	}
+	commit := strings.TrimSpace(commitOut)
+	if _, err := g.gitWithEnv(bareDir, idxEnv, "", "update-ref", "refs/heads/"+branch, commit, parent); err != nil {
+		return "", err
+	}
+	return commit, nil
 }
 
 func (g *GitHubServer) handleGetBranchRef(w http.ResponseWriter, r *http.Request) {
@@ -3034,6 +3148,12 @@ func (g *GitHubServer) handleCreateRelease(w http.ResponseWriter, r *http.Reques
 		writeJSONResp(w, http.StatusBadRequest, map[string]string{"message": "tag_name required"})
 		return
 	}
+	if !body.Draft {
+		if err := g.ensureReleaseTag(repo, &ghRelease{TagName: body.TagName, TargetCommitish: body.TargetCommitish}); err != nil {
+			writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+			return
+		}
+	}
 	g.mu.Lock()
 	id := g.nextIDLocked()
 	rel := &ghRelease{
@@ -3088,6 +3208,13 @@ func (g *GitHubServer) handlePatchRelease(w http.ResponseWriter, r *http.Request
 	}
 	publishNow := false
 	if body.Draft != nil {
+		if !*body.Draft && !rel.Published {
+			if err := g.ensureReleaseTag(repo, rel); err != nil {
+				g.mu.Unlock()
+				writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+				return
+			}
+		}
 		rel.Draft = *body.Draft
 		if !rel.Draft && !rel.Published {
 			rel.Published = true
@@ -3099,6 +3226,30 @@ func (g *GitHubServer) handlePatchRelease(w http.ResponseWriter, r *http.Request
 		g.emitReleaseWebhook("published", repo, rel)
 	}
 	writeJSONResp(w, http.StatusOK, rel)
+}
+
+// ensureReleaseTag gives a published release its git tag, as GitHub does: a tag that does not exist is created at the
+// release's target_commitish (the default branch when empty); an existing tag is kept as it is. Called before the
+// release is recorded as published, so a release whose target resolves to no commit is refused.
+func (g *GitHubServer) ensureReleaseTag(repo *ghRepository, rel *ghRelease) error {
+	ref := "refs/tags/" + rel.TagName
+	if _, code, err := g.gitOutExit(repo.BareDir, "show-ref", "--verify", "--quiet", ref); err != nil {
+		return fmt.Errorf("release %s: reading tag: %w", rel.TagName, err)
+	} else if code == 0 {
+		return nil
+	}
+	target := rel.TargetCommitish
+	if target == "" {
+		target = repo.DefaultBranch
+	}
+	sha, err := g.gitStdout(repo.BareDir, "rev-parse", "--verify", "--quiet", target+"^{commit}")
+	if err != nil || strings.TrimSpace(sha) == "" {
+		return fmt.Errorf("release %s: target_commitish %q names no commit in %s", rel.TagName, target, repo.FullName)
+	}
+	if _, err := g.gitStdout(repo.BareDir, "update-ref", ref, strings.TrimSpace(sha), ""); err != nil {
+		return fmt.Errorf("release %s: creating tag: %w", rel.TagName, err)
+	}
+	return nil
 }
 
 func (g *GitHubServer) handleGetReleaseByTag(w http.ResponseWriter, r *http.Request) {
@@ -3191,6 +3342,7 @@ func (g *GitHubServer) workflowRunJSON(run *ghWorkflowRun) map[string]any {
 	out := map[string]any{
 		"id":             run.ID,
 		"run_number":     run.RunNumber,
+		"run_attempt":    max(run.RunAttempt, 1),
 		"name":           run.Name,
 		"event":          run.Event,
 		"head_sha":       run.HeadSHA,

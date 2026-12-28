@@ -1,4 +1,4 @@
-package analytics
+package artefacttrust
 
 import (
 	"context"
@@ -145,12 +145,12 @@ func (s *Service) handleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uri := "https://" + host + "/" + strings.Join(segs, "/")
-	h, err := digestHex(req.Digest)
+	h, err := DigestHex(req.Digest)
 	if err != nil {
 		serviceError(w, http.StatusBadRequest, "analytics signing: "+err.Error())
 		return
 	}
-	if err := hasStoredManifest(r.Context(), s.Store, app.App, req.Repository, req.Digest); err != nil {
+	if err := HasStoredManifest(r.Context(), s.Store, app.App, req.Repository, req.Digest); err != nil {
 		serviceError(w, http.StatusNotFound, "analytics signing: the artefact is not in the registry: "+err.Error())
 		return
 	}
@@ -187,16 +187,16 @@ func (s *Service) storeAttestation(ctx context.Context, app, repo, digest string
 	if err != nil {
 		return err
 	}
-	cfg, layer := DigestOf(emptyConfig), DigestOf(body)
-	if err := s.Store.PutBlob(ctx, app, cfg, emptyConfig); err != nil {
+	cfg, layer := DigestOf(EmptyConfig), DigestOf(body)
+	if err := s.Store.PutBlob(ctx, app, cfg, EmptyConfig); err != nil {
 		return err
 	}
 	if err := s.Store.PutBlob(ctx, app, layer, body); err != nil {
 		return err
 	}
-	m := ociManifest{SchemaVersion: 2, MediaType: OCIManifestMediaType, ArtifactType: AttestationMediaType,
-		Config: ociDescriptor{MediaType: ociEmptyMediaType, Digest: cfg, Size: int64(len(emptyConfig))},
-		Layers: []ociDescriptor{{MediaType: AttestationMediaType, Digest: layer, Size: int64(len(body))}}}
+	m := Manifest{SchemaVersion: 2, MediaType: OCIManifestMediaType, ArtifactType: AttestationMediaType,
+		Config: Descriptor{MediaType: ociEmptyMediaType, Digest: cfg, Size: int64(len(EmptyConfig))},
+		Layers: []Descriptor{{MediaType: AttestationMediaType, Digest: layer, Size: int64(len(body))}}}
 	mb, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -283,12 +283,12 @@ func (s *Service) handleRegistry(w http.ResponseWriter, r *http.Request) {
 				serviceError(w, http.StatusBadRequest, "analytics registry: manifest does not hash to "+ref)
 				return
 			}
-			var mf ociManifest
+			var mf Manifest
 			if err := json.Unmarshal(b, &mf); err != nil || mf.MediaType != OCIManifestMediaType {
 				serviceError(w, http.StatusBadRequest, "analytics registry: only OCI image manifests are accepted")
 				return
 			}
-			for _, desc := range append([]ociDescriptor{mf.Config}, mf.Layers...) {
+			for _, desc := range append([]Descriptor{mf.Config}, mf.Layers...) {
 				if _, err := s.Store.Blob(ctx, app.App, desc.Digest); err != nil {
 					serviceError(w, http.StatusBadRequest, "analytics registry: manifest names unknown blob "+desc.Digest)
 					return

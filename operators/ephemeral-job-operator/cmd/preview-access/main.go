@@ -207,7 +207,7 @@ func platformMechanisms(mgr manager.Manager, index *previewaccess.Index, ns stri
 		Verify:  &previewaccess.Verifier{Issuer: issuer, JWKSURL: jwks, HTTP: &http.Client{Timeout: 10 * time.Second}},
 		Log:     log,
 	}
-	session := &previewaccess.CookieSession{Index: index, Codes: &previewaccess.Codes{}, Signer: signer, Log: log}
+	session := &previewaccess.CookieSession{PreviewBase: "https://{host}", Index: index, Codes: &previewaccess.Codes{}, Signer: signer, Log: log}
 	return identity, session
 }
 

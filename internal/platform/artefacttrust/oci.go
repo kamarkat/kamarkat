@@ -1,4 +1,4 @@
-package analytics
+package artefacttrust
 
 import (
 	"bytes"
@@ -25,25 +25,25 @@ const (
 // AttestationTag is the tag an artefact's attestation is published under,
 // next to it in the same repository: sha256-<hex>.att.
 func AttestationTag(digest string) (string, error) {
-	h, err := digestHex(digest)
+	h, err := DigestHex(digest)
 	if err != nil {
 		return "", err
 	}
 	return "sha256-" + h + ".att", nil
 }
 
-type ociDescriptor struct {
+type Descriptor struct {
 	MediaType string `json:"mediaType"`
 	Digest    string `json:"digest"`
 	Size      int64  `json:"size"`
 }
 
-type ociManifest struct {
-	SchemaVersion int             `json:"schemaVersion"`
-	MediaType     string          `json:"mediaType"`
-	ArtifactType  string          `json:"artifactType,omitempty"`
-	Config        ociDescriptor   `json:"config"`
-	Layers        []ociDescriptor `json:"layers"`
+type Manifest struct {
+	SchemaVersion int          `json:"schemaVersion"`
+	MediaType     string       `json:"mediaType"`
+	ArtifactType  string       `json:"artifactType,omitempty"`
+	Config        Descriptor   `json:"config"`
+	Layers        []Descriptor `json:"layers"`
 }
 
 // OCI distribution API paths (distribution-spec v1.1).
@@ -51,8 +51,8 @@ func ociBlobUploadsPath(repo string) string   { return "/v2/" + repo + "/blobs/u
 func ociManifestPath(repo, ref string) string { return "/v2/" + repo + "/manifests/" + ref }
 func ociBlobPath(repo, digest string) string  { return "/v2/" + repo + "/blobs/" + digest }
 
-// emptyConfig is the OCI empty descriptor's content.
-var emptyConfig = []byte("{}")
+// EmptyConfig is the OCI empty descriptor's content.
+var EmptyConfig = []byte("{}")
 
 // OCIClient speaks the OCI distribution API to one registry.
 type OCIClient struct {
@@ -81,20 +81,20 @@ func (c OCIClient) do(req *http.Request) (*http.Response, error) {
 // DigestOf is the OCI digest of b: sha256:<hex>.
 func DigestOf(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
 
-func (c OCIClient) pushBlob(ctx context.Context, repo string, b []byte) (ociDescriptor, error) {
+func (c OCIClient) pushBlob(ctx context.Context, repo string, b []byte) (Descriptor, error) {
 	d := DigestOf(b)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+ociBlobUploadsPath(repo), nil)
 	res, err := c.do(req)
 	if err != nil {
-		return ociDescriptor{}, err
+		return Descriptor{}, err
 	}
 	_ = res.Body.Close()
 	if res.StatusCode != http.StatusAccepted {
-		return ociDescriptor{}, fmt.Errorf("starting a blob upload to %s: HTTP %d", repo, res.StatusCode)
+		return Descriptor{}, fmt.Errorf("starting a blob upload to %s: HTTP %d", repo, res.StatusCode)
 	}
 	loc, err := url.Parse(res.Header.Get("Location"))
 	if err != nil {
-		return ociDescriptor{}, err
+		return Descriptor{}, err
 	}
 	base, _ := url.Parse(c.Base)
 	loc = base.ResolveReference(loc)
@@ -105,16 +105,16 @@ func (c OCIClient) pushBlob(ctx context.Context, repo string, b []byte) (ociDesc
 	req.Header.Set(HeaderContentType, ociBlobMediaType)
 	res, err = c.do(req)
 	if err != nil {
-		return ociDescriptor{}, err
+		return Descriptor{}, err
 	}
 	_ = res.Body.Close()
 	if res.StatusCode != http.StatusCreated {
-		return ociDescriptor{}, fmt.Errorf("uploading blob %s to %s: HTTP %d", d, repo, res.StatusCode)
+		return Descriptor{}, fmt.Errorf("uploading blob %s to %s: HTTP %d", d, repo, res.StatusCode)
 	}
-	return ociDescriptor{Digest: d, Size: int64(len(b))}, nil
+	return Descriptor{Digest: d, Size: int64(len(b))}, nil
 }
 
-func (c OCIClient) pushManifest(ctx context.Context, repo, reference string, m ociManifest) (string, error) {
+func (c OCIClient) pushManifest(ctx context.Context, repo, reference string, m Manifest) (string, error) {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -132,8 +132,8 @@ func (c OCIClient) pushManifest(ctx context.Context, repo, reference string, m o
 	return DigestOf(b), nil
 }
 
-func (c OCIClient) pushSingleLayer(ctx context.Context, repo, reference, artifactType, configType, layerType string, layer []byte) (string, error) {
-	cfg, err := c.pushBlob(ctx, repo, emptyConfig)
+func (c OCIClient) PushSingleLayer(ctx context.Context, repo, reference, artifactType, configType, layerType string, layer []byte) (string, error) {
+	cfg, err := c.pushBlob(ctx, repo, EmptyConfig)
 	if err != nil {
 		return "", err
 	}
@@ -143,19 +143,12 @@ func (c OCIClient) pushSingleLayer(ctx context.Context, repo, reference, artifac
 		return "", err
 	}
 	l.MediaType = layerType
-	m := ociManifest{SchemaVersion: 2, MediaType: OCIManifestMediaType, ArtifactType: artifactType, Config: cfg, Layers: []ociDescriptor{l}}
+	m := Manifest{SchemaVersion: 2, MediaType: OCIManifestMediaType, ArtifactType: artifactType, Config: cfg, Layers: []Descriptor{l}}
 	if reference == "" {
 		b, _ := json.Marshal(m)
 		reference = DigestOf(b)
 	}
 	return c.pushManifest(ctx, repo, reference, m)
-}
-
-// PushArtefact publishes an artefact layer (PackLayer's output) and returns its
-// manifest digest. The manifest is deterministic: the same layer always has
-// the same digest.
-func (c OCIClient) PushArtefact(ctx context.Context, repo string, layer []byte) (string, error) {
-	return c.pushSingleLayer(ctx, repo, "", ArtefactConfigMediaType, ArtefactConfigMediaType, ArtefactLayerMediaType, layer)
 }
 
 // PushAttestation publishes a signed envelope for digest under AttestationTag.
@@ -168,7 +161,7 @@ func (c OCIClient) PushAttestation(ctx context.Context, repo, digest string, env
 	if err != nil {
 		return err
 	}
-	_, err = c.pushSingleLayer(ctx, repo, tag, AttestationMediaType, ociEmptyMediaType, AttestationMediaType, b)
+	_, err = c.PushSingleLayer(ctx, repo, tag, AttestationMediaType, ociEmptyMediaType, AttestationMediaType, b)
 	return err
 }
 
@@ -195,37 +188,37 @@ func (c OCIClient) get(ctx context.Context, path, accept string, limit int64) ([
 	return b, nil
 }
 
-// ociReader reads manifests and blobs: an OCIClient over HTTP, or a store.
-type ociReader interface {
-	manifestBytes(ctx context.Context, repo, reference string) ([]byte, error)
-	blobBytes(ctx context.Context, repo, digest string) ([]byte, error)
+// Reader reads manifests and blobs: an OCIClient over HTTP, or a store.
+type Reader interface {
+	ManifestBytes(ctx context.Context, repo, reference string) ([]byte, error)
+	BlobBytes(ctx context.Context, repo, digest string) ([]byte, error)
 }
 
-func (c OCIClient) manifestBytes(ctx context.Context, repo, reference string) ([]byte, error) {
+func (c OCIClient) ManifestBytes(ctx context.Context, repo, reference string) ([]byte, error) {
 	return c.get(ctx, ociManifestPath(repo, reference), OCIManifestMediaType, maxManifestBytes)
 }
 
-func (c OCIClient) blobBytes(ctx context.Context, repo, digest string) ([]byte, error) {
+func (c OCIClient) BlobBytes(ctx context.Context, repo, digest string) ([]byte, error) {
 	return c.get(ctx, ociBlobPath(repo, digest), "", maxLayerBytes)
 }
 
-func readManifest(ctx context.Context, r ociReader, repo, reference string) (ociManifest, string, error) {
-	b, err := r.manifestBytes(ctx, repo, reference)
+func ReadManifest(ctx context.Context, r Reader, repo, reference string) (Manifest, string, error) {
+	b, err := r.ManifestBytes(ctx, repo, reference)
 	if err != nil {
-		return ociManifest{}, "", err
+		return Manifest{}, "", err
 	}
-	var m ociManifest
+	var m Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return ociManifest{}, "", fmt.Errorf("manifest %s:%s: %w", repo, reference, err)
+		return Manifest{}, "", fmt.Errorf("manifest %s:%s: %w", repo, reference, err)
 	}
 	return m, DigestOf(b), nil
 }
 
-func singleLayer(ctx context.Context, r ociReader, repo string, m ociManifest, layerType string) ([]byte, error) {
+func SingleLayer(ctx context.Context, r Reader, repo string, m Manifest, layerType string) ([]byte, error) {
 	if len(m.Layers) != 1 || m.Layers[0].MediaType != layerType {
 		return nil, fmt.Errorf("admission: %s must have exactly one %s layer", repo, layerType)
 	}
-	b, err := r.blobBytes(ctx, repo, m.Layers[0].Digest)
+	b, err := r.BlobBytes(ctx, repo, m.Layers[0].Digest)
 	if err != nil {
 		return nil, err
 	}
@@ -248,43 +241,15 @@ func SplitArtefactRef(ref string) (host, repo, digest string, err error) {
 	return repository[:i], repository[i+1:], digest, nil
 }
 
-// FetchArtefact fetches an artefact and its attestation by digest. The digest
-// is recomputed from the manifest bytes, never taken from the registry.
-func (c OCIClient) FetchArtefact(ctx context.Context, repo, digest string) (Fetched, error) {
-	return fetchArtefact(ctx, c, repo, digest)
-}
-
-func fetchArtefact(ctx context.Context, r ociReader, repo, digest string) (Fetched, error) {
-	m, got, err := readManifest(ctx, r, repo, digest)
-	if err != nil {
-		return Fetched{}, fmt.Errorf("admission: fetching %s@%s: %w", repo, digest, err)
+// ParseArtefactRef splits <repository>@sha256:<hex>.
+func ParseArtefactRef(ref string) (repository, digest string, err error) {
+	i := strings.LastIndex(ref, "@")
+	if i <= 0 {
+		return "", "", fmt.Errorf("artefact %q is not <repository>@sha256:<hex>: a tag is not an immutable reference", ref)
 	}
-	if got != digest {
-		return Fetched{Digest: got}, nil
+	repository, digest = ref[:i], ref[i+1:]
+	if _, err := DigestHex(digest); err != nil {
+		return "", "", err
 	}
-	if m.Config.MediaType != ArtefactConfigMediaType {
-		return Fetched{}, fmt.Errorf("admission: %s@%s is not an analytics artefact (config %q)", repo, digest, m.Config.MediaType)
-	}
-	layer, err := singleLayer(ctx, r, repo, m, ArtefactLayerMediaType)
-	if err != nil {
-		return Fetched{}, err
-	}
-	files, err := ReadLayer(bytes.NewReader(layer))
-	if err != nil {
-		return Fetched{}, err
-	}
-	tag, _ := AttestationTag(digest)
-	am, _, err := readManifest(ctx, r, repo, tag)
-	if err != nil {
-		return Fetched{}, fmt.Errorf("admission: %s@%s has no attestation (%s): %w", repo, digest, tag, err)
-	}
-	ab, err := singleLayer(ctx, r, repo, am, AttestationMediaType)
-	if err != nil {
-		return Fetched{}, err
-	}
-	var env Envelope
-	if err := json.Unmarshal(ab, &env); err != nil {
-		return Fetched{}, fmt.Errorf("admission: attestation of %s is not a DSSE envelope: %w", digest, err)
-	}
-	return Fetched{Digest: digest, Files: files, Attestation: env}, nil
+	return repository, digest, nil
 }

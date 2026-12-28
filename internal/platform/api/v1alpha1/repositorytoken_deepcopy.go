@@ -6,7 +6,7 @@ import (
 )
 
 // DeepCopyInto copies the receiver into out.
-func (in *GitHubRepoToken) DeepCopyInto(out *GitHubRepoToken) {
+func (in *RepositoryToken) DeepCopyInto(out *RepositoryToken) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
@@ -14,45 +14,41 @@ func (in *GitHubRepoToken) DeepCopyInto(out *GitHubRepoToken) {
 	in.Status.DeepCopyInto(&out.Status)
 }
 
-// DeepCopy creates a new GitHubRepoToken copy.
-func (in *GitHubRepoToken) DeepCopy() *GitHubRepoToken {
+// DeepCopy creates a new RepositoryToken copy.
+func (in *RepositoryToken) DeepCopy() *RepositoryToken {
 	if in == nil {
 		return nil
 	}
-	out := new(GitHubRepoToken)
+	out := new(RepositoryToken)
 	in.DeepCopyInto(out)
 	return out
 }
 
 // DeepCopyObject implements runtime.Object.
-func (in *GitHubRepoToken) DeepCopyObject() runtime.Object {
+func (in *RepositoryToken) DeepCopyObject() runtime.Object {
 	if c := in.DeepCopy(); c != nil {
 		return c
 	}
 	return nil
 }
 
-// DeepCopyInto copies GitHubRepoTokenSpec into out.
-func (in *GitHubRepoTokenSpec) DeepCopyInto(out *GitHubRepoTokenSpec) {
+// DeepCopyInto copies RepositoryTokenSpec into out.
+func (in *RepositoryTokenSpec) DeepCopyInto(out *RepositoryTokenSpec) {
 	*out = *in
-	if in.AgentSelector != nil {
-		in, out := &in.AgentSelector, &out.AgentSelector
-		*out = (*in).DeepCopy()
-	}
 }
 
-// DeepCopy creates a new GitHubRepoTokenSpec copy.
-func (in *GitHubRepoTokenSpec) DeepCopy() *GitHubRepoTokenSpec {
+// DeepCopy creates a new RepositoryTokenSpec copy.
+func (in *RepositoryTokenSpec) DeepCopy() *RepositoryTokenSpec {
 	if in == nil {
 		return nil
 	}
-	out := new(GitHubRepoTokenSpec)
+	out := new(RepositoryTokenSpec)
 	in.DeepCopyInto(out)
 	return out
 }
 
-// DeepCopyInto copies GitHubRepoTokenStatus into out.
-func (in *GitHubRepoTokenStatus) DeepCopyInto(out *GitHubRepoTokenStatus) {
+// DeepCopyInto copies RepositoryTokenStatus into out.
+func (in *RepositoryTokenStatus) DeepCopyInto(out *RepositoryTokenStatus) {
 	*out = *in
 	if in.ExpiresAt != nil {
 		in, out := &in.ExpiresAt, &out.ExpiresAt
@@ -71,42 +67,42 @@ func (in *GitHubRepoTokenStatus) DeepCopyInto(out *GitHubRepoTokenStatus) {
 	}
 }
 
-// DeepCopy creates a new GitHubRepoTokenStatus copy.
-func (in *GitHubRepoTokenStatus) DeepCopy() *GitHubRepoTokenStatus {
+// DeepCopy creates a new RepositoryTokenStatus copy.
+func (in *RepositoryTokenStatus) DeepCopy() *RepositoryTokenStatus {
 	if in == nil {
 		return nil
 	}
-	out := new(GitHubRepoTokenStatus)
+	out := new(RepositoryTokenStatus)
 	in.DeepCopyInto(out)
 	return out
 }
 
-// DeepCopyInto copies GitHubRepoTokenList into out.
-func (in *GitHubRepoTokenList) DeepCopyInto(out *GitHubRepoTokenList) {
+// DeepCopyInto copies RepositoryTokenList into out.
+func (in *RepositoryTokenList) DeepCopyInto(out *RepositoryTokenList) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ListMeta.DeepCopyInto(&out.ListMeta)
 	if in.Items != nil {
 		in, out := &in.Items, &out.Items
-		*out = make([]GitHubRepoToken, len(*in))
+		*out = make([]RepositoryToken, len(*in))
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
 }
 
-// DeepCopy creates a new GitHubRepoTokenList copy.
-func (in *GitHubRepoTokenList) DeepCopy() *GitHubRepoTokenList {
+// DeepCopy creates a new RepositoryTokenList copy.
+func (in *RepositoryTokenList) DeepCopy() *RepositoryTokenList {
 	if in == nil {
 		return nil
 	}
-	out := new(GitHubRepoTokenList)
+	out := new(RepositoryTokenList)
 	in.DeepCopyInto(out)
 	return out
 }
 
 // DeepCopyObject implements runtime.Object.
-func (in *GitHubRepoTokenList) DeepCopyObject() runtime.Object {
+func (in *RepositoryTokenList) DeepCopyObject() runtime.Object {
 	if c := in.DeepCopy(); c != nil {
 		return c
 	}

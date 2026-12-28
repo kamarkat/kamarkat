@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protowire"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -38,28 +37,24 @@ type CallerResolver interface {
 
 // Proxy routes Git Smart HTTP requests to an upstream Git host while enforcing
 // per-caller entitlement and injecting per-repository credentials from declared
-// GitHubRepoToken Secrets.
+// RepositoryToken Secrets.
 type Proxy struct {
-	Upstream  *url.URL
-	Transport http.RoundTripper
+	// Upstreams is each repository host's git origin (ADR-126 §1), by the host a repository's credential names.
+	Upstreams map[string]Upstream
 	K8s       client.Client
 	Clientset kubernetes.Interface
 	Namespace string
-	Resolver  CallerResolver
+	// Resolver resolves an Actor token to the kagent Agent it belongs to.
+	Resolver CallerResolver
+	// Actors verifies the platform-minted Actor token every request carries.
+	Actors ActorVerifier
+	// Authorizer is the application's authorizer each request is checked against (ADR-121, ADR-126 §2).
+	Authorizer Authorizer
 }
 
 // Handler returns an http.Handler enforcing caller entitlement and
-// per-repository GitHubRepoToken authorization.
+// per-repository RepositoryToken authorization.
 func (p *Proxy) Handler() http.Handler {
-	rev := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = p.Upstream.Scheme
-			req.URL.Host = p.Upstream.Host
-			req.Host = p.Upstream.Host
-		},
-		Transport:     p.Transport,
-		FlushInterval: -1,
-	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		owner, repo, ok := parseGitRepoFromPath(r.URL.Path)
@@ -71,69 +66,72 @@ func (p *Proxy) Handler() http.Handler {
 			r.URL.Query().Get("service") == "git-receive-pack"
 
 		actorJWT := extractActorJWT(r)
-		if actorJWT == "" || p.Resolver == nil {
+		if actorJWT == "" || p.Actors == nil || p.Authorizer == nil {
 			http.Error(w, fmt.Sprintf("caller identity required for repository %s/%s", owner, repo), http.StatusForbidden)
 			return
 		}
-		caller, err := p.Resolver.ResolveCaller(r.Context(), actorJWT)
-		if err != nil || caller == nil {
-			http.Error(w, fmt.Sprintf("caller identity rejected for repository %s/%s", owner, repo), http.StatusForbidden)
+		// The caller's identities: the Actor its token names, always, and its Agent when it belongs to one.
+		actor, err := p.Actors.Verify(r.Context(), actorJWT)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("caller identity rejected for repository %s/%s: %v", owner, repo, err), http.StatusForbidden)
 			return
+		}
+		subjects := []string{actor.Subject()}
+		if p.Resolver != nil {
+			caller, rErr := p.Resolver.ResolveCaller(r.Context(), actorJWT)
+			switch {
+			case rErr == nil && caller != nil:
+				subjects = append(subjects, AgentSubject(caller))
+			case rErr != nil && !isNoAgent(rErr):
+				http.Error(w, fmt.Sprintf("resolving the caller's Agent for repository %s/%s: %v", owner, repo, rErr), http.StatusBadGateway)
+				return
+			}
 		}
 
 		var opts []client.ListOption
-		nsScope := p.Namespace
-		if nsScope == "" {
-			nsScope = caller.Namespace
+		if p.Namespace != "" {
+			opts = append(opts, client.InNamespace(p.Namespace))
 		}
-		if nsScope != "" {
-			opts = append(opts, client.InNamespace(nsScope))
-		}
-		var list computev1alpha1.GitHubRepoTokenList
+		var list computev1alpha1.RepositoryTokenList
 		if err := p.K8s.List(r.Context(), &list, opts...); err != nil {
-			http.Error(w, fmt.Sprintf("listing GitHubRepoTokens: %v", err), http.StatusBadGateway)
+			http.Error(w, fmt.Sprintf("listing repository credentials: %v", err), http.StatusBadGateway)
 			return
 		}
-
-		var chosen *computev1alpha1.GitHubRepoToken
-		sawMatchingRepoPerm := false
-		callerLabels := labels.Set(caller.Labels)
+		// The repository's credential for exactly this permission: a fetch uses its read credential, a push its
+		// write credential.
+		want, relation := "read", "reader"
+		if needsWrite {
+			want, relation = "write", "writer"
+		}
+		var chosen *computev1alpha1.RepositoryToken
 		for i := range list.Items {
 			item := &list.Items[i]
-			if !strings.EqualFold(strings.TrimSpace(item.Spec.Repository.Owner), owner) ||
-				!strings.EqualFold(strings.TrimSpace(item.Spec.Repository.Name), repo) {
-				continue
-			}
-			perm := strings.ToLower(strings.TrimSpace(item.Spec.Permissions.Contents))
-			if needsWrite && perm != "write" {
-				continue
-			}
-			if perm != "write" && perm != "read" {
-				continue
-			}
-			sawMatchingRepoPerm = true
-			if item.Spec.AgentSelector == nil {
-				continue
-			}
-			sel, selErr := metav1.LabelSelectorAsSelector(item.Spec.AgentSelector)
-			if selErr != nil || !sel.Matches(callerLabels) {
-				continue
-			}
-			if perm == "write" {
+			if strings.EqualFold(strings.TrimSpace(item.Spec.Repository.Owner), owner) &&
+				strings.EqualFold(strings.TrimSpace(item.Spec.Repository.Name), repo) &&
+				strings.ToLower(strings.TrimSpace(item.Spec.Permissions.Contents)) == want {
 				chosen = item
 				break
 			}
-			if chosen == nil {
-				chosen = item
-			}
 		}
-
 		if chosen == nil {
-			if sawMatchingRepoPerm {
-				http.Error(w, fmt.Sprintf("agent %s/%s is not entitled to repository %s/%s", caller.Namespace, caller.Name, owner, repo), http.StatusForbidden)
+			http.Error(w, fmt.Sprintf("repository %s/%s has no %s credential", owner, repo, want), http.StatusForbidden)
+			return
+		}
+		object := "repository:" + owner + "/" + repo
+		allowed := false
+		for _, subject := range subjects {
+			ok, cErr := p.Authorizer.Check(r.Context(), chosen.Spec.Authorizer.StoreID, chosen.Spec.Authorizer.ModelID, subject, relation, object)
+			if cErr != nil {
+				http.Error(w, fmt.Sprintf("authorizing %s on repository %s/%s: %v", relation, owner, repo, cErr), http.StatusForbidden)
 				return
 			}
-			http.Error(w, fmt.Sprintf("repository %s/%s is not authorized by any GitHubRepoToken", owner, repo), http.StatusForbidden)
+			if ok {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.Error(w, fmt.Sprintf("%s is not a %s of repository %s/%s", strings.Join(subjects, " or "), relation, owner, repo), http.StatusForbidden)
 			return
 		}
 
@@ -143,7 +141,7 @@ func (p *Proxy) Handler() http.Handler {
 		}
 		sec, err := p.Clientset.CoreV1().Secrets(ns).Get(r.Context(), chosen.Spec.SecretName, metav1.GetOptions{})
 		if err != nil {
-			http.Error(w, fmt.Sprintf("reading GitHubRepoToken secret %s/%s: %v", ns, chosen.Spec.SecretName, err), http.StatusForbidden)
+			http.Error(w, fmt.Sprintf("reading RepositoryToken secret %s/%s: %v", ns, chosen.Spec.SecretName, err), http.StatusForbidden)
 			return
 		}
 
@@ -154,14 +152,19 @@ func (p *Proxy) Handler() http.Handler {
 			}
 		}
 		if basic == "" {
-			http.Error(w, fmt.Sprintf("GitHubRepoToken secret %s/%s has no token", ns, chosen.Spec.SecretName), http.StatusForbidden)
+			http.Error(w, fmt.Sprintf("RepositoryToken secret %s/%s has no token", ns, chosen.Spec.SecretName), http.StatusForbidden)
 			return
 		}
 
 		outReq := r.Clone(r.Context())
 		outReq.Header.Del("X-Actor-Identity")
 		outReq.Header.Set("Authorization", "Basic "+basic)
-		rev.ServeHTTP(w, outReq)
+		up, ok := p.Upstreams[chosen.Spec.Host]
+		if !ok || up.URL == nil {
+			http.Error(w, fmt.Sprintf("repository %s/%s is on host %q, which this proxy does not serve", owner, repo, chosen.Spec.Host), http.StatusBadGateway)
+			return
+		}
+		up.reverseProxy().ServeHTTP(w, outReq)
 	})
 }
 
@@ -363,4 +366,22 @@ func decodeMapEntry(b []byte) (string, string, error) {
 		}
 	}
 	return k, v, nil
+}
+
+// Upstream is one repository host's git origin and the transport that reaches it.
+type Upstream struct {
+	URL       *url.URL
+	Transport http.RoundTripper
+}
+
+func (u Upstream) reverseProxy() *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			req.URL.Scheme = u.URL.Scheme
+			req.URL.Host = u.URL.Host
+			req.Host = u.URL.Host
+		},
+		Transport:     u.Transport,
+		FlushInterval: -1,
+	}
 }

@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"net"
 	"net/http"
 	"net/url"
@@ -566,14 +568,76 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	emu.cancel = runCancel
 	emu.runCtx = runCtx
 
+	// Published app exports are read from the instance's object storage, where a product's publish writes them.
+	var staticObjects ejoembedded.StaticObjects
+	if emu.S3 != nil {
+		exports, err := newStaticExports(emu.S3, pki.CACertPEM)
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		staticObjects = exports
+	}
+	// The preview host listens first: links to a preview carry the port it was given (ADR-108).
+	previewMux := http.NewServeMux()
+	previewMux.HandleFunc("GET /__emu/instance", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"instanceId": instanceID,
+			"name":       cfg.Name,
+		})
+	})
+	var (
+		previewHostURL  string
+		previewHostPort int
+		previewHostSrv  *http.Server
+	)
+	if isK3s {
+		previewHostPort = cfg.PreviewHostPort
+		previewHostURL, previewHostSrv, err = startHTTPExact(previewMux, previewHostPort)
+	} else {
+		previewHostURL, previewHostPort, previewHostSrv, err = startHTTPPreferred(previewMux, savedPorts.PreviewHost, usedPorts)
+	}
+	if err != nil {
+		_ = emu.Stop()
+		return nil, err
+	}
+	usedPorts[previewHostPort] = true
+	emu.servers = append(emu.servers, previewHostSrv)
+
+	// The application's app hosts, for its appHosts routes (ADR-108 amendment 2026-12-25): every Ready preview and
+	// published record of its namespace, at the preview host's loopback origin.
+	appOriginPort := previewHostPort
+	gw.AppOrigins = func(ctx context.Context) ([]string, error) {
+		var l computev1alpha1.PreviewAccessList
+		if err := emu.Client.List(ctx, &l, client.InNamespace(cfg.Namespace)); err != nil {
+			return nil, fmt.Errorf("listing the application's preview records: %w", err)
+		}
+		origins := make([]string, 0, len(l.Items))
+		for _, rec := range l.Items {
+			if rec.Status.Host != "" && meta.IsStatusConditionTrue(rec.Status.Conditions, "Ready") {
+				origins = append(origins, fmt.Sprintf("http://%s:%d", rec.Status.Host, appOriginPort))
+			}
+		}
+		return origins, nil
+	}
+
 	previewSurface, err := ejoembedded.SetupWithManager(runCtx, mgr, clientset, ejoembedded.Options{
 		ProvisioningBudget: 15 * time.Second,
 		NetworkPolicy:      cfg.NetworkPolicy,
 		PreviewDomain:      cfg.PreviewDomain,
-		PlatformNamespace:  cfg.PlatformNamespace,
-		OIDCIssuer:         oidcURL,
-		OIDCJWKSURL:        oidcURL + "/jwks.json",
-		Logger:             logr.Discard(),
+		// A loopback origin: browsers treat *.localhost as a secure context, so the preview cookie (Secure,
+		// Partitioned, __Host-) holds over HTTP, and the person's browser needs no trust in the instance's CA.
+		PreviewBase:       fmt.Sprintf("http://{host}:%d", previewHostPort),
+		PlatformNamespace: cfg.PlatformNamespace,
+		OIDCIssuer:        oidcURL,
+		OIDCJWKSURL:       oidcURL + "/jwks.json",
+		Logger:            logr.Discard(),
+		// Read on each request: the kagent stack starts after the operators.
+		Actors: kagentActorRoutes{emu: emu},
+		// The gateway calls for the instance's application, whose namespace declares its app origin, tenant and
+		// app (ADR-108 §3), not for the platform's namespace.
+		Callers:       ejoembedded.StaticCallers(cfg.Namespace),
+		StaticObjects: staticObjects,
 	})
 	if err != nil {
 		_ = emu.Stop()
@@ -587,31 +651,8 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 	usedPorts[previewAppPort] = true
 	gw.PreviewAppAPI = previewSurface.AppAPI
-	previewMux := http.NewServeMux()
-	previewMux.HandleFunc("GET /__emu/instance", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSONResp(w, http.StatusOK, map[string]any{
-			"instanceId": instanceID,
-			"name":       cfg.Name,
-		})
-	})
 	previewMux.Handle("/", previewSurface.Previews)
-	var (
-		previewHostURL  string
-		previewHostPort int
-		previewHostSrv  *http.Server
-	)
-	if isK3s {
-		previewHostPort = cfg.PreviewHostPort
-		previewHostURL, previewHostSrv, err = startHTTPSExact(previewMux, pki.ServerCertPath, pki.ServerKeyPath, previewHostPort)
-	} else {
-		previewHostURL, previewHostPort, previewHostSrv, err = startHTTPSPreferred(previewMux, pki.ServerCertPath, pki.ServerKeyPath, savedPorts.PreviewHost, usedPorts)
-	}
-	if err != nil {
-		_ = emu.Stop()
-		return nil, err
-	}
-	usedPorts[previewHostPort] = true
-	emu.servers = append(emu.servers, previewAppSrv, previewHostSrv)
+	emu.servers = append(emu.servers, previewAppSrv)
 
 	standIns, err := StartStandIns(cfg, baseVC)
 	if err != nil {
@@ -814,30 +855,48 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			return nil, err
 		}
 	}
-	var gitProxy *gitproxy.Proxy
+	// One git proxy for every repository host the instance runs (ADR-126 §1, §2).
+	upstreams := map[string]gitproxy.Upstream{}
 	if emu.GitHub != nil {
 		if err := emu.GitHub.StartTokenRenewers(runCtx, clientset, cfg); err != nil {
 			_ = emu.Stop()
 			return nil, err
 		}
 		emu.GitHub.StartRepoTokenReconciler(runCtx, directClient, clientset)
-		if upstreamGitURL, uErr := url.Parse(emu.GitHub.WebURL); uErr == nil {
-			gitProxy = &gitproxy.Proxy{
-				Upstream:  upstreamGitURL,
-				K8s:       directClient,
-				Clientset: clientset,
+		u, uErr := url.Parse(emu.GitHub.WebURL)
+		if uErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("the GitHub stand-in's address %q: %w", emu.GitHub.WebURL, uErr)
+		}
+		upstreams[RepositoryHostGitHub] = gitproxy.Upstream{URL: u}
+	}
+	if emu.Gitea != nil {
+		emu.Gitea.StartRepoTokenReconciler(runCtx, directClient, clientset)
+		u, uErr := url.Parse(emu.Gitea.URL)
+		if uErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("gitea's address %q: %w", emu.Gitea.URL, uErr)
+		}
+		caPool := x509.NewCertPool()
+		caPool.AppendCertsFromPEM(pki.CACertPEM)
+		upstreams[RepositoryHostGitea] = gitproxy.Upstream{URL: u, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12}}}
+	}
+	var gitProxy *gitproxy.Proxy
+	if len(upstreams) > 0 {
+		gitProxy = &gitproxy.Proxy{Upstreams: upstreams, K8s: directClient, Clientset: clientset}
+		gpURL, gpPort, gpSrv, gpErr := startHTTPDualBind(gitProxy.Handler(), savedPorts.GitHubProxy, usedPorts, bindHost)
+		if gpErr != nil {
+			_ = emu.Stop()
+			return nil, fmt.Errorf("starting the git proxy: %w", gpErr)
+		}
+		usedPorts[gpPort] = true
+		emu.servers = append(emu.servers, gpSrv)
+		ep.GitHubProxy = gpURL
+		if hp := hostPortFromURL(gpURL); hp != "" {
+			if guard != nil {
+				guard.AllowAddr(hp)
 			}
-			if gpURL, gpPort, gpSrv, gpErr := startHTTPDualBind(gitProxy.Handler(), savedPorts.GitHubProxy, usedPorts, bindHost); gpErr == nil {
-				usedPorts[gpPort] = true
-				emu.servers = append(emu.servers, gpSrv)
-				ep.GitHubProxy = gpURL
-				if hp := hostPortFromURL(gpURL); hp != "" {
-					if guard != nil {
-						guard.AllowAddr(hp)
-					}
-					emu.platformAddrs = append(emu.platformAddrs, hp)
-				}
-			}
+			emu.platformAddrs = append(emu.platformAddrs, hp)
 		}
 	}
 	if err := emu.loadRetainedRuntimeState(runCtx); err != nil {
@@ -970,6 +1029,26 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 			CAPEM:    pki.CACertPEM,
 		}
 	}
+	// The git proxy verifies every caller's Actor token and asks the application's authorizer (ADR-126 §2).
+	// Without capabilities.kagent or capabilities.openfga it has neither, and refuses every request.
+	if gitProxy != nil && emu.Kagent != nil && emu.Kagent.IdPIssuerURL != "" {
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(pki.CACertPEM)
+		gitProxy.Actors = &gitproxy.JWKSActorVerifier{
+			Issuer:   emu.Kagent.IdPIssuerURL,
+			JWKSURL:  emu.Kagent.JWKSURL,
+			Audience: GitProxyActorAudience,
+			HTTP:     &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}},
+		}
+	}
+	if gitProxy != nil && emu.OpenFGA != nil {
+		tokenFile, tfErr := openFGATokenFile(stateDir, emu.OpenFGA.Token())
+		if tfErr != nil {
+			_ = emu.Stop()
+			return nil, tfErr
+		}
+		gitProxy.Authorizer = &gitproxy.OpenFGAAuthorizer{URL: openfgaURL, TokenFile: tokenFile}
+	}
 
 	vc := VarContext{
 		RepoDir:     cfg.RepoDir,
@@ -1050,20 +1129,20 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	emu.lifecycleMu.Lock()
 	emu.refreshAppStatusesLocked()
 	_ = savePersistedPorts(stateDir, persistedPorts{
-		Control:       urlPort(ctrlURL),
-		OIDC:          urlPort(oidcURL),
-		Gateway:       urlPort(gwURL),
-		PreviewAppAPI: urlPort(previewAppURL),
-		PreviewHost:   urlPort(previewHostURL),
-		S3:            urlPort(s3URL),
-		WorkspaceSync: urlPort(wsURL),
-		AgentVault:    urlPort(vaultURL),
-		OTLP:          urlPort(otlpURL),
-		Credits:       urlPort(creditsURL),
-		Billing:       urlPort(billingURL),
-		OpenFGA:       urlPort(openfgaURL),
-		GitHubAPI:     urlPort(ep.GitHubAPI),
-		GitHubWeb:     urlPort(ep.GitHubWeb),
+		Control:           urlPort(ctrlURL),
+		OIDC:              urlPort(oidcURL),
+		Gateway:           urlPort(gwURL),
+		PreviewAppAPI:     urlPort(previewAppURL),
+		PreviewHost:       urlPort(previewHostURL),
+		S3:                urlPort(s3URL),
+		WorkspaceSync:     urlPort(wsURL),
+		AgentVault:        urlPort(vaultURL),
+		OTLP:              urlPort(otlpURL),
+		Credits:           urlPort(creditsURL),
+		Billing:           urlPort(billingURL),
+		OpenFGA:           urlPort(openfgaURL),
+		GitHubAPI:         urlPort(ep.GitHubAPI),
+		GitHubWeb:         urlPort(ep.GitHubWeb),
 		GitHubProxy:       urlPort(ep.GitHubProxy),
 		Gitea:             urlPort(ep.Gitea),
 		OCIRegistry:       urlPort("http://" + ep.OCIRegistry),
