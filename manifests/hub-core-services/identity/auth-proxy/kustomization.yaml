@@ -13,5 +13,5 @@ resources:
 # image is always an immutable reference to a specific build rather than whatever
 # `latest` happened to point at when a pod last restarted.
 images:
-- digest: sha256:487f0003d59c5a0f961ce1db5d52241954425bfaeb425f57eacc6447b9e6b19d
+- digest: sha256:28fa57546fc6273087768003995f8047da2fe8f827a4d3be015174f63f1e66ef
   name: ghcr.io/kamarkat/kamarkat/auth-proxy
