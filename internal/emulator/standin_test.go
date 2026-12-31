@@ -197,6 +197,7 @@ func TestStandInViaActorEgressPolicyInjection(t *testing.T) {
 		Namespace: "test-ns",
 		clientset: fakeK8s,
 		pki:       &LocalPKI{},
+		dir:       t.TempDir(),
 	}
 	bridge := newAteapiBridge(sup)
 	bridge.actors[keyNSName("test-ns", "actor-1")] = &ateActorRecord{

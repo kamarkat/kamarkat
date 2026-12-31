@@ -46,6 +46,7 @@ type ActorRef struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.jobRef) ? 1 : 0) + (has(self.actorRef) ? 1 : 0) + (has(self.staticRef) ? 1 : 0) == 1",message="exactly one of jobRef, actorRef and staticRef"
 // +kubebuilder:validation:XValidation:rule="has(self.staticRef) || has(self.port)",message="port is required for a jobRef or actorRef target"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || self.access != 'public' || has(self.staticRef)",message="access public is allowed only with staticRef: a live workload is never public"
+// +kubebuilder:validation:XValidation:rule="!has(self.server) || has(self.staticRef)",message="server is allowed only with staticRef (ADR-127)"
 type PreviewAccessSpec struct {
 	// JobRef is the EphemeralJob whose sandbox serves the preview, in this
 	// namespace. It may be changed: re-pointing keeps the record's host, and
@@ -63,6 +64,11 @@ type PreviewAccessSpec struct {
 	// object-storage prefix the record serves at its host's root. Republishing changes the prefix, never the host.
 	// +optional
 	StaticRef *StaticRef `json:"staticRef,omitempty"`
+
+	// Server routes a staticRef record's server paths to its app's server Actor (ADR-127 §1): a request under one of
+	// its paths is proxied to the Actor, every other request is the export's. Allowed only with staticRef.
+	// +optional
+	Server *PublishedServer `json:"server,omitempty"`
 
 	// Port is the app server's port in that sandbox, for HTTP and WebSocket. Required for a jobRef or actorRef
 	// target; a staticRef has none.
@@ -118,6 +124,17 @@ type StaticRef struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^[^/].*/$`
 	Prefix string `json:"prefix"`
+}
+
+// PublishedServer is a published app's server: the Actor that answers its server paths, on its port.
+type PublishedServer struct {
+	ActorRef ActorRef `json:"actorRef"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// Paths are the path prefixes the server answers, each starting with "/".
+	// +kubebuilder:validation:MinItems=1
+	Paths []string `json:"paths"`
 }
 
 // PreviewAccessMode is who a record's host admits.

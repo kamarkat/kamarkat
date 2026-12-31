@@ -59,6 +59,7 @@ type Config struct {
 	GitHub             GitHubConfig                 `yaml:"github,omitempty" json:"github,omitempty"`
 	Gitea              GiteaConfig                  `yaml:"gitea,omitempty" json:"gitea,omitempty"`
 	StandIns           []HTTPStandInConfig          `yaml:"standIns,omitempty" json:"standIns,omitempty"`
+	YouTube            YouTubeConfig                `yaml:"youtube,omitempty" json:"youtube,omitempty"`
 	Analytics          *analytics.Declaration       `yaml:"analytics,omitempty" json:"analytics,omitempty"` // ADR-123 §1; workloads are app names
 	ImageMap           map[string]ImageTarget       `yaml:"imageMap,omitempty" json:"imageMap,omitempty"`
 	Secrets            map[string]map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
@@ -270,6 +271,38 @@ type CapabilitiesConfig struct {
 	// Analytics runs ADR-123's analytics capability; it needs the analytics:
 	// declaration.
 	Analytics bool `yaml:"analytics" json:"analytics"`
+	// YouTube runs the YouTube stand-in (Google's OAuth, the Data API's upload,
+	// video and playlist operations, and the embedded player); it needs the
+	// youtube: declaration.
+	YouTube bool `yaml:"youtube" json:"youtube"`
+}
+
+// YouTubeConfig declares the YouTube stand-in's Google projects (OAuth clients,
+// each with its own quota) and the Google accounts that can approve them.
+type YouTubeConfig struct {
+	Projects []YouTubeProjectConfig `yaml:"projects,omitempty" json:"projects,omitempty"`
+	Accounts []YouTubeAccountConfig `yaml:"accounts,omitempty" json:"accounts,omitempty"`
+	// ProcessingSeconds is how long a complete upload processes before YouTube
+	// reports it processed (default 3).
+	ProcessingSeconds int `yaml:"processingSeconds,omitempty" json:"processingSeconds,omitempty"`
+}
+
+// YouTubeProjectConfig is one Google Cloud project: an OAuth client and its
+// daily quota. Its client file is exported as KAKT_YOUTUBE_CLIENT_<NAME>_FILE.
+type YouTubeProjectConfig struct {
+	Name string `yaml:"name" json:"name"`
+	// DailyUploads is videos.insert's own daily allowance (default 100).
+	DailyUploads int `yaml:"dailyUploads,omitempty" json:"dailyUploads,omitempty"`
+	// DailyUnits is the project's daily quota for every other operation (default 10000).
+	DailyUnits int `yaml:"dailyUnits,omitempty" json:"dailyUnits,omitempty"`
+}
+
+// YouTubeAccountConfig is a Google account that can sign in; it has a channel
+// unless NoChannel is set.
+type YouTubeAccountConfig struct {
+	Email        string `yaml:"email" json:"email"`
+	ChannelTitle string `yaml:"channelTitle,omitempty" json:"channelTitle,omitempty"`
+	NoChannel    bool   `yaml:"noChannel,omitempty" json:"noChannel,omitempty"`
 }
 
 // GitHubConfig configures the local GitHub App / Git / Actions / Release
@@ -409,7 +442,12 @@ type HostMountSpec struct {
 }
 
 type ImageTarget struct {
-	Command       []string          `yaml:"command" json:"command"`
+	// Command stands in for the image's entrypoint: what runs when a container names no command of its own, or names
+	// a program Commands does not map.
+	Command []string `yaml:"command" json:"command"`
+	// Commands maps a program inside the image to the host program that stands in for it, so a container whose own
+	// command names that program (as Kubernetes overrides the entrypoint) runs it with its arguments.
+	Commands      map[string]string `yaml:"commands,omitempty" json:"commands,omitempty"`
 	Workdir       string            `yaml:"workdir,omitempty" json:"workdir,omitempty"`
 	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	Mounts        []HostMountSpec   `yaml:"mounts,omitempty" json:"mounts,omitempty"`

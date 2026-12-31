@@ -84,6 +84,8 @@ func TestEnvtestAndRepositoryTokensRetainedAcrossRestart(t *testing.T) {
 			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
 			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "repo-tok-1-secret",
+			// Required by the CRD; only the git proxy consults it, and these tests check retention only.
+			Authorizer: computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
 	if err := emu1.Client.Create(ctx, tokCR); err != nil {
@@ -277,6 +279,8 @@ func TestKagentResourcesRetainedAcrossRestart(t *testing.T) {
 			Repository:  computev1alpha1.RepositoryRef{Owner: "acme-org", Name: "biz-r1"},
 			Permissions: computev1alpha1.RepositoryTokenPermissions{Contents: "write"},
 			SecretName:  "repo-tok-1-secret",
+			// Required by the CRD; only the git proxy consults it, and these tests check retention only.
+			Authorizer: computev1alpha1.RepositoryTokenAuthorizer{StoreID: "store", ModelID: "model"},
 		},
 	}
 	if err := emu1.Client.Create(ctx, tokCR); err != nil {

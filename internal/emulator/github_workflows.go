@@ -29,10 +29,14 @@ type ghWorkflowFile struct {
 }
 
 type ghWorkflowJob struct {
-	If    string            `yaml:"if"`
-	Needs yaml.Node         `yaml:"needs"`
-	Env   map[string]string `yaml:"env"`
-	Steps []ghWorkflowStep  `yaml:"steps"`
+	If string `yaml:"if"`
+	// TimeoutMinutes is jobs.<job>.timeout-minutes: how long the job may run before it is cancelled (GitHub's default
+	// is 360). Each job has its own limit; GitHub sets none for a run as a whole.
+	TimeoutMinutes int                     `yaml:"timeout-minutes"`
+	Needs          yaml.Node               `yaml:"needs"`
+	Env            map[string]string       `yaml:"env"`
+	Services       map[string]ghJobService `yaml:"services"`
+	Steps          []ghWorkflowStep        `yaml:"steps"`
 }
 
 type ghWorkflowStep struct {
@@ -341,9 +345,19 @@ func (g *GitHubServer) executeAndRecordRun(repo *ghRepository, wf ghWorkflowFile
 	}()
 }
 
+// defaultJobTimeout is GitHub Actions' timeout-minutes when a job sets none.
+const defaultJobTimeout = 360 * time.Minute
+
+// jobTimeout is how long a job may run: its timeout-minutes, else GitHub's default.
+func jobTimeout(job ghWorkflowJob) time.Duration {
+	if job.TimeoutMinutes > 0 {
+		return time.Duration(job.TimeoutMinutes) * time.Minute
+	}
+	return defaultJobTimeout
+}
+
 func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepository, wf ghWorkflowFile, run *ghWorkflowRun, ev ghRunTriggerEvent) (string, []ghWorkflowJobRecord) {
-	runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
+	runCtx := ctx
 
 	// Topological sort over jobs respecting needs:
 	jobNames := make([]string, 0, len(wf.Jobs))
@@ -457,6 +471,8 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 			jobEnv["KAKT_NPM_REGISTRY"] = g.npmRegistryURL
 			jobEnv["npm_config_registry"] = g.npmRegistryURL
 			jobEnv["NPM_CONFIG_REGISTRY"] = g.npmRegistryURL
+			// pnpm 11 reads its settings from pnpm_config_* only, never npm_config_*: each package manager is told of the registry.
+			jobEnv["pnpm_config_registry"] = g.npmRegistryURL
 		}
 		for k, v := range wf.Env {
 			jobEnv[k] = expandGHExpr(v, evalCtx)
@@ -468,7 +484,20 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 		jobOK := true
 		var stepLogs strings.Builder
 		var stepRecs []ghWorkflowStepRecord
+		// The job's service containers run beside its steps, for the job's life (GitHub Actions jobs.<job>.services).
+		jobCtx, cancelJob := context.WithTimeout(runCtx, jobTimeout(jobSpec))
+		stopServices, svcErr := g.startJobServices(jobCtx, metaDir, jobSpec.Services, &stepLogs)
+		if svcErr != nil {
+			// As GitHub names it: the job's service containers start in its "Initialize containers" step.
+			jobOK = false
+			fmt.Fprintf(&stepLogs, "job services: %v\n", svcErr)
+			stepRecs = append(stepRecs, ghWorkflowStepRecord{Name: "Initialize containers", Status: "completed", Conclusion: "failure"})
+			stopServices = func() {}
+		}
 		for idx, step := range jobSpec.Steps {
+			if !jobOK {
+				break
+			}
 			stepName := step.Name
 			if stepName == "" && step.Uses != "" {
 				stepName = step.Uses
@@ -488,13 +517,13 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 
 			var stepErr error
 			if step.Uses != "" {
-				stepErr = g.runUsesAction(runCtx, repo, run.ID, wsDir, step, evalCtx, &stepLogs)
+				stepErr = g.runUsesAction(jobCtx, repo, run.ID, wsDir, step, evalCtx, &stepLogs)
 			} else if step.Run != "" {
 				outFile := filepath.Join(metaDir, fmt.Sprintf("output-%d", idx))
 				_ = os.WriteFile(outFile, nil, 0o600)
 				stepEnv["GITHUB_OUTPUT"] = outFile
 				rendered := expandGHExpr(step.Run, evalCtx)
-				stepErr = g.runShellStep(runCtx, wsDir, stepEnv, rendered, &stepLogs)
+				stepErr = g.runShellStep(jobCtx, wsDir, stepEnv, rendered, &stepLogs)
 				if step.ID != "" {
 					stepOutputs[step.ID] = parseGitHubOutputFile(outFile)
 				}
@@ -507,6 +536,8 @@ func (g *GitHubServer) executeWorkflowRun(ctx context.Context, repo *ghRepositor
 			}
 			stepRecs = append(stepRecs, ghWorkflowStepRecord{Name: stepName, Status: "completed", Conclusion: "success"})
 		}
+		stopServices()
+		cancelJob()
 
 		concl := "success"
 		if !jobOK {
@@ -1033,4 +1064,53 @@ func (g *GitHubServer) handleRerunWorkflowRun(w http.ResponseWriter, r *http.Req
 	g.emitWorkflowWebhook("requested", repo, run)
 	g.executeAndRecordRun(repo, wf, run, ev)
 	w.WriteHeader(http.StatusCreated)
+}
+
+// handleWorkflowDispatch is GitHub's "create a workflow dispatch event": it runs the named workflow on a branch, as the
+// workflow file at that branch's head defines it, when the workflow declares the workflow_dispatch trigger. The
+// workflow is named by its file name (business-release.yml) or its path under .github/workflows/.
+func (g *GitHubServer) handleWorkflowDispatch(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	var body struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Ref) == "" {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "ref is required"})
+		return
+	}
+	branch := strings.TrimPrefix(body.Ref, "refs/heads/")
+	sha, err := g.gitStdout(repo.BareDir, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}")
+	if err != nil {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("No ref found for: %s", body.Ref)})
+		return
+	}
+	sha = strings.TrimSpace(sha)
+	wfPath := r.PathValue("workflowId")
+	if !strings.HasPrefix(wfPath, ".github/workflows/") {
+		wfPath = ".github/workflows/" + wfPath
+	}
+	raw, err := g.gitStdout(repo.BareDir, "show", sha+":"+wfPath)
+	if err != nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	var wf ghWorkflowFile
+	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": fmt.Sprintf("Invalid workflow file: %v", err)})
+		return
+	}
+	if !parseWorkflowTrigger(wf.On, "workflow_dispatch").Enabled {
+		writeJSONResp(w, http.StatusUnprocessableEntity, map[string]string{"message": "Workflow does not have 'workflow_dispatch' trigger"})
+		return
+	}
+	g.launchWorkflowRun(repo, wfPath, wf, ghRunTriggerEvent{EventName: "workflow_dispatch", HeadSHA: sha, RefName: branch})
+	w.WriteHeader(http.StatusNoContent)
 }

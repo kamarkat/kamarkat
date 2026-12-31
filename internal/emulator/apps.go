@@ -51,8 +51,20 @@ func resolveImageMapVars(m map[string]ImageTarget, vc VarContext) (map[string]Im
 				mounts = append(mounts, HostMountSpec{Path: mp, ReadOnly: mt.ReadOnly})
 			}
 		}
+		var commands map[string]string
+		if len(t.Commands) > 0 {
+			commands = make(map[string]string, len(t.Commands))
+			for prog, host := range t.Commands {
+				r, err := vc.ResolveString(host)
+				if err != nil {
+					return nil, fmt.Errorf("imageMap[%s].commands[%s]: %w", img, prog, err)
+				}
+				commands[prog] = r
+			}
+		}
 		out[img] = ImageTarget{
 			Command:       cmd,
+			Commands:      commands,
 			Workdir:       wd,
 			Env:           env,
 			Mounts:        mounts,

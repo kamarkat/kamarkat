@@ -246,7 +246,10 @@ func StartKagent(
 	usedPorts[ctrlVirtualPort] = true
 	s.ctrlVirtualPort = ctrlVirtualPort
 	s.allocatedPorts.ControlVirtual = ctrlVirtualPort
-	s.ControlVirtualURL = fmt.Sprintf("http://localhost:%d", ctrlVirtualPort)
+	// The control plane has a hostname of its own, as kagent's chart gives it a Service name
+	// (<release>-controller.<namespace>.svc): kagent treats every origin on the control plane's host as the
+	// control plane, so it must not share `localhost` with the platform services Actors call.
+	s.ControlVirtualURL = fmt.Sprintf("http://kagent-controller.localhost:%d", ctrlVirtualPort)
 
 	// 4. Start bridge + ateapi.Control + atenet-router gRPC servers.
 	s.bridge = newAteapiBridge(s)
@@ -450,6 +453,22 @@ func (s *KagentSupervisor) startControlVirtualFallbackProxy(port int) error {
 	return nil
 }
 
+// processLog is where a kagent process writes: its log file under logs/kagent, kept across its restarts as an app's
+// log is (podrunner.go), and the buffer its readiness error quotes. A kagent process whose decisions are not on disk
+// leaves a session's recovery (a turn failed or left running after a restart) without the evidence of why.
+func (s *KagentSupervisor) processLog(name string, readiness *bytes.Buffer) (io.Writer, error) {
+	dir := filepath.Join(s.stateDir, "logs", "kagent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating the kagent log directory: %w", err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("opening the %s log: %w", name, err)
+	}
+	fmt.Fprintf(f, "=== %s start ts=%s ===\n", name, time.Now().UTC().Format(time.RFC3339))
+	return io.MultiWriter(f, readiness), nil
+}
+
 func (s *KagentSupervisor) startIdPServer(ctx context.Context, port int, poolPath, bundlePath string) error {
 	var logBuf bytes.Buffer
 	cmd := exec.Command(s.resolved.IdPServerBin,
@@ -460,8 +479,12 @@ func (s *KagentSupervisor) startIdPServer(ctx context.Context, port int, poolPat
 		"--log-level", "info",
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout = &logBuf
-	cmd.Stderr = &logBuf
+	out, err := s.processLog("ate-idp-server", &logBuf)
+	if err != nil {
+		return err
+	}
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting ate-idp-server: %w", err)
 	}
@@ -496,8 +519,12 @@ func (s *KagentSupervisor) startController(ctx context.Context, port int, cfgPat
 		envVars["SSL_CERT_FILE"] = s.pki.CACertPath
 	}
 	cmd.Env = mergeEnv(envVars)
-	cmd.Stdout = &logBuf
-	cmd.Stderr = &logBuf
+	out, err := s.processLog("kagent-controller", &logBuf)
+	if err != nil {
+		return err
+	}
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting kagent-controller: %w", err)
 	}
@@ -557,6 +584,9 @@ func (s *KagentSupervisor) writeControllerConfig(cfgPath string, ctrlPort int, o
 		},
 		"sessions": map[string]any{
 			"automatic_recovery": true,
+			// A consumer session's sandbox, workspace and databases live as long as its kagent Session:
+			// an idle Session is deleted after seven days, stated here rather than left to kagent's default.
+			"idle_ttl": "604800s",
 		},
 		"runtime_defaults": map[string]any{
 			"cpu":               "1",

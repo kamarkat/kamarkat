@@ -45,7 +45,7 @@ func TestActorConnectTunnelsToEmulatorNPMRegistry(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(other.Close)
 
-	b := &ateapiBridge{sup: &KagentSupervisor{npmRegistry: reg}}
+	b := &ateapiBridge{sup: &KagentSupervisor{npmRegistry: reg, dir: t.TempDir()}}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.handleActorConnectMITM(w, r, "default", "actor-1", "uid-1", &http.Transport{})
 	}))

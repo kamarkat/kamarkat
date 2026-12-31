@@ -156,7 +156,7 @@ func ResolveCachedPostgresDir(cfg Config) (string, error) {
 	unpackedDir := filepath.Join(cacheDir, "unpacked", fmt.Sprintf("postgres-%s-%s-%s", art.Version, runtime.GOOS, runtime.GOARCH))
 	stampFile := unpackedDir + ".sha256"
 	stampData, rErr := os.ReadFile(stampFile)
-	if rErr == nil && strings.EqualFold(strings.TrimSpace(string(stampData)), art.SHA256) {
+	if rErr == nil && strings.EqualFold(strings.TrimSpace(string(stampData)), postgresUnpackStamp(art.SHA256)) {
 		if _, err := os.Stat(filepath.Join(unpackedDir, "bin", "postgres")); err == nil {
 			if _, err := os.Stat(filepath.Join(unpackedDir, "bin", "initdb")); err == nil {
 				return unpackedDir, nil
@@ -208,7 +208,41 @@ func unpackPostgresJar(jarPath, destDir, wantSHA string) error {
 		_ = os.RemoveAll(destDir)
 		return err
 	}
-	return os.WriteFile(destDir+".sha256", []byte(wantSHA+"\n"), 0o644)
+	if err := unhardenPostgresExecutables(destDir); err != nil {
+		_ = os.RemoveAll(destDir)
+		return err
+	}
+	return os.WriteFile(destDir+".sha256", []byte(postgresUnpackStamp(wantSHA)+"\n"), 0o644)
+}
+
+// postgresUnpackFormat names how an unpacked build was prepared: a build unpacked another way is unpacked again.
+const postgresUnpackFormat = "adhoc-signed"
+
+func postgresUnpackStamp(archiveSHA string) string { return archiveSHA + " " + postgresUnpackFormat }
+
+// unhardenPostgresExecutables re-signs the build's executables ad hoc on macOS. The build is signed with the hardened
+// runtime, under which the loader ignores DYLD_INSERT_LIBRARIES: a consumer's Actor running it (a sandbox image that
+// installs PostgreSQL) would escape actorShimCSource, seeing the host's files instead of the Actor's and binding the
+// host's ports instead of its own. The archive's checksum is verified before this; the code is unchanged.
+func unhardenPostgresExecutables(dir string) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	binDir := filepath.Join(dir, "bin")
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(binDir, e.Name())
+		if out, err := exec.Command("codesign", "--force", "--sign", "-", path).CombinedOutput(); err != nil {
+			return fmt.Errorf("re-signing %s: %w: %s", path, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 // StartPostgresSupervisor validates an external postgresUrl (when provided) or

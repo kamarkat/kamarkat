@@ -751,6 +751,7 @@ config:
     publicUrl: %q
   sessions:
     automaticRecovery: true
+    idleTtl: 604800s
   runtimeDefaults:
     cpu: %q
     memory: %q

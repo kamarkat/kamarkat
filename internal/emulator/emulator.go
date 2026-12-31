@@ -62,6 +62,7 @@ type Emulator struct {
 	Analytics     *AnalyticsSupervisor // ADR-123 capabilities.analytics; nil unless selected
 	GitHub        *GitHubServer        // Local GitHub stand-in (capabilities.github)
 	StandIns      *StandInSet          // Generic HTTP Bearer stand-ins (standIns[])
+	YouTube       *YouTubeServer       // YouTube stand-in (capabilities.youtube)
 	S3            *S3Supervisor        // Supervised versitygw v1.11.0 (capabilities.s3/kagent)
 	Gitea         *GiteaServer         // Supervised Gitea (capabilities.gitea)
 	OCIRegistry   *OCIRegistry         // Local OCI Distribution registry (capabilities.ociRegistry/kagent)
@@ -81,12 +82,14 @@ type Emulator struct {
 	lifecycleMu       sync.Mutex
 	stateDir          string
 	persistDescriptor bool
-	baseConfigHash    string
-	appPorts          AppPortTable
-	appModes          map[string]string
-	reservedPorts     map[int]bool
-	platformAddrs     []string
-	callerGraph       *CallerGraph
+	// retainedStateLoaded is set once the state an earlier run kept is loaded: only then is this run's saved over it.
+	retainedStateLoaded bool
+	baseConfigHash      string
+	appPorts            AppPortTable
+	appModes            map[string]string
+	reservedPorts       map[int]bool
+	platformAddrs       []string
+	callerGraph         *CallerGraph
 
 	snapMu    sync.Mutex
 	snapshots map[string]snapshotState
@@ -520,6 +523,36 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		emu.GitHub = ghSrv
 		emu.servers = append(emu.servers, ghAPISrv, ghWebSrv)
 	}
+	if cfg.Capabilities.YouTube {
+		ytSrv, ytErr := StartYouTubeServer(cfg, stateDir)
+		if ytErr != nil {
+			_ = emu.Stop()
+			return nil, ytErr
+		}
+		ytAPIURL, ytAPIPort, ytAPISrv, err := startHTTPDualBind(ytSrv.APIHandler(), savedPorts.YouTubeAPI, usedPorts, bindHost)
+		if err != nil {
+			_ = emu.Stop()
+			return nil, err
+		}
+		usedPorts[ytAPIPort] = true
+		ytEmbedURL, ytEmbedPort, ytEmbedSrv, err := startHTTPDualBind(ytSrv.EmbedHandler(), savedPorts.YouTubeEmbed, usedPorts, bindHost)
+		if err != nil {
+			_ = ytAPISrv.Close()
+			_ = emu.Stop()
+			return nil, err
+		}
+		usedPorts[ytEmbedPort] = true
+		ytSrv.APIURL = ytAPIURL
+		ytSrv.EmbedURL = ytEmbedURL
+		if err := ytSrv.PublishClientFiles(); err != nil {
+			_ = ytAPISrv.Close()
+			_ = ytEmbedSrv.Close()
+			_ = emu.Stop()
+			return nil, err
+		}
+		emu.YouTube = ytSrv
+		emu.servers = append(emu.servers, ytAPISrv, ytEmbedSrv)
+	}
 
 	kubeconfigPath, testEnv, restCfg, err := provider.StartControlPlane(ctx, cfg, stateDir, assetsDir, extraCRDs)
 	if err != nil {
@@ -676,6 +709,9 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	}
 	if emu.Gitea != nil {
 		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(emu.Gitea.URL))
+	}
+	if emu.YouTube != nil {
+		emu.platformAddrs = append(emu.platformAddrs, hostPortFromURL(emu.YouTube.APIURL), hostPortFromURL(emu.YouTube.EmbedURL))
 	}
 	if emu.OCIRegistry != nil {
 		emu.platformAddrs = append(emu.platformAddrs, emu.OCIRegistry.Host())
@@ -844,6 +880,11 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 	if emu.StandIns != nil {
 		ep.StandIns = emu.StandIns.URLs()
 	}
+	if emu.YouTube != nil {
+		ep.YouTubeAPI = emu.YouTube.APIURL
+		ep.YouTubeEmbed = emu.YouTube.EmbedURL
+		ep.YouTubeClientFiles = emu.YouTube.ClientFiles()
+	}
 
 	if err := SeedBaselineResources(runCtx, directClient, cfg, ep); err != nil {
 		_ = emu.Stop()
@@ -903,6 +944,7 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		_ = emu.Stop()
 		return nil, err
 	}
+	emu.retainedStateLoaded = true
 
 	appIdentityDescs, callerDescs := callerGraph.Descriptors(cfg)
 	pgid, _ := syscall.Getpgid(os.Getpid())
@@ -1143,6 +1185,8 @@ func Start(ctx context.Context, cfg Config, stateDir string) (*Emulator, error) 
 		OpenFGA:           urlPort(openfgaURL),
 		GitHubAPI:         urlPort(ep.GitHubAPI),
 		GitHubWeb:         urlPort(ep.GitHubWeb),
+		YouTubeAPI:        urlPort(ep.YouTubeAPI),
+		YouTubeEmbed:      urlPort(ep.YouTubeEmbed),
 		GitHubProxy:       urlPort(ep.GitHubProxy),
 		Gitea:             urlPort(ep.Gitea),
 		OCIRegistry:       urlPort("http://" + ep.OCIRegistry),
@@ -1250,6 +1294,7 @@ func (e *Emulator) controlHandler() http.Handler {
 	if e.Analytics != nil {
 		mux.Handle(AnalyticsControlPrefix, e.Analytics.ControlHandler())
 	}
+	mux.HandleFunc("POST /__emu/app-databases", e.handleAppDatabase)
 	mux.HandleFunc("POST /__emu/apps/{name}/restart", e.handleRestartApp)
 	mux.HandleFunc("POST /__emu/apps/{name}/mode", e.handleSetAppMode)
 	mux.HandleFunc("POST /__emu/mode", e.handleSetInstanceMode)
@@ -1261,6 +1306,9 @@ func (e *Emulator) controlHandler() http.Handler {
 	mux.HandleFunc("POST /__emu/sandboxes/{name}/recycle", e.handleRecycleSandbox)
 	mux.HandleFunc("POST /__emu/sandboxes/{ns}/{name}/recycle", e.handleRecycleSandbox)
 	mux.HandleFunc("POST /__emu/apply", e.handleApplyConfig)
+	if e.YouTube != nil {
+		mux.Handle(ytControlPath, e.YouTube.ControlHandler())
+	}
 	mux.HandleFunc("GET /__emu/standins", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONResp(w, http.StatusOK, map[string]any{"standIns": e.StandIns.List()})
 	})

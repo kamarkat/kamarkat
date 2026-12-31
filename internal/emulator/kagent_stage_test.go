@@ -774,6 +774,8 @@ func TestStage1KagentConcurrentActorsAndSuspendResume(t *testing.T) {
 	cfg.Capabilities.S3 = true
 	cfg.Capabilities.OCIRegistry = true
 	cfg.S3 = S3Config{Buckets: []string{"workspaces"}}
+	// The pool the Harness's substrate.workerPoolRef names.
+	cfg.Kagent.WorkerPoolName = "default"
 	cfg.ImageMap = map[string]ImageTarget{
 		digestImg: {
 			Command: []string{actorBin},
@@ -1101,6 +1103,8 @@ func TestStage1LiveBYOConcurrentActors(t *testing.T) {
 	cfg.Capabilities.S3 = true
 	cfg.Capabilities.OCIRegistry = true
 	cfg.S3 = S3Config{Buckets: []string{"workspaces"}}
+	// The pool the Harness's substrate.workerPoolRef names.
+	cfg.Kagent.WorkerPoolName = "default"
 	cfg.ImageMap = map[string]ImageTarget{
 		digestImg: {
 			Command: cmdSlice,
@@ -1391,6 +1395,8 @@ http.server.HTTPServer(("127.0.0.1", 8081), H).serve_forever()
 	cfg.Capabilities.S3 = true
 	cfg.Capabilities.OCIRegistry = true
 	cfg.S3 = S3Config{Buckets: []string{"workspaces"}}
+	// The pool the Harness's substrate.workerPoolRef names.
+	cfg.Kagent.WorkerPoolName = "default"
 	cfg.ImageMap = map[string]ImageTarget{
 		mainImg: {
 			Command: []string{actorBin},
@@ -1403,6 +1409,8 @@ http.server.HTTPServer(("127.0.0.1", 8081), H).serve_forever()
 			Env: map[string]string{
 				"TEST_SEED_REPO": seedRepo,
 			},
+			// The script runs the host's python3: a contained Actor reads only what its image declares.
+			Mounts: []HostMountSpec{{Path: hostPythonRoot(t), ReadOnly: true}, {Path: seedRepo, ReadOnly: true}},
 		},
 		crashGoldenImg: {
 			Command: []string{"/bin/sh", "-c", "echo GOLDEN_CRASH_STDOUT_MARKER; echo GOLDEN_CRASH_STDERR_MARKER >&2; exit 42"},
@@ -1709,4 +1717,22 @@ http.server.HTTPServer(("127.0.0.1", 8081), H).serve_forever()
 	if actorsResp.StatusCode != http.StatusOK || !strings.Contains(string(actorsBody), goldenName) || !strings.Contains(string(actorsBody), shellActorName) {
 		t.Fatalf("GET /__emu/actors expected persisted actor summaries, got %d: %s", actorsResp.StatusCode, string(actorsBody))
 	}
+}
+
+// hostPythonRoot is the directory a test image declares for the host's python3: a pyenv shim needs its whole pyenv
+// root (shims, libexec and versions), any other python3 its installation root.
+func hostPythonRoot(t *testing.T) string {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 is not on PATH: %v", err)
+	}
+	if i := strings.Index(py, "/.pyenv/"); i >= 0 {
+		return py[:i+len("/.pyenv")]
+	}
+	real, err := filepath.EvalSymlinks(py)
+	if err != nil {
+		t.Fatalf("resolving %s: %v", py, err)
+	}
+	return filepath.Dir(filepath.Dir(real))
 }

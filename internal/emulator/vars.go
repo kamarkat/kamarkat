@@ -60,6 +60,8 @@ var capabilityBindingNames = map[string]string{
 	"KAKT_GITHUB_WEB_URL":                "github",
 	"KAKT_GITHUB_PROXY_URL":              "github",
 	"KAKT_GITHUB_SOURCE_HOST":            "github",
+	"KAKT_YOUTUBE_API_URL":               "youtube",
+	"KAKT_YOUTUBE_EMBED_URL":             "youtube",
 	"KAKT_GITEA_URL":                     "gitea",
 	"KAKT_GITEA_ADMIN_FILE":              "gitea",
 	"KAKT_OPENFGA_API_URL":               "openfga",
@@ -121,6 +123,9 @@ func StandInBindingName(name string) string {
 // dependency cycles, routes, webhooks, and typed manifest references (${...}).
 // Any invalid declaration or unresolved reference returns an explicit error.
 func ValidateConfig(cfg Config) error {
+	if err := validateYouTubeConfig(cfg); err != nil {
+		return err
+	}
 	seenStandIns := make(map[string]bool, len(cfg.StandIns))
 	for i, s := range cfg.StandIns {
 		name := strings.TrimSpace(s.Name)
@@ -556,6 +561,12 @@ func validateVarTokens(ctxLabel, raw string, cfg Config, apps map[string]AppSpec
 			if strings.HasPrefix(name, "KAKT_STANDIN_") && strings.HasSuffix(name, "_URL") {
 				return fmt.Errorf("%s: unresolved reference %s (requires matching entry in standIns[])", ctxLabel, token)
 			}
+			if strings.HasPrefix(name, "KAKT_YOUTUBE_CLIENT_") && strings.HasSuffix(name, "_FILE") {
+				if cfg.Capabilities.YouTube && slices.ContainsFunc(cfg.YouTube.Projects, func(p YouTubeProjectConfig) bool { return YouTubeClientBindingName(p.Name) == name }) {
+					continue
+				}
+				return fmt.Errorf("%s: unresolved reference %s (requires capabilities.youtube and a matching name in youtube.projects[])", ctxLabel, token)
+			}
 			if capName, ok := capabilityBindingNames[name]; ok {
 				if !bindingCapabilityEnabled(cfg, capName) {
 					return fmt.Errorf("%s: unresolved reference %s (requires capability %q enabled)", ctxLabel, token, capName)
@@ -651,6 +662,8 @@ func bindingCapabilityEnabled(cfg Config, capName string) bool {
 		return cfg.Capabilities.GitHub
 	case "gitea":
 		return cfg.Capabilities.Gitea
+	case "youtube":
+		return cfg.Capabilities.YouTube
 	case "s3":
 		return cfg.Capabilities.S3 || cfg.Capabilities.Kagent
 	case "ociRegistry":
@@ -889,4 +902,12 @@ func resolveImageTargetMap(imageMap map[string]ImageTarget, ref string) (ImageTa
 		}
 	}
 	return ImageTarget{}, false
+}
+
+// YouTubeClientBindingName returns the exported binding environment variable for
+// a declared youtube.projects[] entry's OAuth client file, e.g. "studio" ->
+// "KAKT_YOUTUBE_CLIENT_STUDIO_FILE".
+func YouTubeClientBindingName(name string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_"))
+	return "KAKT_YOUTUBE_CLIENT_" + norm + "_FILE"
 }

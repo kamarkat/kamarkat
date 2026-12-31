@@ -38,6 +38,8 @@ type persistedPorts struct {
 	OpenFGA       int             `json:"openfga,omitempty"`
 	GitHubAPI     int             `json:"githubApi,omitempty"`
 	GitHubWeb     int             `json:"githubWeb,omitempty"`
+	YouTubeAPI    int             `json:"youtubeApi,omitempty"`
+	YouTubeEmbed  int             `json:"youtubeEmbed,omitempty"`
 	GitHubProxy       int             `json:"githubProxy,omitempty"`
 	Gitea             int             `json:"gitea,omitempty"`
 	OCIRegistry       int             `json:"ociRegistry,omitempty"`

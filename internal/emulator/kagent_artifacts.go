@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	kagentGitCommit    = "92ea3e684c29129d670a7ea8cddccf2ae06c569d"
-	kagentSourceSHA256 = "823b2ab1c347edd497dce5a9daac86548119412f5b0967a93c79d34d7b90d66d"
+	kagentGitCommit    = "79485e028a2c3e026ca1e941867f11a608416798"
+	kagentSourceSHA256 = "b1bccd2c14d6aaae6702084baac78ddb7c6faa94493d448fd98430ffbab821f8"
 
 	substrateGitCommit    = "dabcddfcebbdbef0ab9f11e5f8f725f5050b7732"
 	substrateSourceSHA256 = "e66b08fce1132ecc5965ef3929db5999da5b0e2b646c0d711acddd323710ae46"

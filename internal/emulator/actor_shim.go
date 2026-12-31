@@ -26,6 +26,7 @@ const actorShimCSource = `
 #include <pthread.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@ const actorShimCSource = `
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -189,6 +191,26 @@ static int remap_port(int port, int for_connect) {
  * A loopback connect from any process of the same Actor to that port reaches the
  * recorded one; a port with no record is the host's own service, left unchanged.
  */
+/*
+ * A unix socket inside the Actor's file system, at its host path: a short file in the Actor's socket directory
+ * ($KAKT_ACTOR_SOCKET_DIR), named by a hash of the virtual path, so a listener and every client of the same virtual
+ * path meet at one host socket, and its length stays within sun_path (104 bytes on macOS) however deep the Actor's
+ * root is. A path outside the Actor's file system is the host's own, left unchanged.
+ */
+static int actor_socket_path(const char *virtual_path, char *out, size_t n) {
+	const char *dir = getenv("KAKT_ACTOR_SOCKET_DIR");
+	char buf[PATH_MAX];
+	if (!dir || dir[0] != '/' || !virtual_path || virtual_path[0] != '/') return 0;
+	if (translate_path(virtual_path, buf, sizeof(buf)) == virtual_path) return 0;
+	uint64_t h = 1469598103934665603ULL;
+	for (const unsigned char *p = (const unsigned char *)virtual_path; *p; p++) {
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	int len = snprintf(out, n, "%s/%016llx.sock", dir, (unsigned long long)h);
+	return len > 0 && (size_t)len < n;
+}
+
 /* The host ports kakt assigned this Actor: bound as they are, never made private. */
 static int assigned_host_port(int port) {
 	static const char *names[] = {"KAKT_ACTOR_GRPC_PORT", "KAKT_ACTOR_HTTP_PORT", "KAKT_ACTOR_READYZ_PORT", "KAKT_ACTOR_CTRL_TARGET_PORT"};
@@ -647,6 +669,16 @@ int my_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 #if !defined(__APPLE__)
 	REAL_DECL(int, bind, (int, const struct sockaddr *, socklen_t))
 #endif
+	if (addr && addr->sa_family == AF_UNIX && addrlen > offsetof(struct sockaddr_un, sun_path)) {
+		struct sockaddr_un u;
+		memset(&u, 0, sizeof(u));
+		memcpy(&u, addr, addrlen < sizeof(u) ? addrlen : sizeof(u));
+		char host[sizeof(u.sun_path)];
+		if (actor_socket_path(u.sun_path, host, sizeof(host))) {
+			strcpy(u.sun_path, host);
+			return REAL_CALL(bind)(sockfd, (const struct sockaddr *)&u, (socklen_t)SUN_LEN(&u));
+		}
+	}
 	if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
 		struct sockaddr_in s;
 		memcpy(&s, addr, sizeof(s));
@@ -694,6 +726,16 @@ int my_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 #if !defined(__APPLE__)
 	REAL_DECL(int, connect, (int, const struct sockaddr *, socklen_t))
 #endif
+	if (addr && addr->sa_family == AF_UNIX && addrlen > offsetof(struct sockaddr_un, sun_path)) {
+		struct sockaddr_un u;
+		memset(&u, 0, sizeof(u));
+		memcpy(&u, addr, addrlen < sizeof(u) ? addrlen : sizeof(u));
+		char host[sizeof(u.sun_path)];
+		if (actor_socket_path(u.sun_path, host, sizeof(host))) {
+			strcpy(u.sun_path, host);
+			return REAL_CALL(connect)(sockfd, (const struct sockaddr *)&u, (socklen_t)SUN_LEN(&u));
+		}
+	}
 	if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
 		struct sockaddr_in s;
 		memcpy(&s, addr, sizeof(s));
@@ -903,6 +945,7 @@ static char **build_shim_envp(char *const envp[]) {
 		"LD_PRELOAD",
 #endif
 		"KAKT_ACTOR_ROOT",
+		"KAKT_ACTOR_SOCKET_DIR",
 		"KAKT_UNSIP_ROOT",
 		"KAKT_ACTOR_GRPC_PORT",
 		"KAKT_ACTOR_READYZ_PORT",

@@ -51,7 +51,9 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, rec *comput
 	}
 	obj, err := s.Static.Open(r.Context(), ref.Bucket, ref.Prefix+rel)
 	if errors.Is(err, ErrNoObject) && path.Ext(rel) == "" {
-		obj, err = s.Static.Open(r.Context(), ref.Bucket, ref.Prefix+"index.html")
+		// An app route: the export's document answers it, and is typed as the document it is (ADR-127 §3).
+		rel = "index.html"
+		obj, err = s.Static.Open(r.Context(), ref.Bucket, ref.Prefix+rel)
 	}
 	if errors.Is(err, ErrNoObject) {
 		http.NotFound(w, r)

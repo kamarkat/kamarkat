@@ -221,6 +221,9 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 			s.refuse(w, r, host, StateUnavailable, "")
 			return
 		}
+		if s.serveServerPath(w, r, host, rec) {
+			return
+		}
 		s.serveStatic(w, r, rec)
 		return
 	}
@@ -247,6 +250,36 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		return
 	}
 	s.proxy(target).ServeHTTP(w, r)
+}
+
+// serveServerPath proxies a request under one of a published record's server paths to its server Actor
+// (ADR-127 §1), and reports whether it did. A server that cannot be reached answers 503 unavailable, never the export.
+func (s *Server) serveServerPath(w http.ResponseWriter, r *http.Request, host string, rec *computev1alpha1.PreviewAccess) bool {
+	srv := rec.Spec.Server
+	if srv == nil || !underAny(r.URL.Path, srv.Paths) {
+		return false
+	}
+	if s.Index.Actors == nil {
+		http.Error(w, "this preview service has no Actor router", http.StatusServiceUnavailable)
+		return true
+	}
+	target, ok, err := s.Index.Actors.Route(r.Context(), srv.ActorRef.Atespace, srv.ActorRef.Name, srv.Port)
+	if err != nil || !ok {
+		s.refuse(w, r, host, StateUnavailable, "")
+		return true
+	}
+	s.proxy(target).ServeHTTP(w, r)
+	return true
+}
+
+// underAny reports whether p is one of the prefixes or under one.
+func underAny(p string, prefixes []string) bool {
+	for _, pre := range prefixes {
+		if p == strings.TrimSuffix(pre, "/") || strings.HasPrefix(p, strings.TrimSuffix(pre, "/")+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // proxy forwards to the sandbox, HTTP and WebSocket alike, with the preview

@@ -443,6 +443,8 @@ func (r *PodRunner) launchPodProcess(ctx context.Context, key string, pod *corev
 			"KAKT_NPM_REGISTRY="+r.NPMRegistryURL,
 			"npm_config_registry="+r.NPMRegistryURL,
 			"NPM_CONFIG_REGISTRY="+r.NPMRegistryURL,
+			// pnpm 11 reads its settings from pnpm_config_* only, never npm_config_*: each package manager is told of the registry.
+			"pnpm_config_registry="+r.NPMRegistryURL,
 		)
 	}
 	if tokenFile != "" {

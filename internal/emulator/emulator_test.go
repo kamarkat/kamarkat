@@ -58,8 +58,11 @@ func TestEmulatorEndToEndAgentSandboxMode(t *testing.T) {
 	if bindings["KAKT_ENV"] != "emulated" || bindings["KAKT_GATEWAY_URL"] == "" || bindings["KAKT_ID_TOKEN_AUDIENCE"] == "" {
 		t.Fatalf("expected KAKT_* bindings, got %+v", bindings)
 	}
+	// Besides KAKT_*, only the standard variables tools read: Kubernetes and TLS clients, and the package managers
+	// pointed at the instance's registry (npm and Corepack read npm_config_*, pnpm 11 reads pnpm_config_* only).
 	allowedNonKakt := map[string]bool{
 		"KUBECONFIG": true, "NODE_EXTRA_CA_CERTS": true, "SSL_CERT_FILE": true, "CREDITS_URL": true,
+		"npm_config_registry": true, "NPM_CONFIG_REGISTRY": true, "pnpm_config_registry": true,
 	}
 	for k := range bindings {
 		if !strings.HasPrefix(k, "KAKT_") && !allowedNonKakt[k] {

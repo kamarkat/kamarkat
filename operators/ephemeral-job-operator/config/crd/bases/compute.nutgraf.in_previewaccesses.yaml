@@ -137,6 +137,42 @@ spec:
                 maximum: 65535
                 minimum: 1
                 type: integer
+              server:
+                description: |-
+                  Server routes a staticRef record's server paths to its app's server Actor (ADR-127 §1): a request under one of
+                  its paths is proxied to the Actor, every other request is the export's. Allowed only with staticRef.
+                properties:
+                  actorRef:
+                    description: ActorRef names a Substrate Actor (ADR-108 amendment
+                      2026-12-25).
+                    properties:
+                      atespace:
+                        minLength: 1
+                        type: string
+                      name:
+                        minLength: 1
+                        type: string
+                    required:
+                    - atespace
+                    - name
+                    type: object
+                  paths:
+                    description: Paths are the path prefixes the server answers, each
+                      starting with "/".
+                    items:
+                      type: string
+                    minItems: 1
+                    type: array
+                  port:
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                required:
+                - actorRef
+                - paths
+                - port
+                type: object
               sharedWith:
                 description: SharedWith are further issuer subject IDs allowed to
                   open the preview.
@@ -175,6 +211,8 @@ spec:
             - message: 'access public is allowed only with staticRef: a live workload
                 is never public'
               rule: '!has(self.access) || self.access != ''public'' || has(self.staticRef)'
+            - message: server is allowed only with staticRef (ADR-127)
+              rule: '!has(self.server) || has(self.staticRef)'
           status:
             description: PreviewAccessStatus is the platform's side.
             properties:

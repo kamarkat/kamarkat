@@ -74,6 +74,7 @@ capabilities:
   analytics: false     # Set true with an analytics: declaration for ADR-123 analytics (dbt + Cube); see references/analytics.md
   github: false        # Set true with github: for local GitHub App/API, bare-git Actions runner, OCI release tar, and webhooks
   gitea: false         # Set true to run a real Gitea (run `kakt emu fetch gitea` once); see gitea:
+  youtube: false       # Set true with youtube: for Google OAuth, YouTube upload/videos/playlists and the embedded player
 
 # Consumer apps managed as tenant workloads via PodRunner (`kakt emu up --mode release|source`)
 # Supports typed variables: ${repo}, ${binding.<KAKT_NAME>}, ${app.<name>.port.<port>},
@@ -204,6 +205,21 @@ gitea:
       secretName: gitea-builder          # Optional with secretKey
       secretKey: token
 
+# Optional YouTube stand-in when capabilities.youtube: true. It models only the operations listed in
+# connect.md; its channels, grants, videos, playlists and upload sessions persist under <stateDir>/youtube
+# and are part of backups.
+youtube:
+  projects:
+    - name: studio               # KAKT_YOUTUBE_CLIENT_STUDIO_FILE; quota is per project
+      dailyUploads: 100          # videos.insert's own allowance (default 100)
+      dailyUnits: 10000          # every other operation (default 10000; playlist writes cost 50)
+  accounts:
+    - email: maya@example.com    # signs in on the consent page; has a channel
+      channelTitle: Maya
+    - email: nochannel@example.com
+      noChannel: true            # uploads are refused with youtubeSignupRequired
+  processingSeconds: 3           # a complete upload reports processing for this long
+
 # Optional generic HTTP Bearer-checking stand-ins (exposed as KAKT_STANDIN_<NAME>_URL)
 standIns:
   - name: tavily
@@ -226,7 +242,11 @@ lakehouse:
 # Maps @sha256:-pinned container images to local commands for EphemeralJob Process Workload Runner
 imageMap:
   ghcr.io/example/agent@sha256:0000...0000:
-    command: ["sh", "-c", "exec python3 -m agent.server"]
+    command: ["sh", "-c", "exec python3 -m agent.server"]   # stands in for the image's entrypoint
+    # Optional: in-image programs a container's own command may name, and the host program for each. A container
+    # command naming one runs with its arguments; any other container command runs `command` above.
+    commands:
+      python3: /path/to/repo/agent/.venv/bin/python3
     workdir: /path/to/repo/agent
     env:
       MY_VAR: "value"

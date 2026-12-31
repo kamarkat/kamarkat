@@ -138,6 +138,11 @@ func (e *Emulator) persistRuntimeState(ctx context.Context) error {
 	if e == nil || e.stateDir == "" {
 		return nil
 	}
+	// A start that failed before the retained state was loaded holds only empty components: saving them would replace
+	// the state the next start resumes from.
+	if !e.retainedStateLoaded {
+		return nil
+	}
 	stateRoot := filepath.Join(e.stateDir, "state")
 	if err := os.MkdirAll(stateRoot, 0o755); err != nil {
 		return err

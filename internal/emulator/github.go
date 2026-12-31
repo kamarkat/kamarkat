@@ -190,6 +190,7 @@ type GitHubServer struct {
 	cancel context.CancelFunc
 
 	baseDir       string
+	pgConfig      Config // where a job's postgres service finds the emulator's PostgreSQL binaries
 	shimsDir      string
 	ociDir        string
 	overridesFile string
@@ -435,6 +436,7 @@ func StartGitHubServer(ctx context.Context, cfg Config, stateDir string, vc VarC
 		ctx:           sctx,
 		cancel:        scancel,
 		baseDir:       baseDir,
+		pgConfig:      cfg,
 		shimsDir:      shimsDir,
 		ociDir:        ociDir,
 		overridesFile: overridesFile,
@@ -1201,10 +1203,12 @@ func (g *GitHubServer) APIHandler() http.Handler {
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/check-runs/{checkRunId}", g.handleUpdateCheckRun)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/check-runs/{checkRunId}/annotations", g.handleListCheckRunAnnotations)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs", g.handleListWorkflowRuns)
+	mux.HandleFunc("POST /repos/{owner}/{repo}/actions/workflows/{workflowId}/dispatches", g.handleWorkflowDispatch)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}", g.handleGetWorkflowRun)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/actions/runs/{runId}/rerun", g.handleRerunWorkflowRun)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", g.handleListCommitCheckRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}/commits", g.handleListPullCommits)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/commits", g.handleListCommits)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/jobs", g.handleListWorkflowRunJobs)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/jobs/{jobId}/logs", g.handleGetWorkflowJobLogs)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{runId}/logs", g.handleDownloadWorkflowRunLogs)
@@ -2041,6 +2045,12 @@ func (g *GitHubServer) handleDeleteContents(w http.ResponseWriter, r *http.Reque
 	writeJSONResp(w, http.StatusOK, map[string]any{"content": nil, "commit": map[string]any{"sha": commitSHA}})
 }
 
+// indexRemoval is the `git update-index --index-info` line that removes path from an index: mode 0 and the null
+// object ID, which works in a bare repository.
+func indexRemoval(path string) string {
+	return "0 0000000000000000000000000000000000000000\t" + path + "\n"
+}
+
 // commitRemovedFile commits the branch's tree without path, on top of the branch head.
 func (g *GitHubServer) commitRemovedFile(bareDir, branch, path, message string) (string, error) {
 	idxFile, err := os.CreateTemp(filepath.Join(g.baseDir, "work"), "cidx-*")
@@ -2060,7 +2070,8 @@ func (g *GitHubServer) commitRemovedFile(bareDir, branch, path, message string) 
 	if _, err := g.gitWithEnv(bareDir, idxEnv, "", "read-tree", parent+"^{tree}"); err != nil {
 		return "", err
 	}
-	if _, err := g.gitWithEnv(bareDir, idxEnv, "", "update-index", "--force-remove", path); err != nil {
+	// --index-info, not --force-remove: a bare repository has no work tree, which --force-remove requires.
+	if _, err := g.gitWithEnv(bareDir, idxEnv, indexRemoval(path), "update-index", "--index-info"); err != nil {
 		return "", err
 	}
 	treeOut, err := g.gitWithEnv(bareDir, idxEnv, "", "write-tree")
@@ -2242,10 +2253,25 @@ func (g *GitHubServer) handleGetGitCommit(w http.ResponseWriter, r *http.Request
 		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}
+	// `rev-list --parents -n 1` prints the commit followed by its parents, in order (first parent first), as
+	// GitHub's `parents` lists them.
+	parentsOut, err := g.gitStdout(repo.BareDir, "rev-list", "--parents", "-n", "1", sha)
+	if err != nil {
+		writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	parents := []map[string]string{}
+	for _, p := range strings.Fields(parentsOut)[1:] {
+		parents = append(parents, map[string]string{
+			"sha":      p,
+			"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, p)),
+		})
+	}
 	writeJSONResp(w, http.StatusOK, map[string]any{
 		"sha":      sha,
 		"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, sha)),
 		"tree":     map[string]string{"sha": strings.TrimSpace(treeOut)},
+		"parents":  parents,
 	})
 }
 
@@ -2427,7 +2453,10 @@ func (g *GitHubServer) handleCreateGitTree(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		if entry.Content == nil && (entry.SHA == nil || *entry.SHA == "") {
-			_, _ = g.gitWithEnv(repo.BareDir, idxEnv, "", "update-index", "--force-remove", "--", p)
+			if _, err := g.gitWithEnv(repo.BareDir, idxEnv, indexRemoval(p), "update-index", "--index-info"); err != nil {
+				writeJSONResp(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+				return
+			}
 			continue
 		}
 		mode := entry.Mode
@@ -3673,6 +3702,47 @@ func (g *GitHubServer) handleListPullCommits(w http.ResponseWriter, r *http.Requ
 			"sha":      shas[i],
 			"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, shas[i])),
 			"commit":   map[string]any{"tree": map[string]string{"sha": strings.TrimSpace(tree)}},
+		})
+	}
+	writeJSONResp(w, http.StatusOK, commits)
+}
+
+// handleListCommits answers GitHub's "list commits" for a branch or commit (?sha=, default branch otherwise): the
+// commits reachable from it, newest first, paged as GitHub pages them.
+func (g *GitHubServer) handleListCommits(w http.ResponseWriter, r *http.Request) {
+	repo, ok := g.lookupRepo(r.PathValue("owner"), r.PathValue("repo"))
+	if !ok {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	if _, authOK := g.authorizeToken(r, repo); !authOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+		return
+	}
+	// A branch of that name when there is one, otherwise a commit, as GitHub reads `sha`.
+	from := strings.TrimSpace(r.URL.Query().Get("sha"))
+	if from == "" {
+		from = "refs/heads/" + repo.DefaultBranch
+	} else if _, err := g.gitStdout(repo.BareDir, "rev-parse", "--verify", "--quiet", "refs/heads/"+from); err == nil {
+		from = "refs/heads/" + from
+	}
+	out, err := g.gitStdout(repo.BareDir, "rev-list", from)
+	if err != nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"message": "No commit found for SHA: " + r.URL.Query().Get("sha")})
+		return
+	}
+	shas := []string{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line != "" {
+			shas = append(shas, line)
+		}
+	}
+	perPage, page := pageOf(r)
+	commits := []map[string]any{}
+	for i := (page - 1) * perPage; i < len(shas) && i < page*perPage; i++ {
+		commits = append(commits, map[string]any{
+			"sha":      shas[i],
+			"html_url": g.webURL(fmt.Sprintf("/%s/commit/%s", repo.FullName, shas[i])),
 		})
 	}
 	writeJSONResp(w, http.StatusOK, commits)

@@ -154,6 +154,8 @@ func TestNPMRegistryPublishInstallFallbackAndPersistence(t *testing.T) {
 	npmEnv := []string{
 		"npm_config_registry=" + srv.URL,
 		"NPM_CONFIG_REGISTRY=" + srv.URL,
+		// pnpm 11 reads its settings from pnpm_config_* only, as the emulator tells it.
+		"pnpm_config_registry=" + srv.URL,
 		"npm_config_userconfig=" + userConfig,
 		"npm_config_cache=" + cacheDir,
 	}
@@ -175,7 +177,7 @@ func TestNPMRegistryPublishInstallFallbackAndPersistence(t *testing.T) {
 	// Test `pnpm install` if pnpm is available
 	if _, err := exec.LookPath("pnpm"); err == nil {
 		pnpmDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(pnpmDir, "package.json"), []byte(`{"name":"pnpm-consumer","version":"0.0.1","private":true}`), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(pnpmDir, "package.json"), []byte(`{"name":"pnpm-consumer","version":"0.0.1","private":true,"packageManager":"pnpm@11.1.3"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		pnpmEnv := append(npmEnv, "PNPM_HOME="+filepath.Join(t.TempDir(), "pnpm-home"))

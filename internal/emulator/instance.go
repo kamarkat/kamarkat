@@ -45,6 +45,9 @@ type Endpoints struct {
 	GitHubProxy       string            `json:"githubProxyUrl,omitempty"`
 	GitHubSourceHost  string            `json:"githubSourceHost,omitempty"`
 	GitHubTokenFiles  map[string]string `json:"githubTokenFiles,omitempty"`
+	YouTubeAPI         string            `json:"youtubeApiUrl,omitempty"`
+	YouTubeEmbed       string            `json:"youtubeEmbedUrl,omitempty"`
+	YouTubeClientFiles map[string]string `json:"youtubeClientFiles,omitempty"`
 	StandIns          map[string]string `json:"standIns,omitempty"`
 	Gitea             string            `json:"giteaUrl,omitempty"`
 	GiteaAdminFile    string            `json:"giteaAdminFile,omitempty"`
@@ -467,6 +470,13 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 	for k, p := range desc.Endpoints.GiteaTokenFiles {
 		env[GiteaTokenBindingName(k)] = p
 	}
+	if desc.Endpoints.YouTubeAPI != "" {
+		env["KAKT_YOUTUBE_API_URL"] = desc.Endpoints.YouTubeAPI
+		env["KAKT_YOUTUBE_EMBED_URL"] = desc.Endpoints.YouTubeEmbed
+	}
+	for k, p := range desc.Endpoints.YouTubeClientFiles {
+		env[YouTubeClientBindingName(k)] = p
+	}
 	for k, u := range desc.Endpoints.StandIns {
 		env[StandInBindingName(k)] = u
 	}
@@ -477,6 +487,8 @@ func EnvMap(desc InstanceDescriptor) map[string]string {
 		env["KAKT_NPM_REGISTRY"] = desc.Endpoints.NPMRegistry
 		env["npm_config_registry"] = desc.Endpoints.NPMRegistry
 		env["NPM_CONFIG_REGISTRY"] = desc.Endpoints.NPMRegistry
+		// pnpm 11 reads its settings from pnpm_config_* only, never npm_config_*: each package manager is told of the registry.
+		env["pnpm_config_registry"] = desc.Endpoints.NPMRegistry
 	}
 	if desc.Endpoints.S3CredentialsFile != "" {
 		env["KAKT_S3_CREDENTIALS_FILE"] = desc.Endpoints.S3CredentialsFile

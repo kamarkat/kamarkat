@@ -175,12 +175,76 @@ func (p *actorProcHandle) stop() {
 		return
 	}
 	pid := p.cmd.Process.Pid
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	// Every process of the Actor ends with it, as a pod's or a micro-VM's does: also those its processes started in
+	// process groups of their own (a dev server, a database). Found before any is signalled, while each still has its
+	// parent.
+	groups := unionGroups(actorProcessGroups(pid), actorMemberGroups(p.rootfs))
+	signalGroups(groups, syscall.SIGTERM)
 	select {
 	case <-p.done:
 	case <-time.After(4 * time.Second):
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		signalGroups(groups, syscall.SIGKILL)
 		<-p.done
+	}
+	// A group that outlived the Actor's root is ended now, with any its processes started while it stopped.
+	signalGroups(unionGroups(groups, actorMemberGroups(p.rootfs)), syscall.SIGKILL)
+}
+
+// unionGroups is a and b without repeats.
+func unionGroups(a, b []int) []int {
+	seen := map[int]bool{}
+	var out []int
+	for _, g := range append(append([]int{}, a...), b...) {
+		if !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// actorProcessGroups is the process group of root and of every process descending from it.
+func actorProcessGroups(root int) []int {
+	out, err := exec.Command("ps", "-A", "-o", "pid=,ppid=,pgid=").Output()
+	if err != nil {
+		return []int{root}
+	}
+	children := map[int][]int{}
+	pgidOf := map[int]int{}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		pid, e1 := strconv.Atoi(f[0])
+		ppid, e2 := strconv.Atoi(f[1])
+		pgid, e3 := strconv.Atoi(f[2])
+		if e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		children[ppid] = append(children[ppid], pid)
+		pgidOf[pid] = pgid
+	}
+	seen := map[int]bool{root: true}
+	groups := []int{root}
+	queue := []int{root}
+	for len(queue) > 0 {
+		next := queue[0]
+		queue = queue[1:]
+		for _, child := range children[next] {
+			queue = append(queue, child)
+			if g := pgidOf[child]; g > 1 && !seen[g] {
+				seen[g] = true
+				groups = append(groups, g)
+			}
+		}
+	}
+	return groups
+}
+
+func signalGroups(groups []int, sig syscall.Signal) {
+	for _, g := range groups {
+		_ = syscall.Kill(-g, sig)
 	}
 }
 
@@ -231,6 +295,7 @@ type ateapiBridge struct {
 	sup *KagentSupervisor
 
 	mu         sync.Mutex
+	lifecycle  map[string]chan struct{} // each Actor's lifecycle lock: one resume, suspend, revert or delete at a time
 	atespaces  map[string]*ateAtespaceRecord
 	templates  map[string]*ateTemplateRecord
 	actors     map[string]*ateActorRecord
@@ -268,7 +333,7 @@ func newUID() string {
 func keyNSName(atespace, name string) string { return atespace + "/" + name }
 
 func (b *ateapiBridge) loadPersisted() error {
-	base := filepath.Join(b.sup.dir, "ateapi")
+	base := b.statePath()
 	for _, sub := range []string{"atespaces", "templates", "actors", "tags", "snapshots", "golden"} {
 		if err := os.MkdirAll(filepath.Join(base, sub), 0o755); err != nil {
 			return err
@@ -378,19 +443,74 @@ func (b *ateapiBridge) loadPersisted() error {
 		}
 		return nil
 	})
+	b.pruneSupersededSnapshots()
 	return nil
+}
+
+// pruneSupersededSnapshots drops every Actor's snapshots but its latest, as SuspendActor does at each suspend: only
+// the latest is ever restored (RevertActor, a resume after restart). An Actor that never suspends again would
+// otherwise keep each older copy of its whole data for as long as it exists. The records change at load; the copies'
+// data is removed in the background, since removing many copies takes longer than the emulator may take to start.
+func (b *ateapiBridge) pruneSupersededSnapshots() {
+	var superseded []string
+	for _, rec := range b.actors {
+		if len(rec.Snapshots) <= 1 {
+			continue
+		}
+		superseded = append(superseded, b.dropSupersededSnapshotsLocked(rec)...)
+		b.persistActor(rec)
+	}
+	go removeSnapshotData(superseded)
+}
+
+// dropSupersededSnapshotsLocked keeps an Actor's latest snapshot only and answers the older copies' data to remove,
+// leaving out a copy a Tag points at (a Tag shares its source Actor's snapshot data rather than copying it). b.mu is
+// held, or the bridge is not yet serving; the caller removes the data once it has released b.mu.
+func (b *ateapiBridge) dropSupersededSnapshotsLocked(rec *ateActorRecord) []string {
+	tagged := map[string]bool{}
+	for _, t := range b.tags {
+		if t.DataDir != "" {
+			tagged[t.DataDir] = true
+		}
+	}
+	var dirs []string
+	for _, old := range rec.Snapshots[:len(rec.Snapshots)-1] {
+		if old.DataDir != "" && !tagged[old.DataDir] {
+			dirs = append(dirs, old.DataDir)
+		}
+	}
+	rec.Snapshots = rec.Snapshots[len(rec.Snapshots)-1:]
+	syncActorStatusSnapshots(rec)
+	return dirs
+}
+
+// removeSnapshotData removes superseded snapshot copies no record refers to any more.
+func removeSnapshotData(dirs []string) {
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
+}
+
+// statePath is a path under the supervisor's own state directory, where the bridge keeps every actor, template,
+// snapshot and golden rootfs. A supervisor without one is refused: a relative path would land in whatever the
+// working directory is, a source checkout included.
+func (b *ateapiBridge) statePath(elem ...string) string {
+	if b.sup.dir == "" {
+		panic("ateapi bridge: the kagent supervisor has no state directory")
+	}
+	return filepath.Join(append([]string{b.sup.dir, "ateapi"}, elem...)...)
 }
 
 func (b *ateapiBridge) persistAtespace(rec *ateAtespaceRecord) {
 	if raw, err := protojson.Marshal(rec.Res); err == nil {
-		p := filepath.Join(b.sup.dir, "ateapi", "atespaces", rec.Res.GetMetadata().GetName()+".json")
+		p := b.statePath("atespaces", rec.Res.GetMetadata().GetName()+".json")
 		_ = os.WriteFile(p, raw, 0o600)
 	}
 }
 
 func (b *ateapiBridge) persistTemplate(rec *ateTemplateRecord) {
 	m := rec.Proto.GetMetadata()
-	dir := filepath.Join(b.sup.dir, "ateapi", "templates", m.GetAtespace())
+	dir := b.statePath("templates", m.GetAtespace())
 	_ = os.MkdirAll(dir, 0o755)
 	if raw, err := protojson.Marshal(rec.Proto); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, m.GetName()+".json"), raw, 0o600)
@@ -399,7 +519,7 @@ func (b *ateapiBridge) persistTemplate(rec *ateTemplateRecord) {
 
 func (b *ateapiBridge) persistTag(rec *ateTagRecord) {
 	m := rec.Proto.GetMetadata()
-	dir := filepath.Join(b.sup.dir, "ateapi", "tags", m.GetAtespace())
+	dir := b.statePath("tags", m.GetAtespace())
 	_ = os.MkdirAll(dir, 0o755)
 	if praw, err := protojson.Marshal(rec.Proto); err == nil {
 		wrap, _ := json.Marshal(map[string]string{
@@ -413,7 +533,7 @@ func (b *ateapiBridge) persistTag(rec *ateTagRecord) {
 
 func (b *ateapiBridge) persistActor(rec *ateActorRecord) {
 	m := rec.Proto.GetMetadata()
-	dir := filepath.Join(b.sup.dir, "ateapi", "actors", m.GetAtespace(), m.GetName())
+	dir := b.statePath("actors", m.GetAtespace(), m.GetName())
 	_ = os.MkdirAll(dir, 0o755)
 	praw, err := protojson.Marshal(rec.Proto)
 	if err != nil {
@@ -528,7 +648,7 @@ func (b *ateapiBridge) DeleteAtespace(_ context.Context, req *ateapipb.DeleteAte
 		return nil, status.Errorf(codes.NotFound, "atespace %q not found", name)
 	}
 	delete(b.atespaces, name)
-	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "atespaces", name+".json"))
+	_ = os.Remove(b.statePath("atespaces", name+".json"))
 	return rec.Res, nil
 }
 
@@ -616,7 +736,7 @@ func (b *ateapiBridge) DeleteActorTemplate(_ context.Context, req *ateapipb.Dele
 	}
 	out := cloneActorTemplate(rec.Proto)
 	delete(b.templates, k)
-	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "templates", ref.GetAtespace(), ref.GetName()+".json"))
+	_ = os.Remove(b.statePath("templates", ref.GetAtespace(), ref.GetName()+".json"))
 	return out, nil
 }
 
@@ -664,7 +784,7 @@ func (b *ateapiBridge) runGoldenWarmup(ns, tplName, tplUID string) {
 		goldenActorName = goldenActorName[:56] + "-golden"
 	}
 	goldenUID := newUID()
-	goldenRootfs := filepath.Join(b.sup.dir, "ateapi", "golden", tplUID, "rootfs")
+	goldenRootfs := b.statePath("golden", tplUID, "rootfs")
 	if err := prepareActorRootfs(goldenRootfs); err != nil {
 		b.recordGoldenError(ns, tplName, tplUID, "RootfsError", err.Error())
 		return
@@ -721,7 +841,7 @@ func (b *ateapiBridge) runGoldenWarmup(ns, tplName, tplUID string) {
 	// Stop the golden process before capturing /data so SQLite WAL/bootstrap files flush cleanly.
 	proc.stop()
 
-	goldenDataDir := filepath.Join(b.sup.dir, "ateapi", "golden", tplUID, "data-snapshot")
+	goldenDataDir := b.statePath("golden", tplUID, "data-snapshot")
 	_ = os.RemoveAll(goldenDataDir)
 	if err := copyTree(filepath.Join(goldenRootfs, "data"), goldenDataDir); err != nil {
 		b.recordGoldenError(ns, tplName, tplUID, "GoldenSnapshotCopyFailed", err.Error())
@@ -843,23 +963,28 @@ func (b *ateapiBridge) CreateActor(ctx context.Context, req *ateapipb.CreateActo
 	tref := in.GetActorTemplate()
 	tkey := keyNSName(tref.GetAtespace(), tref.GetName())
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	// The template check and the seed copy run under the new Actor's lifecycle lock only, never b.mu: every other
+	// Actor's operations go on while one is created.
 	akey := keyNSName(ns, name)
+	unlock, err := b.lockActor(ctx, akey)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	b.mu.Lock()
 	if _, exists := b.actors[akey]; exists {
+		b.mu.Unlock()
 		return nil, status.Errorf(codes.AlreadyExists, "Actor %s already exists", akey)
 	}
 	trec, ok := b.templates[tkey]
 	if !ok {
+		b.mu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition, "ActorTemplate %s not found", tkey)
 	}
-	if err := validateActorBucketPrefix(ctx, b.sup.k8sClient, b.sup.Namespace, trec.Proto); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
-	}
-
+	tpl := cloneActorTemplate(trec.Proto)
 	tagRef := in.GetSourceTag()
 	if tagRef == nil {
-		tagRef = trec.Proto.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag()
+		tagRef = tpl.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag()
 	}
 	var seedDataDir string
 	if tagRef != nil {
@@ -867,17 +992,28 @@ func (b *ateapiBridge) CreateActor(ctx context.Context, req *ateapipb.CreateActo
 			seedDataDir = tg.DataDir
 		}
 	}
+	b.mu.Unlock()
 
-	rootfsDir := filepath.Join(b.sup.dir, "ateapi", "actors", ns, name, "rootfs")
+	if err := validateActorBucketPrefix(ctx, b.sup.k8sClient, b.sup.Namespace, tpl); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+
+	rootfsDir := b.statePath("actors", ns, name, "rootfs")
+	// An Actor that does not exist owns no files: what a creation that failed half way left is cleared first.
+	if err := os.RemoveAll(rootfsDir); err != nil {
+		return nil, status.Errorf(codes.Internal, "clearing the files of an earlier Actor %s: %v", akey, err)
+	}
 	if err := prepareActorRootfs(rootfsDir); err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
 	if seedDataDir != "" {
-		if err := copyTree(seedDataDir, filepath.Join(rootfsDir, "data")); err != nil {
+		if err := snapshotTree(seedDataDir, filepath.Join(rootfsDir, "data"), map[string]bool{}); err != nil {
 			return nil, status.Errorf(codes.Internal, "seeding actor /data from snapshot: %v", err)
 		}
 	}
 
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	now := timestamppb.Now()
 	out := cloneActor(in)
 	out.Metadata.Uid = newUID()
@@ -920,7 +1056,63 @@ func (b *ateapiBridge) UpdateActor(_ context.Context, req *ateapipb.UpdateActorR
 	return cloneActor(rec.Proto), nil
 }
 
+// lockActor takes one Actor's lifecycle lock, as Substrate serializes an Actor's lifecycle operations: a resume, a
+// suspend, a revert and a delete of one Actor run one at a time, so none of them sees the Actor half way through
+// another (a suspend taking away the process a resume just answered RUNNING for). Only the Actor's own operations
+// wait: b.mu is never held while an operation stops a process or copies its data.
+func (b *ateapiBridge) lockActor(ctx context.Context, k string) (func(), error) {
+	b.mu.Lock()
+	if b.lifecycle == nil {
+		b.lifecycle = map[string]chan struct{}{}
+	}
+	l, ok := b.lifecycle[k]
+	if !ok {
+		l = make(chan struct{}, 1)
+		b.lifecycle[k] = l
+	}
+	b.mu.Unlock()
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// ResumeActor is idempotent, as Substrate's is: a resume waiting on another's lock finds the Actor RUNNING and answers
+// it. Two starts would each answer RUNNING, and the later would stop the earlier's process under the turn its owner had
+// already dispatched to it, leaving that turn neither finished nor failed, since the Actor never crashed.
 func (b *ateapiBridge) ResumeActor(ctx context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
+	unlock, err := b.lockActor(ctx, keyNSName(req.GetActor().GetAtespace(), req.GetActor().GetName()))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return b.resumeActor(ctx, req)
+}
+
+// resumeRunning resumes an Actor and answers its running process, both under its lifecycle lock, so the process a
+// caller reaches is the one the resume answered for: a suspend that follows takes it away only after the caller has it.
+func (b *ateapiBridge) resumeRunning(ctx context.Context, atespace, name string) (*actorProcHandle, error) {
+	k := keyNSName(atespace, name)
+	unlock, err := b.lockActor(ctx, k)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if _, err := b.resumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name}}); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec := b.actors[k]
+	if rec == nil || rec.Proc == nil {
+		return nil, status.Errorf(codes.Internal, "actor %s/%s answered RUNNING with no process", atespace, name)
+	}
+	return rec.Proc, nil
+}
+
+func (b *ateapiBridge) resumeActor(ctx context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
 	ref := req.GetActor()
 	k := keyNSName(ref.GetAtespace(), ref.GetName())
 	b.mu.Lock()
@@ -933,6 +1125,17 @@ func (b *ateapiBridge) ResumeActor(ctx context.Context, req *ateapipb.ResumeActo
 		out := cloneActor(rec.Proto)
 		b.mu.Unlock()
 		return &ateapipb.ResumeActorResponse{Actor: out}, nil
+	}
+	// A RUNNING actor whose process is gone crashed, as GetActor reports it.
+	if rec.Proto.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+		rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_CRASHED
+		b.persistActor(rec)
+	}
+	// As Substrate's ResumeActor: a CRASHED actor resumes only after a revert, so its owner (kagent's crash
+	// recovery) learns of the crash and settles the work it interrupted rather than the actor silently restarting.
+	if rec.Proto.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+		b.mu.Unlock()
+		return nil, status.Errorf(codes.FailedPrecondition, "actor %s is CRASHED: revert it before resuming", k)
 	}
 	tkey := keyNSName(rec.Proto.GetActorTemplate().GetAtespace(), rec.Proto.GetActorTemplate().GetName())
 	trec, ok := b.templates[tkey]
@@ -967,10 +1170,30 @@ func (b *ateapiBridge) ResumeActor(ctx context.Context, req *ateapipb.ResumeActo
 	return &ateapipb.ResumeActorResponse{Actor: cloneActor(cur.Proto)}, nil
 }
 
-func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+func (b *ateapiBridge) SuspendActor(ctx context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
 	ref := req.GetActor()
 	ns, actorName := ref.GetAtespace(), ref.GetName()
 	k := keyNSName(ns, actorName)
+	// Each step's time is written to the Actor's log: a suspend that outlasts its caller's deadline names the step.
+	started := time.Now()
+	var locked, stopped, captured time.Time
+	defer func() {
+		ms := func(t time.Time) int64 {
+			if t.IsZero() {
+				return -1
+			}
+			return t.Sub(started).Milliseconds()
+		}
+		b.ensureActorLogSink(ns, actorName).WriteBanner(fmt.Sprintf(
+			"=== kakt-actor suspend %s/%s locked_ms=%d stopped_ms=%d captured_ms=%d done_ms=%d ===",
+			ns, actorName, ms(locked), ms(stopped), ms(captured), time.Since(started).Milliseconds()))
+	}()
+	unlock, err := b.lockActor(ctx, k)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	locked = time.Now()
 	b.mu.Lock()
 	rec, ok := b.actors[k]
 	if !ok {
@@ -984,6 +1207,17 @@ func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActo
 	if proc != nil {
 		proc.stop()
 	}
+	stopped = time.Now()
+
+	// The copy runs outside b.mu, under the Actor's lifecycle lock only: no other operation on this Actor runs
+	// meanwhile, and every other Actor's operations and routed requests go on.
+	snapID := newUID()
+	snapDir := b.statePath("snapshots", ns, actorName, snapID)
+	_ = os.RemoveAll(snapDir)
+	if err := snapshotTree(filepath.Join(rec.RootfsDir, "data"), snapDir, snapshotDerivedDirs); err != nil {
+		return nil, status.Errorf(codes.Internal, "capturing actor snapshot: %v", err)
+	}
+	captured = time.Now()
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -991,14 +1225,8 @@ func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActo
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "Actor %s not found", k)
 	}
-	snapID := newUID()
 	gen := rec.NextSnapGen + 1
 	rec.NextSnapGen = gen
-	snapDir := filepath.Join(b.sup.dir, "ateapi", "snapshots", ns, actorName, snapID)
-	_ = os.RemoveAll(snapDir)
-	if err := copyTreeSkipping(filepath.Join(rec.RootfsDir, "data"), snapDir, snapshotDerivedDirs); err != nil {
-		return nil, status.Errorf(codes.Internal, "capturing actor snapshot: %v", err)
-	}
 	uri := fmt.Sprintf("snap://%s/%s/%s", ns, actorName, snapID)
 	rec.Snapshots = append(rec.Snapshots, ateSnapshotRecord{
 		ID:         snapID,
@@ -1011,18 +1239,49 @@ func (b *ateapiBridge) SuspendActor(_ context.Context, req *ateapipb.SuspendActo
 	})
 	// Only the latest snapshot is ever restored (RevertActor, a resume after restart): each suspend copies the
 	// Actor's whole data, so the superseded copies are removed and an Actor keeps one however often it suspends.
-	for _, old := range rec.Snapshots[:len(rec.Snapshots)-1] {
-		if old.DataDir != "" {
-			_ = os.RemoveAll(old.DataDir)
-		}
-	}
-	rec.Snapshots = rec.Snapshots[len(rec.Snapshots)-1:]
-	syncActorStatusSnapshots(rec)
+	superseded := b.dropSupersededSnapshotsLocked(rec)
+	go removeSnapshotData(superseded)
 	rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 	rec.Proto.Metadata.Version = b.nextVersionLocked()
 	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
 	b.persistActor(rec)
 	return &ateapipb.SuspendActorResponse{Actor: cloneActor(rec.Proto)}, nil
+}
+
+// snapshotTree copies an Actor's data into a snapshot, or a snapshot back into the Actor, without the directories
+// whose base name is in skip, each file as a copy-on-write clone where the platform has one (cloneSnapshotFile).
+func snapshotTree(src, dst string, skip map[string]bool) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			if p != src && skip[d.Name()] {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(target, 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		}
+		if !info.Mode().IsRegular() {
+			return nil // sockets and pipes are a running process's, never data to restore
+		}
+		return cloneSnapshotFile(p, target, info.Mode()&0o777)
+	})
 }
 
 // snapshotDerivedDirs are the directories an Actor snapshot leaves out: installed dependencies, build output and
@@ -1043,9 +1302,14 @@ var snapshotDerivedDirs = map[string]bool{
 	".venv":        true,
 }
 
-func (b *ateapiBridge) RevertActor(_ context.Context, req *ateapipb.RevertActorRequest) (*ateapipb.RevertActorResponse, error) {
+func (b *ateapiBridge) RevertActor(ctx context.Context, req *ateapipb.RevertActorRequest) (*ateapipb.RevertActorResponse, error) {
 	ref := req.GetActor()
 	k := keyNSName(ref.GetAtespace(), ref.GetName())
+	unlock, err := b.lockActor(ctx, k)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	b.mu.Lock()
 	rec, ok := b.actors[k]
 	if !ok {
@@ -1060,17 +1324,37 @@ func (b *ateapiBridge) RevertActor(_ context.Context, req *ateapipb.RevertActorR
 		proc.stop()
 	}
 
+	// Restored outside b.mu, under the Actor's lifecycle lock only (as SuspendActor's copy).
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var latest *ateSnapshotRecord
 	if len(rec.Snapshots) > 0 {
-		latest := rec.Snapshots[len(rec.Snapshots)-1]
-		dataDir := filepath.Join(rec.RootfsDir, "data")
-		_ = os.RemoveAll(dataDir)
-		_ = os.MkdirAll(dataDir, 0o755)
+		l := rec.Snapshots[len(rec.Snapshots)-1]
+		latest = &l
+	}
+	dataDir := filepath.Join(rec.RootfsDir, "data")
+	b.mu.Unlock()
+	if latest != nil {
+		// The data the Actor had is moved aside and removed in the background: removing a sandbox's installed
+		// dependencies takes longer than a revert may take.
+		if _, err := os.Stat(dataDir); err == nil {
+			discarded := dataDir + ".reverted-" + newUID()
+			if err := os.Rename(dataDir, discarded); err != nil {
+				return nil, status.Errorf(codes.Internal, "reverting actor %s: %v", k, err)
+			}
+			go removeSnapshotData([]string{discarded})
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			return nil, status.Errorf(codes.Internal, "reverting actor %s: %v", k, err)
+		}
 		if latest.DataDir != "" {
-			_ = copyTree(latest.DataDir, dataDir)
+			if err := snapshotTree(latest.DataDir, dataDir, map[string]bool{}); err != nil {
+				return nil, status.Errorf(codes.Internal, "reverting actor %s: %v", k, err)
+			}
 		}
 	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	rec.Proto.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 	rec.Proto.Metadata.Version = b.nextVersionLocked()
 	rec.Proto.Metadata.UpdateTime = timestamppb.Now()
@@ -1078,10 +1362,15 @@ func (b *ateapiBridge) RevertActor(_ context.Context, req *ateapipb.RevertActorR
 	return &ateapipb.RevertActorResponse{Actor: cloneActor(rec.Proto)}, nil
 }
 
-func (b *ateapiBridge) DeleteActor(_ context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
+func (b *ateapiBridge) DeleteActor(ctx context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
 	ref := req.GetActor()
 	ns, actorName := ref.GetAtespace(), ref.GetName()
 	k := keyNSName(ns, actorName)
+	unlock, err := b.lockActor(ctx, k)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	b.mu.Lock()
 	rec, ok := b.actors[k]
 	if !ok {
@@ -1096,8 +1385,8 @@ func (b *ateapiBridge) DeleteActor(_ context.Context, req *ateapipb.DeleteActorR
 	if proc != nil {
 		proc.stop()
 	}
-	_ = os.RemoveAll(filepath.Join(b.sup.dir, "ateapi", "actors", ns, actorName))
-	_ = os.RemoveAll(filepath.Join(b.sup.dir, "ateapi", "snapshots", ns, actorName))
+	_ = os.RemoveAll(b.statePath("actors", ns, actorName))
+	_ = os.RemoveAll(b.statePath("snapshots", ns, actorName))
 	return out, nil
 }
 
@@ -1271,7 +1560,7 @@ func (b *ateapiBridge) DeleteTag(_ context.Context, req *ateapipb.DeleteTagReque
 		return nil, status.Errorf(codes.NotFound, "Tag %s not found", k)
 	}
 	delete(b.tags, k)
-	_ = os.Remove(filepath.Join(b.sup.dir, "ateapi", "tags", ref.GetAtespace(), ref.GetName()+".json"))
+	_ = os.Remove(b.statePath("tags", ref.GetAtespace(), ref.GetName()+".json"))
 	return rec.Proto, nil
 }
 
@@ -1508,6 +1797,13 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		rootfs = realRoot
 	}
 	envMap["KAKT_ACTOR_ROOT"] = rootfs
+	// The Actor's unix sockets live in a short directory of its own (the shim maps their virtual paths there): a path
+	// under its root would exceed the socket address's length.
+	socketDir := actorSocketDir(rootfs)
+	if err := os.MkdirAll(socketDir, 0o700); err != nil {
+		return nil, fmt.Errorf("actor socket directory %s: %w", socketDir, err)
+	}
+	envMap["KAKT_ACTOR_SOCKET_DIR"] = socketDir
 	if b.sup.npmRegistry != nil && b.sup.npmRegistry.URL() != "" {
 		npmURL := b.sup.npmRegistry.URL()
 		envMap["KAKT_NPM_REGISTRY"] = npmURL
@@ -1515,6 +1811,8 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		envMap["NPM_CONFIG_REGISTRY"] = npmURL
 		// Corepack (the pnpm and yarn shims node ships) reads its own variable for the same registry.
 		envMap["COREPACK_NPM_REGISTRY"] = npmURL
+		// pnpm 11 reads its settings from pnpm_config_* only, never npm_config_*: each package manager is told of the registry.
+		envMap["pnpm_config_registry"] = npmURL
 	}
 	envMap["KAKT_ACTOR_GRPC_PORT"] = strconv.Itoa(grpcPort)
 	envMap["KAKT_ACTOR_READYZ_PORT"] = strconv.Itoa(readyzPort)
@@ -1536,7 +1834,7 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 		envList = append(envList, k+"="+envMap[k])
 	}
 
-	spawnCmd := resolveActorCommandInvocation(cmdSlice, b.sup.resolved.UnsipRoot)
+	spawnCmd := resolveActorCommandInvocation(cmdSlice, b.sup.resolved.UnsipRoot, envMap["PATH"])
 	var execName string
 	var execArgs []string
 	switch runtime.GOOS {
@@ -1554,7 +1852,8 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 			envMap["AGENT_SDK_COMPUTER_DIR"],
 			b.sup.resolved.ActorShimLib,
 			b.sup.resolved.UnsipRoot,
-			cmdSlice,
+			// The command resolved on the Actor's own PATH, and what is spawned for it (a script's interpreter).
+			[]string{resolveActorCommandPath(cmdSlice[0], "", envMap["PATH"]), spawnCmd[0]},
 			targetMounts,
 		)
 		if pErr != nil {
@@ -1584,6 +1883,11 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 
 	logSink := b.ensureActorLogSink(m.GetAtespace(), m.GetName())
 	logSink.WriteBanner(fmt.Sprintf("=== kakt-actor start %s/%s ts=%s cmd=%q ===", m.GetAtespace(), m.GetName(), time.Now().UTC().Format(time.RFC3339), spawnCmd))
+
+	// A process left from an earlier run of this Actor (its root was killed outside kakt, or kakt itself ended)
+	// ends before the Actor starts again, as a pod's containers start in a fresh cgroup: it would otherwise hold the
+	// Actor's ports and files beside the new run.
+	signalGroups(actorMemberGroups(rootfs), syscall.SIGKILL)
 
 	cmd := exec.Command(execName, execArgs...)
 	if workdir != "" {
@@ -1650,9 +1954,22 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	return handle, nil
 }
 
+// resolveActorCommand runs a container as a container runtime does: the image's stand-in (its imageMap entry) gives
+// its filesystem, working directory and environment, and its command is the image's entrypoint unless the container
+// sets its own command, which overrides it (with the container's args). One image can then serve Actors that run
+// different commands, as one image does on the platform.
 func resolveActorCommand(c *ateapipb.Container, imageMap map[string]ImageTarget) ([]string, string, map[string]string, []HostMountSpec, error) {
 	if target, ok := resolveImageTargetMap(imageMap, c.GetImage()); ok {
-		return append([]string(nil), target.Command...), target.Workdir, target.Env, append([]HostMountSpec(nil), target.Mounts...), nil
+		cmd := append([]string(nil), target.Command...)
+		if own := c.GetCommand(); len(own) > 0 {
+			if host, mapped := target.Commands[own[0]]; mapped {
+				cmd = append(append([]string{host}, own[1:]...), c.GetArgs()...)
+			}
+		}
+		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
+			return nil, "", nil, nil, fmt.Errorf("imageMap entry for %q has no command", c.GetImage())
+		}
+		return cmd, target.Workdir, target.Env, append([]HostMountSpec(nil), target.Mounts...), nil
 	}
 	if len(c.GetCommand()) > 0 {
 		cmd := append([]string(nil), c.GetCommand()...)
@@ -1859,16 +2176,11 @@ func (b *ateapiBridge) linkedActorAddr(ctx context.Context, host string, port in
 	if !hasDot || name == "" || atespace == "" || strings.Contains(atespace, ".") {
 		return "", false, fmt.Errorf("%s is not <actor>.<atespace>.%s", host, LinkedActorDomain)
 	}
-	if _, err := b.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name}}); err != nil {
+	proc, err := b.resumeRunning(ctx, atespace, name)
+	if err != nil {
 		return "", false, fmt.Errorf("resuming linked Actor %s/%s: %w", atespace, name, err)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	rec := b.actors[keyNSName(atespace, name)]
-	if rec == nil || rec.Proc == nil {
-		return "", false, fmt.Errorf("linked Actor %s/%s has no running process", atespace, name)
-	}
-	hostPort, err := rec.Proc.hostPort(port)
+	hostPort, err := proc.hostPort(port)
 	if err != nil {
 		return "", false, fmt.Errorf("linked Actor %s/%s: %w", atespace, name, err)
 	}
@@ -2136,21 +2448,11 @@ func (b *ateapiBridge) serveRouter() grpc.StreamHandler {
 			return status.Errorf(codes.InvalidArgument, "invalid ate-target-actor %q", targets[0])
 		}
 
-		res, err := b.ResumeActor(serverStream.Context(), &ateapipb.ResumeActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
-		})
+		proc, err := b.resumeRunning(serverStream.Context(), atespace, actorName)
 		if err != nil {
 			return err
 		}
-		_ = res
-
-		b.mu.Lock()
-		rec := b.actors[keyNSName(atespace, actorName)]
-		var grpcPort int
-		if rec != nil && rec.Proc != nil {
-			grpcPort = rec.Proc.grpcPort
-		}
-		b.mu.Unlock()
+		grpcPort := proc.grpcPort
 		if grpcPort <= 0 {
 			return status.Errorf(codes.Unavailable, "actor %s/%s has no active gRPC port", atespace, actorName)
 		}
@@ -2385,21 +2687,6 @@ func (b *ateapiBridge) serveRouterHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := b.ResumeActor(r.Context(), &ateapipb.ResumeActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
-	}); err != nil {
-		st := status.Convert(err)
-		switch st.Code() {
-		case codes.NotFound:
-			http.Error(w, st.Message(), http.StatusNotFound)
-		case codes.InvalidArgument:
-			http.Error(w, st.Message(), http.StatusBadRequest)
-		default:
-			http.Error(w, st.Message(), http.StatusBadGateway)
-		}
-		return
-	}
-
 	// The port to reach on the Actor (the substrate ingress's X-Ate-Target-Port), its gRPC port when unnamed.
 	wanted := 80
 	if raw := strings.TrimSpace(r.Header.Get("x-ate-target-port")); raw != "" {
@@ -2410,15 +2697,18 @@ func (b *ateapiBridge) serveRouterHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		wanted = p
 	}
-	b.mu.Lock()
-	rec := b.actors[keyNSName(atespace, actorName)]
-	var proc *actorProcHandle
-	if rec != nil {
-		proc = rec.Proc
-	}
-	b.mu.Unlock()
-	if proc == nil {
-		http.Error(w, fmt.Sprintf("actor %s/%s has no active port", atespace, actorName), http.StatusServiceUnavailable)
+
+	proc, err := b.resumeRunning(r.Context(), atespace, actorName)
+	if err != nil {
+		st := status.Convert(err)
+		switch st.Code() {
+		case codes.NotFound:
+			http.Error(w, st.Message(), http.StatusNotFound)
+		case codes.InvalidArgument:
+			http.Error(w, st.Message(), http.StatusBadRequest)
+		default:
+			http.Error(w, st.Message(), http.StatusBadGateway)
+		}
 		return
 	}
 	targetPort, perr := proc.hostPort(wanted)
@@ -2918,13 +3208,29 @@ func tailLines(s string, maxLines int) string {
 	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
-func resolveActorCommandPath(bin, unsipRoot string) string {
+// lookPathIn finds an executable named name in the directories of pathList.
+func lookPathIn(name, pathList string) (string, bool) {
+	for _, dir := range filepath.SplitList(pathList) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// resolveActorCommandPath finds a bare command on the Actor's own PATH, as a container runtime resolves a container's
+// command in the container's environment, not the runtime's.
+func resolveActorCommandPath(bin, unsipRoot, actorPath string) string {
 	if bin == "" {
 		return bin
 	}
 	cand := bin
 	if !strings.Contains(cand, "/") {
-		if resolved, err := exec.LookPath(cand); err == nil {
+		if resolved, ok := lookPathIn(cand, actorPath); ok {
 			cand = resolved
 		}
 	}
@@ -2948,11 +3254,11 @@ func resolveActorCommandPath(bin, unsipRoot string) string {
 	return cand
 }
 
-func resolveActorCommandInvocation(cmdSlice []string, unsipRoot string) []string {
+func resolveActorCommandInvocation(cmdSlice []string, unsipRoot, actorPath string) []string {
 	if len(cmdSlice) == 0 {
 		return cmdSlice
 	}
-	bin := resolveActorCommandPath(cmdSlice[0], unsipRoot)
+	bin := resolveActorCommandPath(cmdSlice[0], unsipRoot, actorPath)
 	if unsipRoot == "" {
 		out := append([]string(nil), cmdSlice...)
 		out[0] = bin
@@ -2976,7 +3282,7 @@ func resolveActorCommandInvocation(cmdSlice []string, unsipRoot string) []string
 				} else {
 					interp = line
 				}
-				ri := resolveActorCommandPath(interp, unsipRoot)
+				ri := resolveActorCommandPath(interp, unsipRoot, actorPath)
 				out := []string{ri}
 				if optArg != "" {
 					out = append(out, optArg)
@@ -3562,9 +3868,16 @@ func isProhibitedHostMountPath(cp, realHome string) bool {
 	return realHome != "" && cp == realHome
 }
 
+// actorSocketDir is the short directory an Actor's unix sockets live in, one per Actor root: the shim maps each socket
+// path inside the Actor's file system to a file here, because a path under the root would exceed sun_path.
+func actorSocketDir(rootfs string) string {
+	sum := sha256.Sum256([]byte(rootfs))
+	return "/private/tmp/kakt-sock-" + hex.EncodeToString(sum[:6])
+}
+
 func buildDarwinActorSandboxProfile(
 	rootfs, workdir, hostHome, computerDir, shimLib, unsipRoot string,
-	cmdSlice []string,
+	executables []string,
 	mounts []HostMountSpec,
 ) (string, error) {
 	realHome := canonicalSandboxPath(hostHome)
@@ -3589,6 +3902,9 @@ func buildDarwinActorSandboxProfile(
 	// Actor's own rootfs (workspace, data, tmp, home, runtime configs/tokens) is read-write.
 	addRead(rootfs)
 	addWrite(rootfs)
+	// Its unix sockets, which the shim places in a short directory of its own.
+	addRead(actorSocketDir(rootfs))
+	addWrite(actorSocketDir(rootfs))
 
 	// Explicitly declared runtime paths for this Actor.
 	addRead(workdir)
@@ -3601,27 +3917,23 @@ func buildDarwinActorSandboxProfile(
 		addRead("/opt/homebrew")
 	}
 
-	// Executable and its resolved runtime root.
-	if len(cmdSlice) > 0 && strings.TrimSpace(cmdSlice[0]) != "" {
-		rawBin := cmdSlice[0]
-		if !filepath.IsAbs(rawBin) {
-			if lp, err := exec.LookPath(rawBin); err == nil {
-				rawBin = lp
-			}
+	// Each executable the Actor starts with (its command, and the interpreter a script runs under) and its resolved
+	// runtime root.
+	addBinRoot := func(binPath string) {
+		dir := filepath.Dir(binPath)
+		if filepath.Base(dir) == "bin" {
+			addRead(filepath.Dir(dir))
+		} else {
+			addRead(dir)
 		}
-		addBinRoot := func(binPath string) {
-			dir := filepath.Dir(binPath)
-			if filepath.Base(dir) == "bin" {
-				addRead(filepath.Dir(dir))
-			} else {
-				addRead(dir)
-			}
+	}
+	for _, exe := range executables {
+		if !filepath.IsAbs(exe) {
+			continue
 		}
-		if filepath.IsAbs(rawBin) {
-			addBinRoot(rawBin)
-			if resolved, err := filepath.EvalSymlinks(rawBin); err == nil {
-				addBinRoot(resolved)
-			}
+		addBinRoot(exe)
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			addBinRoot(resolved)
 		}
 	}
 
