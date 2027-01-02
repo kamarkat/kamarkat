@@ -14,9 +14,9 @@ spokeName: ""
 # something else.
 images:
   controller: ghcr.io/kamarkat/kamarkat/analytics-controller@sha256:f21c05726fa85ea60278e4a0ffffdfe0344376c03cf9d1f849e88e66b5e25575
-  dbt: ghcr.io/kamarkat/kamarkat/analytics-dbt@sha256:20f2d0940ef35b835c56c44024f7ffecb8544c77e85c8dcd9aff34f36c52a4fb
-  cube: ghcr.io/kamarkat/kamarkat/analytics-cube@sha256:225d8e40c8eb3dea344e3c7fe501ff394fdfc2e8608b3334bd95e05a30f56e6c
-  cubestore: ghcr.io/kamarkat/kamarkat/analytics-cubestore@sha256:de4791002d6c05b7d34880b1540a4ce1d82bb414c411b4479352c715430ac77b
+  dbt: ghcr.io/kamarkat/kamarkat/analytics-dbt@sha256:ac84bd62ead4b35e1cc9dabae2c9f1fef189033b4af4c8e71a12693e4e56da5c
+  cube: ghcr.io/kamarkat/kamarkat/analytics-cube@sha256:56fac3cab327a3859d480f8ac537ef1647cd7b76611644710fc634fea706d9b5
+  cubestore: ghcr.io/kamarkat/kamarkat/analytics-cubestore@sha256:a6293ba1ea32cf79605bd51275764b090bfa4d8bb5faca83471c6c2b0190fd07
   postgres: ghcr.io/cloudnative-pg/postgresql:18.6
 
 # analytics-cnpg's volume. Cube Store's is a fixed, small, disposable one.
