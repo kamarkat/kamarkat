@@ -69,6 +69,7 @@ static const char *const kMappedPrefixes[] = {
 	"/run",
 	"/var/run/secrets",
 	"/config",
+	"/scratch",
 };
 
 static const char *const kBlockedHomeSubdirs[] = {

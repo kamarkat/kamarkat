@@ -105,6 +105,10 @@ func PostgresCacheDir(cfg Config) (string, error) {
 // FetchPostgresArtifacts downloads (cache-first), SHA-256 verifies, and unpacks
 // the pinned native PostgreSQL binaries for the current host.
 func FetchPostgresArtifacts(ctx context.Context, cfg Config) (string, error) {
+	// Already unpacked, or its archive is on disk: nothing is downloaded, and binaries a running instance uses stay put.
+	if cached, err := ResolveCachedPostgresDir(cfg); err == nil {
+		return cached, nil
+	}
 	art, err := PinnedPostgresArtifact(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return "", err
@@ -117,14 +121,6 @@ func FetchPostgresArtifacts(ctx context.Context, cfg Config) (string, error) {
 	unpackedDir := filepath.Join(cacheDir, "unpacked", fmt.Sprintf("postgres-%s-%s-%s", art.Version, runtime.GOOS, runtime.GOARCH))
 	if err := os.MkdirAll(archivesDir, 0o755); err != nil {
 		return "", err
-	}
-	stampFile := unpackedDir + ".sha256"
-	if data, rErr := os.ReadFile(stampFile); rErr == nil && strings.EqualFold(strings.TrimSpace(string(data)), art.SHA256) {
-		if _, stErr := os.Stat(filepath.Join(unpackedDir, "bin", "postgres")); stErr == nil {
-			if _, st2 := os.Stat(filepath.Join(unpackedDir, "bin", "initdb")); st2 == nil {
-				return unpackedDir, nil
-			}
-		}
 	}
 
 	jarPath := filepath.Join(archivesDir, art.AssetName)

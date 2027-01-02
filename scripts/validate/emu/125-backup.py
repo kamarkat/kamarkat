@@ -233,6 +233,14 @@ def metric(name):
 now = str(time.time_ns())
 sample = {"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "backup_probe", "gauge": {"dataPoints": [{"asDouble": 42, "timeUnixNano": now}]}}]}]}]}
 
+# --- an agent session: its workspace is kept, its temporary folder never is
+SESSION = "kagent/ateapi/actors/default/session-validation/rootfs"
+for rel, text in (("data/workspace/notes.md", "kept"), ("scratch/skill-copy/SKILL.md", "temporary"),
+                  ("data/workspace/videos/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"), ("data/workspace/videos/joining/v1.webm", "a video")):
+    f = STATE / "data/source" / SESSION / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text)
+
 # --- a live export
 before = wait_beat("source", 15)
 urllib.request.urlopen(urllib.request.Request(app_env("source")["OTEL_EXPORTER_OTLP_ENDPOINT"] + "/v1/metrics", data=json.dumps(sample).encode(), headers={"Content-Type": "application/json"}))
@@ -253,6 +261,9 @@ snap = [s for s in json.loads(must(restic(REPO, "snapshots", "--json"), "snapsho
 added, total = snap["summary"]["data_added"], snap["summary"]["total_bytes_processed"]
 check(added < total / 4, f"a second backup stored {added >> 20} MiB of the {total >> 20} MiB it read", f"second backup stored {added} of {total} bytes")
 leaks = [l for l in listing if l.startswith(("/s3/secrets", "/pki", "/postgres", "/logs", "/github/tokens", "/github/work", "/github/shims", "/gitea/secrets", "/gitea/conf", "/s3/data/.vgwlocks"))]
+check(f"/{SESSION}/data/workspace/notes.md" in listing and not [l for l in listing if l.startswith(f"/{SESSION}/scratch")],
+      "a session's workspace is in the snapshot and its temporary folder is not", "a session's temporary folder was backed up, or its workspace was not")
+check(not [l for l in listing if "/videos/joining" in l], "a folder marked CACHEDIR.TAG is left out of the snapshot", "a folder marked CACHEDIR.TAG was backed up")
 check(not leaks, "no secrets, PGDATA or scratch in the snapshot", f"leaked: {leaks[:5]}")
 check(not (STATE / "data/source/backup-capture").exists(), "the capture directory is removed afterwards", "backup-capture was left behind")
 

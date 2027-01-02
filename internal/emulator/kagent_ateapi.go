@@ -1715,8 +1715,14 @@ func (b *ateapiBridge) startActorProcess(ctx context.Context, actor *ateActorRec
 	// Isolate home, temp, and cloud credential discovery from the developer's machine.
 	actorHome := filepath.Join(rootfs, "home")
 	_ = os.MkdirAll(actorHome, 0o755)
-	actorTmp := filepath.Join(rootfs, "tmp")
-	_ = os.MkdirAll(actorTmp, 0o755)
+	// Named by its path inside the Actor (actor_shim.go), not its place on this machine: a program puts unix sockets in
+	// its temp folder, and their path must stay within sun_path (104 bytes) however deep the Actor's root is.
+	const actorTmp = "/scratch"
+	if err := os.MkdirAll(filepath.Join(rootfs, actorTmp), 0o755); err != nil {
+		_ = egressSrv.Close()
+		_ = ctrlProxySrv.Close()
+		return nil, fmt.Errorf("creating the Actor's temp folder: %w", err)
+	}
 	// The Actor's private ports (actor_shim.go) belong to its processes: a new start records its own.
 	if err := os.RemoveAll(filepath.Join(rootfs, "run", "kakt", "ports")); err != nil {
 		_ = egressSrv.Close()

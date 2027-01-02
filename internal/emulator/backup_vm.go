@@ -92,6 +92,16 @@ func writeStateArchive(w io.Writer, root string, paths []string) error {
 					return nil
 				}
 			}
+			if dir := filepath.Dir(path); filepath.Base(path) != cacheTag {
+				if head, err := os.ReadFile(filepath.Join(dir, cacheTag)); err == nil && strings.HasPrefix(string(head), cacheTagSignature) {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
 			info, err := d.Info()
 			if err != nil {
 				return err

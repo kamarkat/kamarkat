@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -162,12 +163,20 @@ var durableStateExcludes = []string{
 	"analytics/tokens",
 	"analytics/work",
 	"kagent/ateapi/golden/*/rootfs",
+	"kagent/ateapi/actors/*/*/rootfs/scratch",
 	"observability/store/cache",
 	"observability/store/snapshots",
 	"observability/store/tmp",
 	"observability/store/flock.lock",
 	"observability/store/.vm_app_running",
 }
+
+// cacheTag marks a folder whose contents are never backed up (bford.info/cachedir):
+// a workload excludes its own folders with it, and the platform knows none of them.
+const (
+	cacheTag          = "CACHEDIR.TAG"
+	cacheTagSignature = "Signature: 8a477f597d28d172789f06886806bc55"
+)
 
 // existingPaths returns the candidates present under stateDir.
 func existingPaths(stateDir string, candidates []string) ([]string, error) {
@@ -627,7 +636,7 @@ func (e *Emulator) captureSnapshot(ctx context.Context, bins BackupBinaries, opt
 	var saved []string
 	inv, err := e.withCapture(ctx, bins.PGClientBin, func(paths []string) error {
 		saved = paths[1:]
-		args := append([]string{"backup", "--json"}, paths...)
+		args := append([]string{"backup", "--json", "--exclude-caches"}, paths...)
 		for _, ex := range durableStateExcludes {
 			args = append(args, "--exclude", filepath.Join(e.stateDir, ex))
 		}
@@ -648,6 +657,9 @@ func (e *Emulator) captureSnapshot(ctx context.Context, bins BackupBinaries, opt
 	if err != nil {
 		return BackupExportResult{}, err
 	}
+	if err := refuseExcludedState(ctx, bins, opts, snapID); err != nil {
+		return BackupExportResult{}, err
+	}
 	return BackupExportResult{
 		SnapshotID:    snapID,
 		RepoPath:      opts.RepoPath,
@@ -655,6 +667,49 @@ func (e *Emulator) captureSnapshot(ctx context.Context, bins BackupBinaries, opt
 		DatabaseCount: len(inv.Databases),
 		DurablePaths:  saved,
 	}, nil
+}
+
+// refuseExcludedState reads back what the snapshot holds. A snapshot holding state
+// durableStateExcludes names, or anything in a folder marked with cacheTag, is removed, and the backup fails before any remote copy.
+func refuseExcludedState(ctx context.Context, bins BackupBinaries, opts BackupExportOptions, snapID string) error {
+	out, err := runResticCmd(ctx, bins, "", opts.RepoPath, opts.PasswordFile, "", "ls", snapID)
+	if err != nil {
+		return fmt.Errorf("reading back snapshot %s: %w", snapID, err)
+	}
+	lines := strings.Split(string(out), "\n")
+	tagged := map[string]bool{}
+	for _, line := range lines {
+		if path.Base(line) == cacheTag {
+			tagged[path.Dir(line)] = true
+		}
+	}
+	for _, line := range lines {
+		rel, ok := strings.CutPrefix(line, "/")
+		if !ok {
+			continue
+		}
+		if tagged[path.Dir(line)] && path.Base(line) != cacheTag {
+			return dropSnapshot(ctx, bins, opts, snapID, rel)
+		}
+		for _, ex := range durableStateExcludes {
+			held, err := filepath.Match(ex, rel)
+			if err != nil {
+				return err
+			}
+			if !held {
+				continue
+			}
+			return dropSnapshot(ctx, bins, opts, snapID, rel)
+		}
+	}
+	return nil
+}
+
+func dropSnapshot(ctx context.Context, bins BackupBinaries, opts BackupExportOptions, snapID, held string) error {
+	if _, err := runResticCmd(ctx, bins, "", opts.RepoPath, opts.PasswordFile, "", "forget", snapID); err != nil {
+		return fmt.Errorf("snapshot %s holds %s, which is never backed up, and could not be removed: %w", snapID, held, err)
+	}
+	return fmt.Errorf("the snapshot held %s, which is never backed up: it was removed", held)
 }
 
 // copySnapshotToRemote transfers one snapshot and returns its id in the remote
